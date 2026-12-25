@@ -243,23 +243,26 @@ export function createDefaultState(now = Date.now()): PersistedState {
       killSwitchReason: null,
       signerRevoked: false,
       risk: {
-        maxAccountDrawdownPct: 15,
-        maxDailyLossPct: 5,
+        riskPerTradePct: 0.25,
+        maxAggregateOpenRiskPct: 0.5,
+        maintenanceMarginRatio: 0.005,
+        maxAccountDrawdownPct: 5,
+        maxDailyLossPct: 1.5,
         maxPositionExposurePct: 30,
-        maxOpenPositions: 2,
-        maxConsecutiveLosses: 3,
+        maxOpenPositions: 1,
+        maxConsecutiveLosses: 2,
         cooldownMinutesAfterLoss: 15,
         cooldownMinutesAfterClose: 2,
-        defaultLeverage: 3,
-        maxLeverageCap: 10,
+        defaultLeverage: 2,
+        maxLeverageCap: 5,
         experimentalX250Enabled: false,
-        minConfidenceScore: 65,
-        minLiquidationDistancePct: 5,
-        maxSlippageBps: 50,
+        minConfidenceScore: 75,
+        minLiquidationDistancePct: 15,
+        maxSlippageBps: 20,
         maxPriceStaleMs: 120_000,
-        reinvestRealizedProfitPct: 50,
-        defaultStopLossPct: 2.2,
-        defaultTakeProfitPct: 4.5,
+        reinvestRealizedProfitPct: 0,
+        defaultStopLossPct: 2.0,
+        defaultTakeProfitPct: 4.0,
         dailySpendingLimitUsd: 25_000,
       },
     },
@@ -374,6 +377,15 @@ export class DurableStore {
         parsed.activeNetwork = 'PAPER';
       }
       parsed.config.requestedMode = parsed.activeNetwork;
+      // Enforce V1.0 hard safety caps on reload (X250 disabled, max 5x leverage)
+      parsed.config.risk.experimentalX250Enabled = false;
+      parsed.config.risk.maxLeverageCap = Math.min(parsed.config.risk.maxLeverageCap ?? 5, 5);
+      parsed.config.risk.defaultLeverage = Math.min(parsed.config.risk.defaultLeverage ?? 2, parsed.config.risk.maxLeverageCap);
+      parsed.config.risk.riskPerTradePct = parsed.config.risk.riskPerTradePct ?? 0.25;
+      parsed.config.risk.maxAggregateOpenRiskPct = parsed.config.risk.maxAggregateOpenRiskPct ?? 0.5;
+      parsed.config.risk.maintenanceMarginRatio = parsed.config.risk.maintenanceMarginRatio ?? 0.005;
+      parsed.config.risk.minLiquidationDistancePct = Math.max(parsed.config.risk.minLiquidationDistancePct ?? 15, 15);
+      parsed.config.risk.maxSlippageBps = Math.min(parsed.config.risk.maxSlippageBps ?? 20, 20);
       parsed.positionRequests = parsed.positionRequests ?? [];
       parsed.networkBuckets = parsed.networkBuckets ?? {};
       parsed.authUsers = parsed.authUsers ?? [];

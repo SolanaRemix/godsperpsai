@@ -220,23 +220,26 @@ export interface CompoundingEntry {
 }
 
 export interface RiskConfig {
-  maxAccountDrawdownPct: number; // e.g., 15
-  maxDailyLossPct: number; // e.g., 5
-  maxPositionExposurePct: number; // e.g., 35 of equity per position (collateral)
-  maxOpenPositions: number; // e.g., 2
-  maxConsecutiveLosses: number; // e.g., 3
+  riskPerTradePct?: number; // Default 0.25% of realized equity risked per stop-loss
+  maxAggregateOpenRiskPct?: number; // Default 0.50% aggregate stop-loss risk across open positions
+  maintenanceMarginRatio?: number; // Default 0.005 (0.5% MMR)
+  maxAccountDrawdownPct: number; // Default 5%
+  maxDailyLossPct: number; // Default 1.5%
+  maxPositionExposurePct: number; // Collateral ceiling % of realized equity
+  maxOpenPositions: number; // Default 1
+  maxConsecutiveLosses: number; // Default 2
   cooldownMinutesAfterLoss: number; // e.g., 15
   cooldownMinutesAfterClose: number; // e.g., 3
-  defaultLeverage: number; // conservative default e.g., 3
-  maxLeverageCap: number; // user cap, default 10, max 250 only if experimentalX250Enabled=true
-  experimentalX250Enabled: boolean; // MUST default to false
-  minConfidenceScore: number; // e.g., 65
-  minLiquidationDistancePct: number; // e.g., 4
-  maxSlippageBps: number; // e.g., 50
-  maxPriceStaleMs: number; // e.g., 60_000
-  reinvestRealizedProfitPct: number; // e.g., 50 (only verified realized profits)
-  defaultStopLossPct: number; // e.g., 2.5 price move
-  defaultTakeProfitPct: number; // e.g., 5.0 price move
+  defaultLeverage: number; // Default 2x
+  maxLeverageCap: number; // Default 5x (V1.0 hard ceiling; X250 disabled)
+  experimentalX250Enabled: boolean; // MUST remain false in V1.0
+  minConfidenceScore: number; // Default 75
+  minLiquidationDistancePct: number; // Default 15%
+  maxSlippageBps: number; // Default 20 bps
+  maxPriceStaleMs: number; // e.g., 120_000
+  reinvestRealizedProfitPct: number; // Default 0% (zero automatic profit reinvestment)
+  defaultStopLossPct: number; // e.g., 2.0 price move
+  defaultTakeProfitPct: number; // e.g., 4.0 price move
   dailySpendingLimitUsd: number; // signer spend cap
 }
 
@@ -570,6 +573,11 @@ export interface RiskEvaluationResult {
   liquidationDistancePct: number | null;
   stopLossPrice: number | null;
   takeProfitPrice: number | null;
+  riskBudgetUsd?: number;
+  aggregateOpenRiskUsd?: number;
+  stopDistancePct?: number;
+  estimatedRoundTripCostUsd?: number;
+  costSource?: 'LIVE_JUPITER_POOL' | 'BASELINE_ESTIMATE';
 }
 
 export const JUPITER_PERPS_PROGRAM_ID = 'PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu';

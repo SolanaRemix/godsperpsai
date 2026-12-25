@@ -13,6 +13,7 @@ import { JupiterPerpsAdapter } from './server/jupiter.ts';
 import { LiveMarketFeed } from './server/market.ts';
 import { NetworkController } from './server/network.ts';
 import { getSignerStatus } from './server/signer.ts';
+import { JupiterSmartMoneyProvider } from './server/smartMoney.ts';
 import { DurableStore } from './server/store.ts';
 import { AssetSymbol } from './server/types.ts';
 import { AutopilotWorker } from './server/worker.ts';
@@ -29,6 +30,9 @@ const SPEC_DOCS = new Set([
 ]);
 
 const riskPatchSchema = z.object({
+  riskPerTradePct: z.number().min(0.05).max(1.0).optional(),
+  maxAggregateOpenRiskPct: z.number().min(0.1).max(2.0).optional(),
+  maintenanceMarginRatio: z.number().min(0.001).max(0.05).optional(),
   maxAccountDrawdownPct: z.number().min(1).max(80).optional(),
   maxDailyLossPct: z.number().min(0.5).max(50).optional(),
   maxPositionExposurePct: z.number().min(1).max(100).optional(),
@@ -109,8 +113,11 @@ async function bootstrap() {
   const market = new LiveMarketFeed(store.getState().config.risk.maxPriceStaleMs);
   const jupiter = new JupiterPerpsAdapter();
   const alerts = new AlertWebhookService(store);
+  const smartMoney = new JupiterSmartMoneyProvider();
   const worker = new AutopilotWorker(store, market, jupiter, undefined, alerts);
   worker.startLoop();
+  // Non-blocking initial Smart Money refresh (no-op when SMART_MONEY_WALLETS is unset)
+  void smartMoney.refresh().catch(() => {});
 
   // Check Solana Devnet Jupiter program executability once in background (non-blocking)
   void jupiter.checkRpcHealth('DEVNET').then((res) => {
@@ -182,6 +189,7 @@ async function bootstrap() {
       signer: getSignerStatus(state.config, state.capital, activeNetwork, state.dailyTxCount ?? 0),
       protocol: jupiter.getProtocolMetadata(),
       alerts: alerts.getPublicStatus(),
+      smartMoney: smartMoney.getStatus(),
       backtestRuns: (state.backtestRuns ?? []).slice(0, 12),
       updatedAt: state.updatedAt,
     };
@@ -208,6 +216,10 @@ async function bootstrap() {
 
   app.get('/api/network/status', (_req, res) => {
     res.json(networkCtrl.getPublicStatus());
+  });
+
+  app.get('/api/smart-money/status', (_req, res) => {
+    res.json(smartMoney.getStatus());
   });
 
   app.get('/api/env/status', (_req, res) => {
@@ -364,13 +376,13 @@ async function bootstrap() {
           s.config.useGeminiAnalysis = patch.useGeminiAnalysis;
         }
         if (patch.risk) {
+          if (patch.risk.experimentalX250Enabled === true) {
+            throw new Error('Experimental X250 leverage is strictly disabled in V1.0 (hard max 5x).');
+          }
           const nextRisk = { ...s.config.risk, ...patch.risk };
-          if (!nextRisk.experimentalX250Enabled && nextRisk.maxLeverageCap > 50) {
-            nextRisk.maxLeverageCap = 50;
-          }
-          if (!nextRisk.experimentalX250Enabled && nextRisk.defaultLeverage > 50) {
-            nextRisk.defaultLeverage = 50;
-          }
+          nextRisk.experimentalX250Enabled = false;
+          if (nextRisk.maxLeverageCap > 5) nextRisk.maxLeverageCap = 5;
+          if (nextRisk.defaultLeverage > 5) nextRisk.defaultLeverage = 5;
           if (nextRisk.defaultLeverage > nextRisk.maxLeverageCap) {
             nextRisk.defaultLeverage = nextRisk.maxLeverageCap;
           }

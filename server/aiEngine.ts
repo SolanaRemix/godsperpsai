@@ -161,16 +161,14 @@ export function computeDeterministicSignal(
     action = 'SHORT';
   }
 
-  // Dynamic conservative leverage scaled by volatility and confidence
-  let lev = config.risk.defaultLeverage;
-  if (ind.volatilityRegime === 'LOW' && absScore >= 70) {
-    lev = Math.min(config.risk.maxLeverageCap, Math.max(config.risk.defaultLeverage, 5));
+  // Dynamic conservative leverage scaled by volatility and confidence (V1.0 max 5x; X250 disabled)
+  let lev = Math.min(config.risk.defaultLeverage, 5);
+  if (ind.volatilityRegime === 'LOW' && absScore >= 75) {
+    lev = Math.min(config.risk.maxLeverageCap, 3, 5);
   } else if (ind.volatilityRegime === 'ELEVATED' || ind.volatilityRegime === 'EXTREME') {
-    lev = Math.max(1.5, Math.min(lev, 2.5));
+    lev = Math.max(1.2, Math.min(lev, 1.5));
   }
-  if (!config.risk.experimentalX250Enabled) {
-    lev = Math.min(lev, Math.min(config.risk.maxLeverageCap, 50));
-  }
+  lev = Math.min(lev, Math.min(config.risk.maxLeverageCap, 5));
 
   const confidence = Math.min(95, Math.max(20, Math.round(35 + absScore * 0.6)));
   const entryConditions =
@@ -256,10 +254,8 @@ export async function generateHybridDecision(params: {
               }
             : null,
           directionMode: config.directionMode,
-          defaultLeverage: config.risk.defaultLeverage,
-          maxLeverageCap: config.risk.experimentalX250Enabled
-            ? config.risk.maxLeverageCap
-            : Math.min(config.risk.maxLeverageCap, 50),
+          defaultLeverage: Math.min(config.risk.defaultLeverage, 2),
+          maxLeverageCap: Math.min(config.risk.maxLeverageCap, 5),
         });
 
         const interaction = await ai.interactions.create({
@@ -311,7 +307,7 @@ export async function generateHybridDecision(params: {
           confidence = Math.max(0, Math.min(100, Math.round(Number(parsed.confidence) || det.confidence)));
           recommendedLeverage = Math.max(
             1.1,
-            Math.min(250, Number(parsed.recommendedLeverage) || det.recommendedLeverage)
+            Math.min(5, Number(parsed.recommendedLeverage) || det.recommendedLeverage)
           );
           entryConditions = String(parsed.entryConditions || det.entryConditions).slice(0, 240);
           reason = String(parsed.reason || det.reason).slice(0, 320);
@@ -332,10 +328,7 @@ export async function generateHybridDecision(params: {
     market.indicators.atrPct !== null && market.indicators.atrPct > 0
       ? market.indicators.atrPct
       : config.risk.defaultStopLossPct / 1.5;
-  const slPct = Math.max(
-    config.risk.experimentalX250Enabled && recommendedLeverage > 50 ? 0.2 : 0.8,
-    Math.min(config.risk.defaultStopLossPct, atrPct * 1.5)
-  );
+  const slPct = Math.max(0.8, Math.min(config.risk.defaultStopLossPct, atrPct * 1.5));
   const tpPct = Math.max(slPct * 1.9, config.risk.defaultTakeProfitPct);
 
   const rawStopLoss =

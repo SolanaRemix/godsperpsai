@@ -169,6 +169,9 @@ export interface CompoundingEntry {
 }
 
 export interface RiskConfig {
+  riskPerTradePct?: number;
+  maxAggregateOpenRiskPct?: number;
+  maintenanceMarginRatio?: number;
   maxAccountDrawdownPct: number;
   maxDailyLossPct: number;
   maxPositionExposurePct: number;

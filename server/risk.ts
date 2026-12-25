@@ -229,117 +229,14 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     );
   }
 
-  // 9. Position sizing — strictly from verified realized equity (NEVER unrealized gains, NEVER martingale)
-  const realizedCapital = computeVerifiedRealizedEquityUsd(capital);
-  const maxCollateralByExposure = (realizedCapital * risk.maxPositionExposurePct) / 100;
-  const rawCollateral =
-    requestedCollateralUsd !== undefined
-      ? requestedCollateralUsd
-      : Math.min(maxCollateralByExposure, capital.availableCollateralUsd * 0.9);
-  // Anti-martingale: downscale sizing slightly after consecutive losses instead of increasing
-  const lossDecayFactor =
-    capital.consecutiveLosses === 0
-      ? 1
-      : capital.consecutiveLosses === 1
-      ? 0.8
-      : 0.6;
-  const cappedCollateral = Math.max(
-    0,
-    Math.min(
-      rawCollateral * lossDecayFactor,
-      maxCollateralByExposure,
-      capital.availableCollateralUsd
-    )
-  );
-  const collateralUsd = Number(cappedCollateral.toFixed(2));
-
-  if (collateralUsd < 25) {
-    reasons.push(
-      `Insufficient available collateral ($${collateralUsd.toFixed(2)} below $25 minimum).`
-    );
-  }
-
-  // 10. Dynamic leverage engine with experimental X250 guard
-  const desiredLev = requestedLeverage ?? decision.recommendedLeverage ?? risk.defaultLeverage;
-  const hardSystemMaxLev = risk.experimentalX250Enabled ? 250 : Math.min(risk.maxLeverageCap, 50);
-  const effectiveUserCap = Math.min(risk.maxLeverageCap, hardSystemMaxLev);
-
-  if (desiredLev > 50 && !risk.experimentalX250Enabled) {
-    reasons.push(
-      `Requested leverage ${desiredLev}x blocked: Experimental X250 mode is disabled.`
-    );
-  }
-
-  let effectiveLeverage = Math.max(1.1, Math.min(desiredLev, effectiveUserCap));
-
-  // Volatility-aware automatic step-down
-  if (market?.indicators.volatilityRegime === 'EXTREME') {
-    effectiveLeverage = Math.min(effectiveLeverage, 3);
-  } else if (market?.indicators.volatilityRegime === 'ELEVATED') {
-    effectiveLeverage = Math.min(effectiveLeverage, 10);
-  }
-
-  // Enforce Jupiter market size-tier inverse leverage cap
-  const tentativeSize = collateralUsd * effectiveLeverage;
-  const protocolTierMax = getMaxLeverageForSize(decision.asset, tentativeSize);
-  if (effectiveLeverage > protocolTierMax) {
-    effectiveLeverage = protocolTierMax;
-  }
-  effectiveLeverage = Number(effectiveLeverage.toFixed(1));
-
-  const positionSizeUsd = Number((collateralUsd * effectiveLeverage).toFixed(2));
-
-  // Jupiter pool liquidity capacity check (size must not exceed live available liquidity)
-  if (market?.poolInfo) {
-    const availLiq =
-      side === 'LONG'
-        ? market.poolInfo.longAvailableLiquidityUsd
-        : market.poolInfo.shortAvailableLiquidityUsd;
-    if (availLiq >= 10_000 && positionSizeUsd > availLiq) {
-      reasons.push(
-        `Position size ($${positionSizeUsd.toFixed(0)}) exceeds live Jupiter ${side} pool liquidity ($${availLiq.toFixed(0)}).`
-      );
-    }
-  }
-
-  // Daily signer spending limit check
-  if (capital.dailyNotionalUsedUsd + positionSizeUsd > risk.dailySpendingLimitUsd) {
-    reasons.push(
-      `Daily notional spending limit exceeded ($${(
-        capital.dailyNotionalUsedUsd + positionSizeUsd
-      ).toFixed(0)} > $${risk.dailySpendingLimitUsd.toFixed(0)}).`
-    );
-  }
-
-  // 11. Liquidation distance check
+  // 9. Determine Stop-Loss / Take-Profit prices BEFORE sizing (stop-loss-risk-first)
   const price = market?.price ?? 0;
-  const liquidationPrice =
-    price > 0 ? calculateLiquidationPrice(price, effectiveLeverage, side) : null;
-  const liquidationDistancePct =
-    price > 0 && liquidationPrice !== null
-      ? calculateLiquidationDistancePct(price, liquidationPrice, side)
-      : null;
-
-  // For experimental X250 high leverage (>50x), require tight stop-loss instead of impossible 5% liq distance,
-  // while still blocking instant wipeout configurations (<0.20% liquidation distance).
-  const minLiqReq =
-    risk.experimentalX250Enabled && effectiveLeverage > 50
-      ? 0.2
-      : risk.minLiquidationDistancePct;
-  if (liquidationDistancePct !== null && liquidationDistancePct < minLiqReq) {
-    reasons.push(
-      `Liquidation distance (${liquidationDistancePct.toFixed(2)}%) below safety floor (${minLiqReq.toFixed(2)}%).`
-    );
-  }
-
-  // 12. Stop-loss / take-profit sanity
   let stopLossPrice = decision.stopLossPrice;
   let takeProfitPrice = decision.takeProfitPrice;
+  const mmr = risk.maintenanceMarginRatio ?? 0.005;
+
   if (price > 0) {
-    const slPct =
-      risk.experimentalX250Enabled && effectiveLeverage > 50
-        ? Math.min(risk.defaultStopLossPct, (100 / effectiveLeverage) * 0.55)
-        : risk.defaultStopLossPct;
+    const slPct = risk.defaultStopLossPct;
     const tpPct = Math.max(risk.defaultTakeProfitPct, slPct * 1.8);
     if (!stopLossPrice) {
       stopLossPrice =
@@ -366,6 +263,159 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     }
   }
 
+  // 10. Dynamic leverage engine — V1.0 hard ceiling 5x, X250 strictly disabled
+  const desiredLev = requestedLeverage ?? decision.recommendedLeverage ?? risk.defaultLeverage;
+  if (risk.experimentalX250Enabled || desiredLev > 5) {
+    if (desiredLev > 5) {
+      reasons.push(
+        `Requested leverage ${desiredLev}x blocked: V1.0 hard maximum leverage is 5x (X250 disabled).`
+      );
+    }
+  }
+  const effectiveUserCap = Math.min(risk.maxLeverageCap, 5);
+  let effectiveLeverage = Math.max(1.1, Math.min(desiredLev, effectiveUserCap));
+
+  // Volatility-aware automatic step-down
+  if (market?.indicators.volatilityRegime === 'EXTREME') {
+    effectiveLeverage = Math.min(effectiveLeverage, 1.5);
+  } else if (market?.indicators.volatilityRegime === 'ELEVATED') {
+    effectiveLeverage = Math.min(effectiveLeverage, 2.0);
+  }
+  effectiveLeverage = Number(effectiveLeverage.toFixed(1));
+
+  // 11. Compute round-trip costs from live Jupiter pool-info when available (never mislabel estimates as live)
+  const hasLivePoolInfo = Boolean(market?.poolInfo);
+  const costSource: 'LIVE_JUPITER_POOL' | 'BASELINE_ESTIMATE' = hasLivePoolInfo
+    ? 'LIVE_JUPITER_POOL'
+    : 'BASELINE_ESTIMATE';
+  const openFeeBps = market?.poolInfo
+    ? market.poolInfo.openFeePercent * 100
+    : 6;
+  const borrowBpsPerHr = market?.poolInfo
+    ? (side === 'LONG'
+        ? market.poolInfo.longBorrowRatePercentPerHour
+        : market.poolInfo.shortBorrowRatePercentPerHour) * 100
+    : (market?.borrowRateHourlyBps ?? 0.7);
+  const slippageBps = market?.estimatedSlippageBps ?? risk.maxSlippageBps;
+  // Reserve 4 hours of borrow cost + round-trip open/close fee + slippage
+  const roundTripCostBps = openFeeBps * 2 + slippageBps + borrowBpsPerHr * 4;
+  const roundTripCostFraction = roundTripCostBps / 10_000;
+
+  // 12. Stop-loss-risk-first position sizing (strictly from verified realized equity)
+  const realizedCapital = computeVerifiedRealizedEquityUsd(capital);
+  const riskPerTradePct = Math.min(Math.max(risk.riskPerTradePct ?? 0.25, 0.05), 1.0);
+  const maxAggregateOpenRiskPct = Math.min(
+    Math.max(risk.maxAggregateOpenRiskPct ?? 0.5, riskPerTradePct),
+    2.0
+  );
+
+  // Anti-martingale decay after consecutive losses
+  const lossDecayFactor =
+    capital.consecutiveLosses === 0
+      ? 1
+      : capital.consecutiveLosses === 1
+      ? 0.5
+      : 0;
+  const riskBudgetUsd = Number(
+    (realizedCapital * (riskPerTradePct / 100) * lossDecayFactor).toFixed(2)
+  );
+
+  // Sum aggregate open stop-loss risk across active positions
+  let aggregateOpenRiskUsd = 0;
+  for (const pos of activePositions) {
+    const posStopDist =
+      pos.entryPrice > 0
+        ? Math.abs(pos.entryPrice - pos.stopLossPrice) / pos.entryPrice
+        : 0.02;
+    aggregateOpenRiskUsd += pos.sizeUsd * (posStopDist + roundTripCostFraction);
+  }
+  aggregateOpenRiskUsd = Number(aggregateOpenRiskUsd.toFixed(2));
+  const maxAggregateRiskUsd = realizedCapital * (maxAggregateOpenRiskPct / 100);
+  if (aggregateOpenRiskUsd + riskBudgetUsd > maxAggregateRiskUsd) {
+    reasons.push(
+      `Aggregate open risk ($${(aggregateOpenRiskUsd + riskBudgetUsd).toFixed(2)}) exceeds limit ($${maxAggregateRiskUsd.toFixed(2)} = ${maxAggregateOpenRiskPct.toFixed(2)}% of realized equity).`
+    );
+  }
+
+  const stopDistancePct =
+    price > 0 && stopLossPrice !== null
+      ? (Math.abs(price - stopLossPrice) / price) * 100
+      : risk.defaultStopLossPct;
+  const effectiveRiskPerDollar = Math.max(
+    0.002,
+    stopDistancePct / 100 + roundTripCostFraction
+  );
+
+  // Size notional directly from stop-loss risk budget (never collateral-first)
+  const riskSizedNotionalUsd = riskBudgetUsd / effectiveRiskPerDollar;
+  const maxCollateralByExposure = (realizedCapital * risk.maxPositionExposurePct) / 100;
+  const maxCollateralCap = Math.min(
+    maxCollateralByExposure,
+    capital.availableCollateralUsd
+  );
+  const requestedNotionalCap =
+    requestedCollateralUsd !== undefined
+      ? Math.min(requestedCollateralUsd, maxCollateralCap) * effectiveLeverage
+      : maxCollateralCap * effectiveLeverage;
+
+  const rawNotionalUsd = Math.min(riskSizedNotionalUsd, requestedNotionalCap);
+  const protocolTierMax = getMaxLeverageForSize(decision.asset, Math.max(1, rawNotionalUsd));
+  if (effectiveLeverage > protocolTierMax) {
+    effectiveLeverage = Number(protocolTierMax.toFixed(1));
+  }
+
+  const positionSizeUsd = Number(Math.max(0, rawNotionalUsd).toFixed(2));
+  const collateralUsd =
+    effectiveLeverage > 0
+      ? Number(Math.min(maxCollateralCap, positionSizeUsd / effectiveLeverage).toFixed(2))
+      : 0;
+  const estimatedRoundTripCostUsd = Number(
+    (positionSizeUsd * roundTripCostFraction).toFixed(4)
+  );
+
+  if (collateralUsd < 25) {
+    reasons.push(
+      `Risk-sized collateral ($${collateralUsd.toFixed(2)} from $${riskBudgetUsd.toFixed(2)} stop-loss risk budget) is below $25 minimum.`
+    );
+  }
+
+  // Jupiter pool liquidity capacity check (size must not exceed live available liquidity)
+  if (market?.poolInfo) {
+    const availLiq =
+      side === 'LONG'
+        ? market.poolInfo.longAvailableLiquidityUsd
+        : market.poolInfo.shortAvailableLiquidityUsd;
+    if (availLiq >= 10_000 && positionSizeUsd > availLiq) {
+      reasons.push(
+        `Position size ($${positionSizeUsd.toFixed(0)}) exceeds live Jupiter ${side} pool liquidity ($${availLiq.toFixed(0)}).`
+      );
+    }
+  }
+
+  // Daily signer spending limit check
+  if (capital.dailyNotionalUsedUsd + positionSizeUsd > risk.dailySpendingLimitUsd) {
+    reasons.push(
+      `Daily notional spending limit exceeded ($${(
+        capital.dailyNotionalUsedUsd + positionSizeUsd
+      ).toFixed(0)} > $${risk.dailySpendingLimitUsd.toFixed(0)}).`
+    );
+  }
+
+  // 13. Liquidation distance check using explicit maintenance margin ratio
+  const liquidationPrice =
+    price > 0 ? calculateLiquidationPrice(price, effectiveLeverage, side, mmr) : null;
+  const liquidationDistancePct =
+    price > 0 && liquidationPrice !== null
+      ? calculateLiquidationDistancePct(price, liquidationPrice, side)
+      : null;
+
+  const minLiqReq = Math.max(risk.minLiquidationDistancePct, 15);
+  if (liquidationDistancePct !== null && liquidationDistancePct < minLiqReq) {
+    reasons.push(
+      `Liquidation distance (${liquidationDistancePct.toFixed(2)}%) below V1.0 safety floor (${minLiqReq.toFixed(2)}%).`
+    );
+  }
+
   return {
     approved: reasons.length === 0,
     reasons,
@@ -376,5 +426,10 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     liquidationDistancePct,
     stopLossPrice,
     takeProfitPrice,
+    riskBudgetUsd,
+    aggregateOpenRiskUsd,
+    stopDistancePct: Number(stopDistancePct.toFixed(3)),
+    estimatedRoundTripCostUsd,
+    costSource,
   };
 }

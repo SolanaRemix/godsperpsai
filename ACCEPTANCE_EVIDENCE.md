@@ -51,3 +51,11 @@ Executed via `npm test` (`tsx --test tests/engine.test.ts`):
 - Free public RPC connectivity verified independently on 2026-12-25:
   - `https://api.devnet.solana.com` → `genesisHash: EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG`, `slot: 537026245`, `latency: 126ms`, Jupiter Perps `executable: false`.
   - `https://api.mainnet-beta.solana.com` → `genesisHash: 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`, `slot: 485886559`, `latency: 126ms`, Jupiter Perps `executable: true`.
+
+## 5. V1.0 Final Gap Closure Summary
+- **Phase 1 (CI & Release Policy)**: Updated `.github/workflows/ci.yml` to use `bun.lock` + `bun install --frozen-lockfile`; added manual `.github/workflows/release.yml` requiring `confirm_mainnet_locked == true`; separated `data/`, `backups/`, and `*.state.json` in `.gitignore`; added `RELEASE_POLICY.md`.
+- **Phase 2 (Stop-Loss-Risk-First Engine)**: Replaced collateral-first sizing in `server/risk.ts` with stop-loss-risk-first sizing (`0.25%` per trade, `0.50%` aggregate open risk, `2x` default / `5x` hard max, X250 disabled, `5%` drawdown, `1.5%` daily loss, `1` open position, `2` consecutive losses, `75` min confidence, `15%` min liq distance, `20 bps` slippage, `0%` auto reinvest, honest `costSource: 'LIVE_JUPITER_POOL' | 'BASELINE_ESTIMATE'`). Enforced hard clamp on `PATCH /api/config`, `server/aiEngine.ts`, and `DurableStore.load()`.
+- **Phase 3 (Tx Instruction Decoding & KMS Adapter)**: Added `decodeSerializedTransactionPrograms()` (legacy & v0 `VersionedTransaction`), `verifyWalletIdentity()`, and `KmsSignerAdapter` in `server/signer.ts`; wired instruction decoding inside `simulateSerializedTransaction()` in `server/jupiter.ts` before genesis check and RPC simulation.
+- **Phase 5 (Smart Money Honesty)**: Added `JupiterSmartMoneyProvider` in `server/smartMoney.ts`, wired to `GET /api/smart-money/status` and `/api/state`. Reports `NOT_CONFIGURED` / 0 wallets when `SMART_MONEY_WALLETS` is unset (zero fabricated wallets).
+- **Phase 6 (Backup & Audit Script)**: Added `scripts/backup.ts` for atomic JSON WAL backup, SHA-256 audit chain verification, and PostgreSQL `pg_dump` guidance.
+

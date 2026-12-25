@@ -1,0 +1,63 @@
+name: GODS PERPS AI Release Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release version tag (e.g. v1.0.0-rc.1)"
+        required: true
+        type: string
+      confirm_mainnet_locked:
+        description: "Confirm MAINNET_EXECUTION_LOCK remains true"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  release-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enforce Mainnet Lock Safety Gate
+        if: ${{ inputs.confirm_mainnet_locked != true }}
+        run: |
+          echo "ERROR: Automated release workflow cannot unlock Mainnet."
+          exit 1
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: bun run lint
+
+      - name: Unit & security tests
+        env:
+          MAINNET_EXECUTION_LOCK: "true"
+          ACTIVE_NETWORK: "PAPER"
+        run: bun run test
+
+      - name: Production build
+        run: bun run build
+
+      - name: Emit release audit summary
+        run: |
+          echo "### Release Gate Check Passed for ${{ inputs.release_tag }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Lockfile verified via \`bun install --frozen-lockfile\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`MAINNET_EXECUTION_LOCK\` remains \`true\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Real-money Mainnet execution requires independent audit + explicit owner approval." >> "$GITHUB_STEP_SUMMARY"

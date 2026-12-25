@@ -30,12 +30,17 @@ import {
   evaluateTradeRisk,
   getMaxLeverageForSize,
 } from '../server/risk.ts';
+import { Keypair, PublicKey, Transaction, TransactionInstruction } from '@solana/web3.js';
 import {
   assertCanSignMainnet,
+  decodeSerializedTransactionPrograms,
   DEFAULT_DAILY_TX_LIMIT,
+  getKmsSignerAdapter,
   signWithKmsBoundary,
   validateTransactionProgramAllowlist,
+  verifyWalletIdentity,
 } from '../server/signer.ts';
+import { JupiterSmartMoneyProvider } from '../server/smartMoney.ts';
 import {
   createDefaultState,
   DurableStore,
@@ -130,7 +135,7 @@ describe('GODS PERPS AI — Deterministic Risk Engine', () => {
     assert.ok(res.reasons.some((r) => r.includes('kill switch')));
   });
 
-  it('blocks X250 leverage unless experimentalX250Enabled is explicitly enabled', () => {
+  it('blocks X250 and >5x leverage unconditionally even if experimentalX250Enabled is forced true', () => {
     const state = createDefaultState();
     const resBlocked = evaluateTradeRisk({
       decision: {
@@ -148,12 +153,12 @@ describe('GODS PERPS AI — Deterministic Risk Engine', () => {
       requestedLeverage: 250,
     });
     assert.equal(resBlocked.approved, false);
-    assert.ok(resBlocked.reasons.some((r) => r.includes('Experimental X250')));
+    assert.ok(resBlocked.reasons.some((r) => r.includes('hard maximum leverage is 5x')));
 
-    // With explicit experimental opt-in and small notional tier
+    // Even if someone forces experimentalX250Enabled = true and maxLeverageCap = 250, V1.0 hard ceiling blocks >5x
     state.config.risk.experimentalX250Enabled = true;
     state.config.risk.maxLeverageCap = 250;
-    const resAllowed = evaluateTradeRisk({
+    const stillBlocked = evaluateTradeRisk({
       decision: {
         asset: 'SOL',
         action: 'LONG',
@@ -169,8 +174,131 @@ describe('GODS PERPS AI — Deterministic Risk Engine', () => {
       requestedCollateralUsd: 100,
       requestedLeverage: 200,
     });
+    assert.equal(stillBlocked.approved, false);
+    assert.ok(stillBlocked.reasons.some((r) => r.includes('hard maximum leverage is 5x')));
+
+    // Valid 5x trade within 0.25% stop-loss risk budget and >=15% liquidation distance passes
+    state.config.risk.experimentalX250Enabled = false;
+    state.config.risk.maxLeverageCap = 5;
+    const resAllowed = evaluateTradeRisk({
+      decision: {
+        asset: 'SOL',
+        action: 'LONG',
+        confidence: 88,
+        recommendedLeverage: 5,
+        stopLossPrice: 176.4,
+        takeProfitPrice: 188,
+      },
+      market: makeFreshMarket(180),
+      config: state.config,
+      capital: state.capital,
+      openPositions: [],
+      requestedLeverage: 5,
+    });
     assert.equal(resAllowed.approved, true, resAllowed.reasons.join('; '));
-    assert.equal(resAllowed.effectiveLeverage, 200);
+    assert.equal(resAllowed.effectiveLeverage, 5);
+    assert.ok((resAllowed.liquidationDistancePct ?? 0) >= 15);
+    assert.equal(resAllowed.costSource, 'BASELINE_ESTIMATE');
+  });
+
+  it('enforces V1.0 stop-loss-risk-first defaults and aggregate open-risk cap (0.50%)', () => {
+    const state = createDefaultState();
+    assert.equal(state.config.risk.riskPerTradePct, 0.25);
+    assert.equal(state.config.risk.maxAggregateOpenRiskPct, 0.5);
+    assert.equal(state.config.risk.defaultLeverage, 2);
+    assert.equal(state.config.risk.maxLeverageCap, 5);
+    assert.equal(state.config.risk.experimentalX250Enabled, false);
+    assert.equal(state.config.risk.maxAccountDrawdownPct, 5);
+    assert.equal(state.config.risk.maxDailyLossPct, 1.5);
+    assert.equal(state.config.risk.maxOpenPositions, 1);
+    assert.equal(state.config.risk.maxConsecutiveLosses, 2);
+    assert.equal(state.config.risk.minConfidenceScore, 75);
+    assert.equal(state.config.risk.minLiquidationDistancePct, 15);
+    assert.equal(state.config.risk.maxSlippageBps, 20);
+    assert.equal(state.config.risk.reinvestRealizedProfitPct, 0);
+
+    // Live Jupiter poolInfo sets honest costSource='LIVE_JUPITER_POOL'
+    const liveEval = evaluateTradeRisk({
+      decision: {
+        asset: 'SOL',
+        action: 'LONG',
+        confidence: 85,
+        recommendedLeverage: 2,
+        stopLossPrice: 176.4,
+        takeProfitPrice: 188,
+      },
+      market: makeFreshMarket(180, {
+        poolInfo: {
+          mint: 'So11111111111111111111111111111111111111112',
+          longAvailableLiquidityUsd: 500_000,
+          shortAvailableLiquidityUsd: 500_000,
+          longBorrowRatePercentPerHour: 0.004,
+          shortBorrowRatePercentPerHour: 0.003,
+          longUtilizationPercent: 45,
+          shortUtilizationPercent: 30,
+          openFeePercent: 0.06,
+          maxRequestExecutionSec: 45,
+          maxPriceImpactFeePercent: 0.94,
+          fetchedAt: Date.now(),
+        },
+      }),
+      config: state.config,
+      capital: state.capital,
+      openPositions: [],
+    });
+    assert.equal(liveEval.approved, true, liveEval.reasons.join('; '));
+    assert.equal(liveEval.costSource, 'LIVE_JUPITER_POOL');
+    assert.equal(liveEval.riskBudgetUsd, 25);
+    assert.ok((liveEval.estimatedRoundTripCostUsd ?? 0) > 0);
+
+    // Aggregate open-risk limit (0.50% = $50) blocks a second entry if existing open risk is ~$36
+    state.config.risk.maxOpenPositions = 2;
+    const aggBlocked = evaluateTradeRisk({
+      decision: {
+        asset: 'BTC',
+        action: 'LONG',
+        confidence: 85,
+        recommendedLeverage: 2,
+        stopLossPrice: 88_000,
+        takeProfitPrice: 95_000,
+      },
+      market: makeFreshMarket(90_000, { asset: 'BTC' }),
+      config: state.config,
+      capital: state.capital,
+      openPositions: [
+        {
+          id: 'open-agg-1',
+          idempotencyKey: 'agg-1',
+          mode: 'PAPER',
+          asset: 'SOL',
+          side: 'LONG',
+          status: 'OPEN',
+          entryPrice: 180,
+          markPrice: 180,
+          sizeUsd: 1_500,
+          collateralUsd: 750,
+          leverage: 2,
+          liquidationPrice: 91,
+          stopLossPrice: 176.4, // 2% stop = ~$30 + round trip cost (~$34)
+          takeProfitPrice: 190,
+          openFeeUsd: 0.9,
+          accumulatedBorrowFeeUsd: 0,
+          unrealizedPnlUsd: 0,
+          realizedPnlUsd: null,
+          openedAt: Date.now(),
+          closedAt: null,
+          closeReason: null,
+          openTxSignature: null,
+          closeTxSignature: null,
+          onChainVerified: false,
+          positionPda: 'pda-agg',
+          lifecycleState: 'POSITION_MONITORING',
+          decisionId: 'd-agg',
+        },
+      ],
+    });
+    assert.equal(aggBlocked.approved, false);
+    assert.ok(aggBlocked.reasons.some((r) => r.includes('Aggregate open risk')));
   });
 
   it('enforces Jupiter market position-size risk tier leverage caps', () => {
@@ -224,39 +352,40 @@ describe('GODS PERPS AI — Deterministic Risk Engine', () => {
     assert.ok(dup.reasons.some((r) => r.includes('daily realized loss')));
   });
 
-  it('applies anti-martingale sizing (reduces collateral after a loss, never increases)', () => {
+  it('applies anti-martingale sizing (reduces risk budget and collateral after a loss, never increases)', () => {
     const state = createDefaultState();
     const winSizing = evaluateTradeRisk({
-      decision: { asset: 'SOL', action: 'LONG', confidence: 85, recommendedLeverage: 3, stopLossPrice: 175, takeProfitPrice: 195 },
+      decision: { asset: 'SOL', action: 'LONG', confidence: 85, recommendedLeverage: 2, stopLossPrice: 176.4, takeProfitPrice: 188 },
       market: makeFreshMarket(180),
       config: state.config,
       capital: state.capital,
       openPositions: [],
-      requestedCollateralUsd: 2000,
     });
     state.capital.consecutiveLosses = 1;
     const afterOneLoss = evaluateTradeRisk({
-      decision: { asset: 'SOL', action: 'LONG', confidence: 85, recommendedLeverage: 3, stopLossPrice: 175, takeProfitPrice: 195 },
+      decision: { asset: 'SOL', action: 'LONG', confidence: 85, recommendedLeverage: 2, stopLossPrice: 176.4, takeProfitPrice: 188 },
       market: makeFreshMarket(180),
       config: state.config,
       capital: state.capital,
       openPositions: [],
-      requestedCollateralUsd: 2000,
     });
+    assert.equal(winSizing.riskBudgetUsd, 25);
+    assert.equal(afterOneLoss.riskBudgetUsd, 12.5);
     assert.ok(afterOneLoss.collateralUsd < winSizing.collateralUsd, 'Sizing must shrink after loss');
   });
 
-  it('never compounds unrealized gains into permitted collateral base', () => {
+  it('never compounds unrealized gains into permitted risk budget or collateral base', () => {
     const state = createDefaultState();
     state.capital.unrealizedPnlUsd = 50_000; // huge imaginary unrealized gain
     const res = evaluateTradeRisk({
-      decision: { asset: 'SOL', action: 'LONG', confidence: 85, recommendedLeverage: 3, stopLossPrice: 175, takeProfitPrice: 195 },
+      decision: { asset: 'SOL', action: 'LONG', confidence: 85, recommendedLeverage: 2, stopLossPrice: 176.4, takeProfitPrice: 188 },
       market: makeFreshMarket(180),
       config: state.config,
       capital: state.capital,
       openPositions: [],
     });
-    assert.ok(res.collateralUsd <= 3000, `Expected <= $3000 from 30% of $10,000 realized, got ${res.collateralUsd}`);
+    assert.equal(res.riskBudgetUsd, 25, 'Risk budget must come strictly from $10,000 realized equity');
+    assert.ok(res.collateralUsd <= 1000, `Expected conservative stop-loss-risk-first collateral from $10k realized, got ${res.collateralUsd}`);
   });
 });
 
@@ -398,22 +527,28 @@ describe('GODS PERPS AI — Audit Hash Chain, Redaction & Restart Recovery', () 
       });
       assert.equal(duplicateAsset.ok, false);
 
-      // Restart recovery test — tamper mainnetLock on disk to confirm reload re-enforces lock
+      // Restart recovery test — tamper mainnetLock and risk leverage ceiling on disk to confirm reload re-enforces locks
       const raw = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
       raw.mainnetLock = false;
+      raw.config.risk.experimentalX250Enabled = true;
+      raw.config.risk.maxLeverageCap = 250;
       fs.writeFileSync(tmpFile, JSON.stringify(raw));
 
       const store2 = new DurableStore(tmpFile, true);
       assert.equal(store2.getState().mainnetLock, true, 'Reload must re-enforce mainnetLock');
+      assert.equal(store2.getState().config.risk.experimentalX250Enabled, false, 'Reload must disable X250');
+      assert.equal(store2.getState().config.risk.maxLeverageCap, 5, 'Reload must clamp maxLeverageCap to 5x');
       assert.equal(store2.getState().worker.recoveredFromRestart, true);
       assert.equal(store2.getState().positions.filter((p) => p.status === 'OPEN').length, 1);
 
-      // Close at profit and confirm compounding ledger entry
+      // Close at profit and confirm compounding ledger entry records 0% auto reinvestment by default
       const worker2 = new AutopilotWorker(store2, feed, jup);
       const closed = worker2.closePosition(opened.position.id, 195, 'TAKE_PROFIT_HIT');
       assert.equal(closed.ok, true);
       assert.equal(store2.getState().compoundingHistory.length, 1);
       assert.equal(store2.getState().compoundingHistory[0].verifiedRealizedOnly, true);
+      assert.equal(store2.getState().compoundingHistory[0].reinvestPct, 0);
+      assert.equal(store2.getState().compoundingHistory[0].reinvestedUsd, 0);
       assert.equal(store2.verifyChain().valid, true);
     } finally {
       if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
@@ -694,20 +829,26 @@ describe('GODS PERPS AI — V1.0 Partial Close, TP/SL Lifecycle, Divergence Guar
     assert.ok(badSlTp.reasons.some((r) => r.includes('stop-loss')));
     assert.ok(badSlTp.reasons.some((r) => r.includes('take-profit')));
 
-    // Position size exceeding live Jupiter pool liquidity must be blocked
+    // Position size exceeding live Jupiter pool liquidity must be blocked (with larger realized equity so risk-sized notional > $12,000)
+    const oversizedCapital = {
+      ...state.capital,
+      initialCapitalUsd: 200_000,
+      availableCollateralUsd: 200_000,
+      peakEquityUsd: 200_000,
+    };
     const oversizedForPool = evaluateTradeRisk({
       decision: {
         asset: 'SOL',
         action: 'LONG',
         confidence: 90,
-        recommendedLeverage: 10,
-        stopLossPrice: 175,
+        recommendedLeverage: 5,
+        stopLossPrice: 176.4,
         takeProfitPrice: 195,
       },
       market: makeFreshMarket(180, {
         poolInfo: {
           mint: 'So11111111111111111111111111111111111111112',
-          longAvailableLiquidityUsd: 12_000, // passes $10k min, but < $20,000 size!
+          longAvailableLiquidityUsd: 12_000, // passes $10k min, but < ~$22k risk-sized notional!
           shortAvailableLiquidityUsd: 100_000,
           longBorrowRatePercentPerHour: 0.002,
           shortBorrowRatePercentPerHour: 0.002,
@@ -720,10 +861,9 @@ describe('GODS PERPS AI — V1.0 Partial Close, TP/SL Lifecycle, Divergence Guar
         },
       }),
       config: state.config,
-      capital: state.capital,
+      capital: oversizedCapital,
       openPositions: [],
-      requestedCollateralUsd: 2_000,
-      requestedLeverage: 10,
+      requestedLeverage: 5,
     });
     assert.equal(oversizedForPool.approved, false);
     assert.ok(oversizedForPool.reasons.some((r) => r.includes('exceeds live Jupiter')));
@@ -1049,3 +1189,110 @@ describe('GODS PERPS AI — Environment Configuration & Network Identity', () =>
   });
 });
 
+describe('GODS PERPS AI — V1.0 Tx Instruction Decoding, Smart Money Honesty & Bun CI', () => {
+  it('decodes real serialized Solana transactions, enforces wallet identity separation, and blocks KMS without keyRef', async () => {
+    const payer = (await Keypair.generate()).publicKey;
+    const tx = new Transaction({
+      recentBlockhash: '11111111111111111111111111111111' as never,
+      feePayer: payer,
+    });
+    tx.add(
+      new TransactionInstruction({
+        keys: [],
+        programId: new PublicKey(JUPITER_PERPS_PROGRAM_ID),
+        data: Buffer.from([1, 2, 3]),
+      })
+    );
+    const b64 = Buffer.from(
+      await tx.serialize({ requireAllSignatures: false, verifySignatures: false })
+    ).toString('base64');
+    const decoded = decodeSerializedTransactionPrograms(b64);
+    assert.equal(decoded.ok, true, decoded.error ?? undefined);
+    assert.ok(decoded.programIds.includes(JUPITER_PERPS_PROGRAM_ID));
+    assert.equal(validateTransactionProgramAllowlist(decoded.programIds).valid, true);
+
+    // Rejects malformed base64 payload
+    assert.equal(decodeSerializedTransactionPrograms('not-a-tx').ok, false);
+
+    // Rejects unauthorized program instruction
+    const evilProgram = (await Keypair.generate()).publicKey;
+    const badTx = new Transaction({
+      recentBlockhash: '11111111111111111111111111111111' as never,
+      feePayer: payer,
+    });
+    badTx.add(
+      new TransactionInstruction({
+        keys: [],
+        programId: evilProgram,
+        data: Buffer.from([9]),
+      })
+    );
+    const badB64 = Buffer.from(
+      await badTx.serialize({ requireAllSignatures: false, verifySignatures: false })
+    ).toString('base64');
+    const badDecoded = decodeSerializedTransactionPrograms(badB64);
+    assert.equal(badDecoded.ok, true, badDecoded.error ?? undefined);
+    assert.equal(validateTransactionProgramAllowlist(badDecoded.programIds).valid, false);
+
+    // Wallet identity separation & KMS adapter interface remain strictly guarded
+    const devKp = (await Keypair.generate()).publicKey.toBase58();
+    const mainKp = (await Keypair.generate()).publicKey.toBase58();
+    const prevDev = process.env.DEVNET_SIGNER_PUBKEY;
+    const prevMain = process.env.TRADING_SIGNER_PUBKEY;
+    try {
+      process.env.DEVNET_SIGNER_PUBKEY = devKp;
+      process.env.TRADING_SIGNER_PUBKEY = mainKp;
+      assert.equal(verifyWalletIdentity(devKp, 'MAINNET').ok, false);
+      assert.equal(verifyWalletIdentity(mainKp, 'DEVNET').ok, false);
+      assert.equal(verifyWalletIdentity(mainKp, 'MAINNET').ok, true);
+      assert.equal(verifyWalletIdentity('invalid-pubkey', 'MAINNET').ok, false);
+
+      const kms = getKmsSignerAdapter();
+      const signAttempt = await kms.signTransaction({
+        network: 'MAINNET',
+        walletPubkey: mainKp,
+        serializedTxBase64: b64,
+        notionalUsd: 100,
+      });
+      assert.equal(signAttempt.ok, false);
+      assert.equal(signAttempt.status, 'BLOCKED');
+    } finally {
+      if (prevDev === undefined) delete process.env.DEVNET_SIGNER_PUBKEY;
+      else process.env.DEVNET_SIGNER_PUBKEY = prevDev;
+      if (prevMain === undefined) delete process.env.TRADING_SIGNER_PUBKEY;
+      else process.env.TRADING_SIGNER_PUBKEY = prevMain;
+    }
+  });
+
+  it('reports honest NOT_CONFIGURED Smart Money status when SMART_MONEY_WALLETS is unset', async () => {
+    const prev = process.env.SMART_MONEY_WALLETS;
+    delete process.env.SMART_MONEY_WALLETS;
+    try {
+      const provider = new JupiterSmartMoneyProvider();
+      const status = await provider.refresh();
+      assert.equal(status.configured, false);
+      assert.equal(status.status, 'NOT_CONFIGURED');
+      assert.equal(status.trackedWalletsCount, 0);
+      assert.equal(status.wallets.length, 0);
+      assert.equal(status.signals.length, 0);
+    } finally {
+      if (prev !== undefined) process.env.SMART_MONEY_WALLETS = prev;
+    }
+  });
+
+  it('uses bun.lock and frozen Bun install in .github/workflows/ci.yml and separates runtime data in .gitignore', () => {
+    const ciPath = path.resolve(process.cwd(), '.github/workflows/ci.yml');
+    assert.ok(fs.existsSync(ciPath), '.github/workflows/ci.yml must exist');
+    const ci = fs.readFileSync(ciPath, 'utf8');
+    assert.ok(ci.includes('bun.lock'));
+    assert.ok(ci.includes('bun install --frozen-lockfile'));
+    assert.ok(!ci.includes('npm ci'));
+
+    const relPath = path.resolve(process.cwd(), '.github/workflows/release.yml');
+    assert.ok(fs.existsSync(relPath), '.github/workflows/release.yml must exist');
+
+    const gitignore = fs.readFileSync(path.resolve(process.cwd(), '.gitignore'), 'utf8');
+    assert.ok(gitignore.includes('data/'));
+    assert.ok(gitignore.includes('backups/'));
+  });
+});

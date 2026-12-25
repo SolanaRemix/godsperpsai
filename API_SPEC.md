@@ -9,6 +9,8 @@ All mutation endpoints enforce role-based access control via `Authorization: Bea
 - `GET /api/state` — Full dashboard snapshot including `markets` (with live Jupiter v1 `poolInfo`, `jupiterPrice`, `priceDivergencePct`), `positions`, `positionRequests`, `capital`, `signer`, `auth`, `network`, `db`, `auditLog`, `releaseGates`, `alerts`, `backtestRuns`.
 - `GET /api/stream` — Server-Sent Events stream pushing tick updates and heartbeats.
 - `GET /api/audit/verify` — Verifies every consecutive SHA-256 hash link from `GENESIS`.
+- `GET /api/env/status` — Environment & credential readiness report (zero-secret boolean status, public RPC defaults, `SQL_PORT`/`SQL_SSL` validation, `mainnetExecutionLock: true`).
+- `GET /api/smart-money/status` — Smart Money background intelligence status (`NOT_CONFIGURED` / 0 wallets when `SMART_MONEY_WALLETS` is unset; advisory only).
 - `GET /api/alerts/status` — Masked Discord/Telegram webhook configuration and delivery history.
 - `GET /api/docs/:name` — Allowlisted single-source-of-truth markdown docs.
 
@@ -23,7 +25,7 @@ All mutation endpoints enforce role-based access control via `Authorization: Bea
 - `POST /api/network/switch` *(ADMIN)* — Switches between isolated `PAPER` and `DEVNET` buckets. Refuses `MAINNET` (HTTP `403`). Refuses switch when open positions exist, requests are pending, or Autopilot is `RUNNING` (HTTP `409`).
 
 ## Configuration & Safety
-- `PATCH /api/config` *(ADMIN)* — Updates Autopilot status, direction mode, selected assets, Gemini flag, and deterministic risk caps. Rejects starting Autopilot outside `PAPER` mode while real execution is locked.
+- `PATCH /api/config` *(ADMIN)* — Updates Autopilot status, direction mode, selected assets, Gemini flag, and deterministic risk caps (`riskPerTradePct`, `maxAggregateOpenRiskPct`, `maintenanceMarginRatio`). Rejects `experimentalX250Enabled: true`, clamps `maxLeverageCap`/`defaultLeverage` to `5x`, and rejects starting Autopilot outside `PAPER` mode while real execution is locked.
 - `POST /api/kill-switch` *(OPERATOR to activate; ADMIN/OWNER to clear)* — Emergency halt closing all open paper positions and locking trading.
 - `POST /api/signer/revoke` *(ADMIN to revoke; OWNER to lift)* — Emergency revocation of isolated signer authority.
 - `POST /api/risk/reset-cooldown` *(ADMIN)* — Resets consecutive loss brake and cooldown after review.

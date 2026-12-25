@@ -2,15 +2,17 @@
 
 ## 1. Execution Safety Locks
 - **Mainnet Execution Lock**: `MAINNET_EXECUTION_LOCK = true` enforced in server code, `NetworkController`, `JupiterPerpsAdapter`, and `DurableStore` reload recovery (tampering `mainnetLock: false` on disk is overwritten back to `true`).
+- **Hard V1.0 Leverage Ceiling**: `experimentalX250Enabled` is forced `false` and `maxLeverageCap` is clamped to `5x` across `server/risk.ts`, `server/aiEngine.ts`, `PATCH /api/config`, and `DurableStore.load()` recovery.
 - **Network Switch Guard**: Refuses `MAINNET` switch (`HTTP 403`). Refuses `PAPER <-> DEVNET` switch when open positions exist, requests are pending, or Autopilot is `RUNNING` (`HTTP 409`).
 - **Devnet Honesty Guard**: Devnet execution is blocked because `PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu` is `executable: false` on Solana Devnet.
 
 ## 2. Signer & KMS/HSM Security (`server/signer.ts`)
 - **Zero browser private keys**: No wallet private keys or seed phrases are ever requested, accepted, or stored in the browser.
+- **Instruction Decoding**: `decodeSerializedTransactionPrograms()` deserializes both legacy `Transaction` and v0 `VersionedTransaction` base64 payloads to extract every invoked program ID **before** allowlist verification or RPC simulation in `server/jupiter.ts`.
 - **Program ID Allowlist**: `validateTransactionProgramAllowlist()` restricts transactions exclusively to Jupiter Perpetuals (`PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu`) and core Solana system/token/compute/memo programs.
-- **Wallet-Network Separation**: `DEVNET_SIGNER_PUBKEY` is rejected for `MAINNET` signing, and `TRADING_SIGNER_PUBKEY` is rejected for `DEVNET` signing.
+- **Wallet Identity & Network Separation**: `verifyWalletIdentity()` validates base58 Solana pubkeys, forbids identical Devnet/Mainnet keys, rejects `DEVNET_SIGNER_PUBKEY` for `MAINNET`, and rejects `TRADING_SIGNER_PUBKEY` for `DEVNET`.
 - **Spend & Velocity Limits**: Daily USD spending cap + daily transaction count cap (`SIGNER_DAILY_TX_LIMIT`, default 25).
-- **KMS/HSM Boundary**: Supports URI detection for AWS KMS, GCP KMS, HashiCorp Vault, and Turnkey; `signWithKmsBoundary()` always returns `BLOCKED` without real KMS credentials and unlocked mainnet. Never substitutes a fake software keypair.
+- **KMS/HSM Boundary**: `KmsSignerAdapter` / `getKmsSignerAdapter()` supports URI detection for AWS KMS, GCP KMS, HashiCorp Vault, and Turnkey; `signWithKmsBoundary()` always returns `BLOCKED` without real KMS credentials and unlocked mainnet. Never substitutes a fake software keypair.
 
 ## 3. Authentication, RBAC & Session Handling (`server/auth.ts`)
 - Password hashing uses Node `crypto.scryptSync` with per-user random salt and `crypto.timingSafeEqual`.

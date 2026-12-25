@@ -38,3 +38,7 @@ When PostgreSQL environment credentials are not provisioned in the hosting conta
 - `postgresConnected: false`
 - `status: "FALLBACK_JSON_WAL"`
 while persisting atomically to `data/gods-perps-state.json` (schemaVersion 2) with full SHA-256 audit hash-chain verification and restart recovery.
+
+## 4. Runtime Separation & Backup Tooling
+- Runtime state and backups are excluded from Git via `.gitignore` (`data/`, `backups/`, `*.state.json`).
+- Standalone backup script: `npx tsx scripts/backup.ts` creates an atomic snapshot in `backups/`, verifies the SHA-256 audit hash chain, and prints the safe `pg_dump` command hint when PostgreSQL credentials are configured.

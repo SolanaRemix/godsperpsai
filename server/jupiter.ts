@@ -10,6 +10,10 @@ import {
   getMaxLeverageForSize,
 } from './risk.ts';
 import {
+  decodeSerializedTransactionPrograms,
+  validateTransactionProgramAllowlist,
+} from './signer.ts';
+import {
   AssetSymbol,
   JUPITER_CUSTODY_INFO,
   JUPITER_PERPS_PROGRAM_ID,
@@ -644,7 +648,34 @@ export class JupiterPerpsAdapter {
           unitsConsumed: null,
         };
       }
-      // Always validate cluster genesis hash before sending any simulation payload
+      // 1. Decode transaction instructions and enforce program allowlist BEFORE RPC simulation
+      const decoded = decodeSerializedTransactionPrograms(serializedTxBase64);
+      if (!decoded.ok) {
+        return {
+          simulated: false,
+          ok: false,
+          network,
+          networkIdentityVerified: false,
+          programIdsFound: [],
+          error: `Transaction decode failed: ${decoded.error}`,
+          logs: [],
+          unitsConsumed: null,
+        };
+      }
+      const allowlist = validateTransactionProgramAllowlist(decoded.programIds);
+      if (!allowlist.valid) {
+        return {
+          simulated: false,
+          ok: false,
+          network,
+          networkIdentityVerified: false,
+          programIdsFound: decoded.programIds,
+          error: allowlist.error ?? 'Program allowlist rejected transaction.',
+          logs: [],
+          unitsConsumed: null,
+        };
+      }
+      // 2. Always validate cluster genesis hash before sending any simulation payload
       const identity = await this.validateNetworkIdentity(network);
       if (!identity.ok) {
         return {
@@ -652,7 +683,7 @@ export class JupiterPerpsAdapter {
           ok: false,
           network,
           networkIdentityVerified: false,
-          programIdsFound: [],
+          programIdsFound: decoded.programIds,
           error: identity.error ?? `${network} network identity verification failed.`,
           logs: [],
           unitsConsumed: null,
@@ -687,7 +718,7 @@ export class JupiterPerpsAdapter {
           ok: false,
           network,
           networkIdentityVerified: true,
-          programIdsFound: [],
+          programIdsFound: decoded.programIds,
           error: `RPC simulation HTTP ${resp.status}`,
           logs: [],
           unitsConsumed: null,
@@ -703,7 +734,7 @@ export class JupiterPerpsAdapter {
           ok: false,
           network,
           networkIdentityVerified: true,
-          programIdsFound: [],
+          programIdsFound: decoded.programIds,
           error: json.error.message || 'RPC simulation rejected',
           logs: [],
           unitsConsumed: null,
@@ -716,7 +747,7 @@ export class JupiterPerpsAdapter {
         ok: !hasErr,
         network,
         networkIdentityVerified: true,
-        programIdsFound: [],
+        programIdsFound: decoded.programIds,
         error: hasErr ? JSON.stringify(val?.err) : null,
         logs: Array.isArray(val?.logs) ? val!.logs!.slice(0, 30) : [],
         unitsConsumed: typeof val?.unitsConsumed === 'number' ? val.unitsConsumed : null,

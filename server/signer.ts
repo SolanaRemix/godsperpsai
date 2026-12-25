@@ -1,3 +1,4 @@
+import { PublicKey, Transaction, VersionedTransaction } from '@solana/web3.js';
 import { maskPubkey } from './env.ts';
 import {
   AutopilotConfig,
@@ -225,5 +226,161 @@ export async function signWithKmsBoundary(_params: {
     ok: false,
     status: 'BLOCKED',
     reason: `KMS provider ${provider} adapter boundary reached, but signing remains strictly blocked by MAINNET_EXECUTION_LOCK=true.`,
+  };
+}
+
+export interface DecodedTransactionPrograms {
+  ok: boolean;
+  txVersion: 'legacy' | 'v0' | 'unknown';
+  instructionCount: number;
+  programIds: string[];
+  signerCount: number;
+  error: string | null;
+}
+
+/**
+ * Decodes a base64 serialized Solana transaction (legacy or v0 VersionedTransaction)
+ * to extract every invoked program ID before allowlist enforcement or RPC simulation.
+ */
+export function decodeSerializedTransactionPrograms(
+  serializedTxBase64: string
+): DecodedTransactionPrograms {
+  if (!serializedTxBase64 || typeof serializedTxBase64 !== 'string') {
+    return {
+      ok: false,
+      txVersion: 'unknown',
+      instructionCount: 0,
+      programIds: [],
+      signerCount: 0,
+      error: 'Missing base64 serialized transaction payload.',
+    };
+  }
+  const raw = Buffer.from(serializedTxBase64, 'base64');
+  if (raw.length < 32) {
+    return {
+      ok: false,
+      txVersion: 'unknown',
+      instructionCount: 0,
+      programIds: [],
+      signerCount: 0,
+      error: 'Serialized transaction payload is too short to decode.',
+    };
+  }
+  try {
+    const vtx = VersionedTransaction.deserialize(new Uint8Array(raw));
+    const staticKeys = vtx.message.staticAccountKeys;
+    const progIds = new Set<string>();
+    const instructions = vtx.message.compiledInstructions ?? [];
+    for (const ix of instructions) {
+      const pk = staticKeys[ix.programIdIndex];
+      if (pk) progIds.add(pk.toBase58());
+    }
+    return {
+      ok: true,
+      txVersion: vtx.version === 0 ? 'v0' : 'legacy',
+      instructionCount: instructions.length,
+      programIds: Array.from(progIds),
+      signerCount: vtx.message.header.numRequiredSignatures,
+      error: null,
+    };
+  } catch {
+    try {
+      const legacy = Transaction.from(raw);
+      const progIds = new Set<string>();
+      for (const ix of legacy.instructions) {
+        progIds.add(ix.programId.toBase58());
+      }
+      return {
+        ok: true,
+        txVersion: 'legacy',
+        instructionCount: legacy.instructions.length,
+        programIds: Array.from(progIds),
+        signerCount: legacy.signatures.length,
+        error: null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        txVersion: 'unknown',
+        instructionCount: 0,
+        programIds: [],
+        signerCount: 0,
+        error: err instanceof Error ? err.message : 'Unable to deserialize Solana transaction.',
+      };
+    }
+  }
+}
+
+export function verifyWalletIdentity(
+  walletPubkey: string,
+  network: 'DEVNET' | 'MAINNET'
+): { ok: boolean; error: string | null } {
+  const trimmed = (walletPubkey ?? '').trim();
+  if (!trimmed) {
+    return { ok: false, error: `${network} wallet public key is missing.` };
+  }
+  try {
+    const pk = new PublicKey(trimmed);
+    const normalized = pk.toBase58();
+    const devnetPub = (process.env.DEVNET_SIGNER_PUBKEY ?? '').trim();
+    const mainnetPub = (process.env.TRADING_SIGNER_PUBKEY ?? '').trim();
+    if (devnetPub && mainnetPub && devnetPub === mainnetPub) {
+      return {
+        ok: false,
+        error: 'DEVNET_SIGNER_PUBKEY and TRADING_SIGNER_PUBKEY must never be identical.',
+      };
+    }
+    if (network === 'MAINNET' && devnetPub && normalized === devnetPub) {
+      return { ok: false, error: 'Devnet test wallet rejected for Mainnet execution.' };
+    }
+    if (network === 'DEVNET' && mainnetPub && normalized === mainnetPub) {
+      return { ok: false, error: 'Mainnet trading wallet rejected for Devnet execution.' };
+    }
+    return { ok: true, error: null };
+  } catch {
+    return { ok: false, error: `Invalid Solana base58 public key for ${network}.` };
+  }
+}
+
+export interface KmsSignerAdapter {
+  readonly provider: SignerStatus['kmsProvider'];
+  isConfigured(): boolean;
+  signTransaction(params: {
+    network: 'DEVNET' | 'MAINNET';
+    walletPubkey: string;
+    serializedTxBase64: string;
+    notionalUsd: number;
+  }): Promise<{ ok: false; status: 'BLOCKED'; reason: string }>;
+}
+
+export function getKmsSignerAdapter(): KmsSignerAdapter {
+  const provider = detectKmsProvider();
+  return {
+    provider,
+    isConfigured: () => provider !== 'NONE',
+    async signTransaction(params) {
+      const walletCheck = verifyWalletIdentity(params.walletPubkey, params.network);
+      if (!walletCheck.ok) {
+        return {
+          ok: false,
+          status: 'BLOCKED',
+          reason: walletCheck.error ?? 'Wallet identity verification failed.',
+        };
+      }
+      const decoded = decodeSerializedTransactionPrograms(params.serializedTxBase64);
+      if (!decoded.ok) {
+        return {
+          ok: false,
+          status: 'BLOCKED',
+          reason: `Instruction decode failed: ${decoded.error}`,
+        };
+      }
+      return signWithKmsBoundary({
+        network: params.network,
+        serializedTxBase64: params.serializedTxBase64,
+        programIds: decoded.programIds,
+        notionalUsd: params.notionalUsd,
+      });
+    },
   };
 }
