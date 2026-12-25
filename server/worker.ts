@@ -125,6 +125,10 @@ export class AutopilotWorker {
         s.capital.dailyNotionalDayKey = today;
         s.capital.dailyNotionalUsedUsd = 0;
       }
+      if (s.dailyTxCountDayKey !== today) {
+        s.dailyTxCountDayKey = today;
+        s.dailyTxCount = 0;
+      }
 
       let totalUnrealized = 0;
       let totalLocked = 0;
@@ -223,8 +227,9 @@ export class AutopilotWorker {
       params.idempotencyKey ?? `open-${params.asset}-${params.side}-${params.decision.id}`;
     const seenKeys = new Set(state.idempotencyKeys);
 
-    // Block immediately if user requested MAINNET while lock is active
-    if (state.mainnetLock && state.config.requestedMode === 'MAINNET') {
+    // Block immediately if active network is MAINNET or DEVNET (where program is not executable)
+    const activeNet = state.activeNetwork ?? state.config.requestedMode;
+    if (activeNet === 'MAINNET' || state.config.requestedMode === 'MAINNET') {
       const blocked = this.jupiter.attemptMainnetOrder({
         asset: params.asset,
         side: params.side,
@@ -237,6 +242,16 @@ export class AutopilotWorker {
         message: blocked.reason,
       });
       return { ok: false, reasons: [blocked.reason] };
+    }
+    if (activeNet === 'DEVNET') {
+      const msg = 'DEVNET execution unavailable: official Jupiter Perps program (PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu) is not deployed as executable on Solana Devnet.';
+      this.store.appendAudit({
+        category: 'TRADE_REJECTED',
+        severity: 'BLOCKED',
+        asset: params.asset,
+        message: msg,
+      });
+      return { ok: false, reasons: [msg] };
     }
 
     this.transitionLifecycle(
@@ -336,6 +351,11 @@ export class AutopilotWorker {
       positionPda,
       lifecycleState: 'POSITION_MONITORING',
       decisionId: params.decision.id,
+      poolLiquidityAtOpenUsd: market.poolInfo
+        ? params.side === 'LONG'
+          ? market.poolInfo.longAvailableLiquidityUsd
+          : market.poolInfo.shortAvailableLiquidityUsd
+        : null,
     };
 
     this.store.mutate((s) => {
@@ -353,7 +373,27 @@ export class AutopilotWorker {
       s.capital.dailyNotionalUsedUsd = Number(
         (s.capital.dailyNotionalUsedUsd + pos.sizeUsd).toFixed(2)
       );
+      s.dailyTxCount = (s.dailyTxCount ?? 0) + 1;
       s.positions.unshift(pos);
+      const reqList = s.positionRequests ?? [];
+      reqList.unshift({
+        id: `req-${crypto.randomBytes(3).toString('hex')}`,
+        positionId: pos.id,
+        network: 'PAPER',
+        requestType: 'OPEN',
+        status: 'CONFIRMED',
+        asset: pos.asset,
+        side: pos.side,
+        sizeUsdDelta: pos.sizeUsd,
+        triggerPriceUsd: pos.entryPrice,
+        positionRequestPubkey: null,
+        txSignature: null,
+        idempotencyKey,
+        error: null,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      s.positionRequests = reqList.slice(0, 200);
       s.worker.lifecycleState = 'POSITION_MONITORING';
     });
 
@@ -499,6 +539,26 @@ export class AutopilotWorker {
               ).toFixed(2)
             )
           : 0;
+      s.dailyTxCount = (s.dailyTxCount ?? 0) + 1;
+      const reqList = s.positionRequests ?? [];
+      reqList.unshift({
+        id: `req-${crypto.randomBytes(3).toString('hex')}`,
+        positionId: target.id,
+        network: target.mode,
+        requestType: 'CLOSE',
+        status: 'CONFIRMED',
+        asset: target.asset,
+        side: target.side,
+        sizeUsdDelta: target.sizeUsd,
+        triggerPriceUsd: exitPrice,
+        positionRequestPubkey: null,
+        txSignature: null,
+        idempotencyKey: `close-${target.id}-${now}`,
+        error: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      s.positionRequests = reqList.slice(0, 200);
       s.worker.lifecycleState = 'COOLDOWN';
     });
 
@@ -543,6 +603,110 @@ export class AutopilotWorker {
     return { ok: true, position: pos };
   }
 
+  partialClosePosition(
+    positionId: string,
+    closeFraction: number,
+    exitPriceOverride?: number,
+    reason = 'PARTIAL_CLOSE'
+  ): { ok: boolean; position?: Position; realizedPnlUsd?: number; error?: string } {
+    if (!Number.isFinite(closeFraction) || closeFraction <= 0.05 || closeFraction >= 0.99) {
+      return { ok: false, error: 'Partial close fraction must be between 0.05 and 0.99.' };
+    }
+    const state = this.store.getState();
+    const pos = state.positions.find((p) => p.id === positionId);
+    if (!pos) return { ok: false, error: 'Position not found' };
+    if (pos.status === 'CLOSED') return { ok: false, error: 'Position already closed' };
+
+    const snap = this.market.getSnapshot(pos.asset);
+    const exitPrice =
+      exitPriceOverride && exitPriceOverride > 0
+        ? exitPriceOverride
+        : snap && snap.price > 0
+        ? snap.price
+        : pos.markPrice;
+
+    const closedSize = Number((pos.sizeUsd * closeFraction).toFixed(2));
+    const closedCollateral = Number((pos.collateralUsd * closeFraction).toFixed(2));
+    const allocatedOpenFee = Number((pos.openFeeUsd * closeFraction).toFixed(4));
+    const allocatedBorrow = Number((pos.accumulatedBorrowFeeUsd * closeFraction).toFixed(4));
+    const closeFeeUsd = Number(((closedSize * JUPITER_OPEN_CLOSE_FEE_BPS) / 10_000).toFixed(4));
+    const priceDiffPct =
+      pos.side === 'LONG'
+        ? (exitPrice - pos.entryPrice) / pos.entryPrice
+        : (pos.entryPrice - exitPrice) / pos.entryPrice;
+    const netRealized = Number(
+      Math.max(-closedCollateral, closedSize * priceDiffPct - allocatedOpenFee - closeFeeUsd - allocatedBorrow).toFixed(2)
+    );
+    const now = Date.now();
+
+    this.store.mutate((s) => {
+      const target = s.positions.find((p) => p.id === positionId);
+      if (!target) return;
+      const capitalBefore = s.capital.availableCollateralUsd + s.capital.lockedCollateralUsd;
+      target.sizeUsd = Number((target.sizeUsd - closedSize).toFixed(2));
+      target.collateralUsd = Number((target.collateralUsd - closedCollateral).toFixed(2));
+      target.openFeeUsd = Number(Math.max(0, target.openFeeUsd - allocatedOpenFee).toFixed(4));
+      target.accumulatedBorrowFeeUsd = Number(Math.max(0, target.accumulatedBorrowFeeUsd - allocatedBorrow).toFixed(4));
+      target.partialClosedSizeUsd = Number(((target.partialClosedSizeUsd ?? 0) + closedSize).toFixed(2));
+      target.realizedPnlUsd = Number(((target.realizedPnlUsd ?? 0) + netRealized).toFixed(2));
+      target.markPrice = exitPrice;
+
+      s.capital.lockedCollateralUsd = Number(Math.max(0, s.capital.lockedCollateralUsd - closedCollateral).toFixed(2));
+      s.capital.availableCollateralUsd = Number((s.capital.availableCollateralUsd + Math.max(0, closedCollateral + netRealized)).toFixed(2));
+      s.capital.realizedProfitTotalUsd = Number((s.capital.realizedProfitTotalUsd + netRealized).toFixed(2));
+      s.capital.realizedProfitTodayUsd = Number((s.capital.realizedProfitTodayUsd + netRealized).toFixed(2));
+      s.capital.totalFeesPaidUsd = Number((s.capital.totalFeesPaidUsd + closeFeeUsd).toFixed(4));
+      s.dailyTxCount = (s.dailyTxCount ?? 0) + 1;
+
+      if (netRealized > 0) {
+        const reinvestPct = s.config.risk.reinvestRealizedProfitPct;
+        const reinvestedUsd = Number(((netRealized * reinvestPct) / 100).toFixed(2));
+        s.compoundingHistory.unshift({
+          id: `cmp-${crypto.randomBytes(3).toString('hex')}`,
+          timestamp: now,
+          positionId: target.id,
+          realizedPnlUsd: netRealized,
+          reinvestPct,
+          reinvestedUsd,
+          reservedUsd: Number((netRealized - reinvestedUsd).toFixed(2)),
+          capitalBeforeUsd: Number(capitalBefore.toFixed(2)),
+          capitalAfterUsd: Number((capitalBefore + netRealized).toFixed(2)),
+          verifiedRealizedOnly: true,
+        });
+      }
+
+      const reqList = s.positionRequests ?? [];
+      reqList.unshift({
+        id: `req-${crypto.randomBytes(3).toString('hex')}`,
+        positionId: target.id,
+        network: target.mode,
+        requestType: 'DECREASE',
+        status: 'CONFIRMED',
+        asset: target.asset,
+        side: target.side,
+        sizeUsdDelta: closedSize,
+        triggerPriceUsd: exitPrice,
+        positionRequestPubkey: null,
+        txSignature: null,
+        idempotencyKey: `dec-${target.id}-${now}`,
+        error: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      s.positionRequests = reqList.slice(0, 200);
+    });
+
+    this.store.appendAudit({
+      category: 'POSITION_CLOSED',
+      severity: netRealized >= 0 ? 'INFO' : 'WARN',
+      asset: pos.asset,
+      message: `PAPER partial close (${Math.round(closeFraction * 100)}%, ${reason}): ${pos.side} ${pos.asset} $${closedSize.toFixed(2)} @ $${exitPrice.toFixed(2)}. Net realized: ${netRealized >= 0 ? '+' : ''}$${netRealized.toFixed(2)}.`,
+      data: { positionId: pos.id, closeFraction, closedSize, exitPrice, netRealized },
+    });
+    this.broadcast('state');
+    return { ok: true, position: pos, realizedPnlUsd: netRealized };
+  }
+
   updatePositionTpSl(
     positionId: string,
     stopLossPrice: number,
@@ -562,12 +726,51 @@ export class AutopilotWorker {
       return { ok: false, error: 'SHORT stop-loss must be above take-profit' };
     }
 
+    const now = Date.now();
     this.store.mutate((s) => {
       const target = s.positions.find((p) => p.id === positionId);
       if (target) {
         target.stopLossPrice = stopLossPrice;
         target.takeProfitPrice = takeProfitPrice;
       }
+      const reqList = s.positionRequests ?? [];
+      reqList.unshift(
+        {
+          id: `req-${crypto.randomBytes(3).toString('hex')}`,
+          positionId,
+          network: pos.mode,
+          requestType: 'SL',
+          status: 'CONFIRMED',
+          asset: pos.asset,
+          side: pos.side,
+          sizeUsdDelta: pos.sizeUsd,
+          triggerPriceUsd: stopLossPrice,
+          positionRequestPubkey: null,
+          txSignature: null,
+          idempotencyKey: `sl-${positionId}-${now}`,
+          error: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: `req-${crypto.randomBytes(3).toString('hex')}`,
+          positionId,
+          network: pos.mode,
+          requestType: 'TP',
+          status: 'CONFIRMED',
+          asset: pos.asset,
+          side: pos.side,
+          sizeUsdDelta: pos.sizeUsd,
+          triggerPriceUsd: takeProfitPrice,
+          positionRequestPubkey: null,
+          txSignature: null,
+          idempotencyKey: `tp-${positionId}-${now}`,
+          error: null,
+          createdAt: now,
+          updatedAt: now,
+        }
+      );
+      s.positionRequests = reqList.slice(0, 200);
     });
     this.store.appendAudit({
       category: 'RISK_INTERVENTION',
@@ -661,8 +864,10 @@ export class AutopilotWorker {
       });
 
       const currentState = this.store.getState();
+      const activeNet = currentState.activeNetwork ?? currentState.config.requestedMode;
       if (
         opts.analyzeAi &&
+        activeNet === 'PAPER' &&
         currentState.config.status === 'RUNNING' &&
         !currentState.config.killSwitchActive &&
         !currentState.config.signerRevoked

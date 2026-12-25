@@ -1,20 +1,29 @@
-# SECURITY.md — Isolation, Key Handling & Mainnet Lock
+# GODS PERPS AI — Security Architecture & Controls (V1.0 Stable)
 
-## Threat Model & Safeguards
-1. **No Private Keys in Browser or Repo**: The frontend receives only masked public-key metadata (`TRADING_SIGNER_PUBKEY`) and never accepts, stores, or transmits private keys or seed phrases.
-2. **Secret Redaction in Audit Logs**: `redactSecrets()` in `server/store.ts` scrubs API keys, base58 64-byte keypair strings, and sensitive field names (`private`, `secret`, `seed`, `mnemonic`, `token`, `password`) before writing any audit record.
-3. **Immutable Server-Side Mainnet Lock**: `MAINNET_EXECUTION_LOCK=true` is enforced in `server/store.ts`, `server/signer.ts`, `server/jupiter.ts`, and `server.ts`. Even mutating the JSON state file on disk cannot unlock mainnet on reload—`load()` resets `mainnetLock = true` and `ownerApprovedMainnet = false`.
-4. **Treasury Separation**: The isolated signer guard (`server/signer.ts`) strictly separates trading authority from treasury or admin wallets and enforces `dailySpendingLimitUsd` and emergency `signerRevoked`.
-5. **AI Cannot Override Risk**: All LLM outputs from `@google/genai` pass through deterministic `evaluateTradeRisk()` (`server/risk.ts`) before any order can be quoted or executed.
-6. **Input Validation & Path Confinement**: Every mutation route validates input with `zod`. `/api/docs/:name` validates against an explicit allowlist and `path.resolve` boundary check.
-7. **Server-Side Gemini API**: `GEMINI_API_KEY` stays strictly in `process.env` on the server; client calls `/api/ai/analyze`.
-8. **Tamper-Evident Audit Chain**: Every audit event links to `prevHash` via SHA-256. Any silent alteration breaks `/api/audit/verify`.
-9. **Alert Webhook SSRF & Secret Isolation**: Outbound webhook requests strictly allowlist official HTTPS endpoints (`discord.com`, `discordapp.com`, `canary.discord.com`, `ptb.discord.com` matching `/^\/api\/webhooks\/\d+\/[A-Za-z0-9_-]+$/`, and `api.telegram.org`), enforce `redirect: 'error'`, keep UI-entered credentials strictly in server runtime memory (never written plaintext to disk JSON), mask secrets in `GET /api/alerts/status`, and scrub Discord webhook URLs and Telegram bot tokens in `redactSecrets()`.
+## 1. Execution Safety Locks
+- **Mainnet Execution Lock**: `MAINNET_EXECUTION_LOCK = true` enforced in server code, `NetworkController`, `JupiterPerpsAdapter`, and `DurableStore` reload recovery (tampering `mainnetLock: false` on disk is overwritten back to `true`).
+- **Network Switch Guard**: Refuses `MAINNET` switch (`HTTP 403`). Refuses `PAPER <-> DEVNET` switch when open positions exist, requests are pending, or Autopilot is `RUNNING` (`HTTP 409`).
+- **Devnet Honesty Guard**: Devnet execution is blocked because `PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu` is `executable: false` on Solana Devnet.
 
-## Remaining External Prerequisites Before Mainnet Can Ever Unlock
-- Dedicated Solana Mainnet RPC (`SOLANA_RPC_URL` — Helius/QuickNode/Triton).
-- Isolated HSM/KMS-backed trading wallet (`TRADING_SIGNER_PUBKEY`, `ENCRYPTED_SIGNER_KEYREF`).
-- Optional persistent alerting secrets (`DISCORD_WEBHOOK_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`).
-- Independent third-party signer & smart-contract integration audit.
-- Small-value canary execution & on-chain finalized confirmation evidence.
-- Explicit owner sign-off covering all 12 gates.
+## 2. Signer & KMS/HSM Security (`server/signer.ts`)
+- **Zero browser private keys**: No wallet private keys or seed phrases are ever requested, accepted, or stored in the browser.
+- **Program ID Allowlist**: `validateTransactionProgramAllowlist()` restricts transactions exclusively to Jupiter Perpetuals (`PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu`) and core Solana system/token/compute/memo programs.
+- **Wallet-Network Separation**: `DEVNET_SIGNER_PUBKEY` is rejected for `MAINNET` signing, and `TRADING_SIGNER_PUBKEY` is rejected for `DEVNET` signing.
+- **Spend & Velocity Limits**: Daily USD spending cap + daily transaction count cap (`SIGNER_DAILY_TX_LIMIT`, default 25).
+- **KMS/HSM Boundary**: Supports URI detection for AWS KMS, GCP KMS, HashiCorp Vault, and Turnkey; `signWithKmsBoundary()` always returns `BLOCKED` without real KMS credentials and unlocked mainnet. Never substitutes a fake software keypair.
+
+## 3. Authentication, RBAC & Session Handling (`server/auth.ts`)
+- Password hashing uses Node `crypto.scryptSync` with per-user random salt and `crypto.timingSafeEqual`.
+- Bearer session tokens are HMAC-SHA256 signed (24h TTL) using `SESSION_SECRET` or a random per-process ephemeral secret.
+- Client holds Bearer tokens strictly in **JavaScript/React memory** (never `localStorage` or `sessionStorage`).
+- **First-Run Owner Claim**: When `GODS_OWNER_PASSCODE` is unset and no owner exists yet, `/api/auth/claim-owner` allows claiming the single `OWNER` account once, then locks permanently (`HTTP 409`).
+- **Security Headers**: Sets `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cache-Control: no-store` on `/api/*`. Deliberately omits `X-Frame-Options` so embedded preview frames render cleanly.
+
+## 4. Audit Integrity & Secret Redaction
+- Every sensitive action is appended to an immutable SHA-256 hash chain from `GENESIS`.
+- `redactSecrets()` strips `apiKey`, `privateKey`, `password`, `authorization`, `webhookUrl`, Discord webhook tokens, Telegram bot tokens, and Google API key patterns before persistence.
+- PostgreSQL migration enforces `trg_audit_events_immutable` blocking `UPDATE`/`DELETE` on `audit_events`.
+
+## 5. External Webhook SSRF Protection (`server/alerts.ts`)
+- Strictly allows only `https://discord.com/api/webhooks/...` and `https://api.telegram.org/bot...`.
+- Blocks `http://`, localhost, link-local metadata IPs (`169.254.169.254`), and arbitrary hosts with `redirect: 'error'`.

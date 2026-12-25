@@ -3,27 +3,55 @@ import {
   AlertEventKey,
   AlertStatusPublic,
   AssetSymbol,
+  AuthStatusPublic,
+  AuthUserPublic,
   BacktestRunResult,
   BacktestTimeframe,
   DashboardState,
+  DbHealthStatus,
   DirectionMode,
+  NetworkMode,
+  NetworkStatusPublic,
   RiskConfig,
   TradeSide,
 } from '../types';
 
+// Strictly in-memory session token storage (never localStorage or sessionStorage)
+let inMemoryAuthToken: string | null = null;
+let unauthorizedHandler: ((message: string) => void) | null = null;
+
+export function setAuthToken(token: string | null): void {
+  inMemoryAuthToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return inMemoryAuthToken;
+}
+
+export function setUnauthorizedHandler(fn: ((message: string) => void) | null): void {
+  unauthorizedHandler = fn;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (inMemoryAuthToken) {
+    headers.Authorization = `Bearer ${inMemoryAuthToken}`;
+  }
   const res = await fetch(url, {
     ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg =
       (data && (data.error || data.reason || (Array.isArray(data.reasons) ? data.reasons.join(' | ') : ''))) ||
       `Request failed (HTTP ${res.status})`;
+    if (res.status === 401 && unauthorizedHandler && !url.includes('/api/auth/')) {
+      unauthorizedHandler(msg);
+    }
     const err = new Error(msg) as Error & { status?: number; payload?: unknown };
     err.status = res.status;
     err.payload = data;
@@ -34,6 +62,42 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getState: () => requestJson<DashboardState>('/api/state'),
+
+  getDbHealth: () => requestJson<DbHealthStatus>('/api/db/health'),
+
+  getNetworkStatus: () => requestJson<NetworkStatusPublic>('/api/network/status'),
+
+  switchNetwork: (network: NetworkMode) =>
+    requestJson<{ ok: boolean; activeNetwork: NetworkMode; state: DashboardState }>('/api/network/switch', {
+      method: 'POST',
+      body: JSON.stringify({ network }),
+    }),
+
+  getAuthStatus: () => requestJson<AuthStatusPublic>('/api/auth/status'),
+
+  claimOwner: (username: string, password: string) =>
+    requestJson<{ ok: boolean; token: string; user: AuthUserPublic }>('/api/auth/claim-owner', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+
+  login: (username: string, password: string) =>
+    requestJson<{ ok: boolean; token: string; user: AuthUserPublic }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+
+  logout: () => {
+    setAuthToken(null);
+  },
+
+  listUsers: () => requestJson<{ users: AuthUserPublic[] }>('/api/auth/users'),
+
+  createUser: (username: string, password: string, role: 'ADMIN' | 'OPERATOR' | 'READ_ONLY') =>
+    requestJson<{ ok: boolean; user: AuthUserPublic }>('/api/auth/users', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, role }),
+    }),
 
   patchConfig: (body: {
     status?: 'RUNNING' | 'PAUSED' | 'STOPPED';
@@ -95,15 +159,26 @@ export const api = {
       body: JSON.stringify({ stopLossPrice, takeProfitPrice }),
     }),
 
+  partialClosePosition: (id: string, closeFraction: number) =>
+    requestJson<{ ok: boolean; realizedPnlUsd: number; state: DashboardState }>(
+      `/api/positions/${encodeURIComponent(id)}/partial-close`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ closeFraction }),
+      }
+    ),
+
   closePosition: (id: string) =>
     requestJson<{ ok: boolean; state: DashboardState }>(`/api/positions/${encodeURIComponent(id)}/close`, {
       method: 'POST',
     }),
 
-  attemptMainnetOrder: (asset: AssetSymbol, side: TradeSide, sizeUsd: number) =>
-    fetch('/api/mainnet/attempt-order', {
+  attemptMainnetOrder: (asset: AssetSymbol, side: TradeSide, sizeUsd: number) => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (inMemoryAuthToken) headers.Authorization = `Bearer ${inMemoryAuthToken}`;
+    return fetch('/api/mainnet/attempt-order', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ asset, side, sizeUsd }),
     }).then(async (r) => ({
       status: r.status,
@@ -112,9 +187,10 @@ export const api = {
         reason: string;
         state: DashboardState;
       },
-    })),
+    }));
+  },
 
-  checkRpc: () =>
+  checkRpc: (network: NetworkMode = 'MAINNET') =>
     requestJson<{
       ok: boolean;
       health: {
@@ -124,6 +200,7 @@ export const api = {
         latencyMs: number | null;
         slot: number | null;
         programAccountExists: boolean | null;
+        programOwner?: string | null;
         error: string | null;
       };
       onChain: {
@@ -133,7 +210,10 @@ export const api = {
         error: string | null;
       };
       state: DashboardState;
-    }>('/api/jupiter/rpc-check', { method: 'POST' }),
+    }>('/api/jupiter/rpc-check', {
+      method: 'POST',
+      body: JSON.stringify({ network }),
+    }),
 
   verifyAuditChain: () =>
     requestJson<{

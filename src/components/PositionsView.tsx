@@ -51,6 +51,22 @@ export function PositionsView({ state, onState, onNotify }: PositionsViewProps) 
     }
   }
 
+  async function handlePartialClose(id: string, fraction = 0.5) {
+    setBusy(true);
+    try {
+      const res = await api.partialClosePosition(id, fraction);
+      onState(res.state);
+      onNotify(
+        `Closed ${Math.round(fraction * 100)}% of position (Realized ${res.realizedPnlUsd >= 0 ? '+' : ''}${fmtUsd(res.realizedPnlUsd)}).`,
+        'info'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Partial close failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleClose(id: string) {
     setBusy(true);
     try {
@@ -271,6 +287,14 @@ export function PositionsView({ state, onState, onNotify }: PositionsViewProps) 
                           <button
                             type="button"
                             disabled={busy}
+                            onClick={() => handlePartialClose(pos.id, 0.5)}
+                            className="min-h-[32px] px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/25 text-xs font-sans font-medium text-amber-200 cursor-pointer whitespace-nowrap"
+                          >
+                            50%
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
                             onClick={() => handleClose(pos.id)}
                             className="min-h-[32px] px-2.5 rounded-lg bg-white/10 hover:bg-red-500/25 text-xs font-sans font-medium text-white cursor-pointer"
                           >
@@ -360,6 +384,64 @@ export function PositionsView({ state, onState, onNotify }: PositionsViewProps) 
           )}
         </section>
       </div>
+
+      {/* Position Requests Lifecycle */}
+      <section className="glass-panel rounded-2xl p-5 sm:p-6">
+        <h3 className="text-base font-semibold text-white pb-3 border-b border-white/10">
+          Position Request Lifecycle ({(state.positionRequests ?? []).length})
+        </h3>
+        {(state.positionRequests ?? []).length === 0 ? (
+          <p className="text-sm text-slate-400 py-6 text-center">
+            No order/TP/SL requests recorded in this network bucket yet.
+          </p>
+        ) : (
+          <div className="overflow-x-auto mt-2">
+            <table className="w-full text-left text-xs min-w-[680px]">
+              <thead className="text-slate-400 border-b border-white/10">
+                <tr>
+                  <th className="py-2 pr-3 font-medium">Type</th>
+                  <th className="py-2 px-3 font-medium">Market</th>
+                  <th className="py-2 px-3 font-medium">Network</th>
+                  <th className="py-2 px-3 font-medium text-right">Size Delta</th>
+                  <th className="py-2 px-3 font-medium text-right">Trigger</th>
+                  <th className="py-2 px-3 font-medium">Status</th>
+                  <th className="py-2 pl-3 font-medium text-right">Updated</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/10 font-mono-tabular">
+                {(state.positionRequests ?? []).slice(0, 25).map((r) => (
+                  <tr key={r.id}>
+                    <td className="py-2.5 pr-3 text-slate-200 font-semibold">{r.requestType}</td>
+                    <td className="py-2.5 px-3 text-white">
+                      <span className={r.side === 'LONG' ? 'text-emerald-400' : 'text-red-400'}>{r.side}</span>{' '}
+                      {r.asset}
+                    </td>
+                    <td className="py-2.5 px-3 text-slate-400">{r.network}</td>
+                    <td className="py-2.5 px-3 text-right text-slate-200">
+                      {r.sizeUsdDelta > 0 ? fmtUsd(r.sizeUsdDelta) : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right text-slate-300">
+                      {r.triggerPriceUsd ? fmtPrice(r.triggerPriceUsd, r.asset) : '—'}
+                    </td>
+                    <td
+                      className={`py-2.5 px-3 font-semibold ${
+                        r.status === 'CONFIRMED'
+                          ? 'text-emerald-400'
+                          : r.status === 'FAILED' || r.status === 'BLOCKED'
+                          ? 'text-red-400'
+                          : 'text-amber-300'
+                      }`}
+                    >
+                      {r.status}
+                    </td>
+                    <td className="py-2.5 pl-3 text-right text-slate-500">{fmtDateTime(r.updatedAt)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

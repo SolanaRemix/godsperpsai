@@ -1,30 +1,48 @@
-# API_SPEC.md — GODS PERPS AI Backend Endpoints
+# GODS PERPS AI — API Specification (V1.0 Stable)
 
-All routes are served under `/api/*` by `server.ts`. All request bodies are validated with `zod`.
+All mutation endpoints enforce role-based access control via `Authorization: Bearer <token>`. Unauthenticated callers receive HTTP `401`. Insufficient role receives HTTP `403`. Tokens are held strictly in browser memory (never `localStorage` or `sessionStorage`).
 
-| Method | Endpoint | Purpose | Enforcement |
-| --- | --- | --- | --- |
-| `GET` | `/api/health` | Liveness, worker ID, tick count, mainnet lock flag | Always reports `mainnetLock: true` |
-| `GET` | `/api/state` | Full dashboard state (config, capital, positions, decisions, audit tail, markets, signer, gates) | Never exposes private keys or raw secrets |
-| `GET` | `/api/stream` | Server-Sent Events (SSE) push channel for live ticks & state changes | Browser tab not required to keep worker running |
-| `PATCH` | `/api/config` | Update Autopilot status, direction mode, selected assets, Gemini toggle, and risk parameters | Returns `409` if starting while kill switch/revocation active; caps leverage at `50x` unless `experimentalX250Enabled: true` |
-| `POST` | `/api/kill-switch` | Activate global kill switch & emergency close all open paper positions, or clear switch (leaves PAUSED) | Logged as `CRITICAL` in hash chain |
-| `POST` | `/api/signer/revoke` | Toggle emergency isolated signer revocation | Halts Autopilot immediately |
-| `POST` | `/api/risk/reset-cooldown` | Clear consecutive-loss brake and cooldown after manual review | Audited |
-| `POST` | `/api/market/refresh` | Trigger immediate market refresh and TP/SL evaluation tick | Rate limited |
-| `POST` | `/api/ai/analyze` | Trigger immediate hybrid AI + deterministic analysis for one or all selected assets | Transparently records `aiError` if key unavailable |
-| `POST` | `/api/positions/paper-open` | Submit a manual paper trade order | Passes identical deterministic risk engine & idempotency guard |
-| `PATCH` | `/api/positions/:id/tpsl` | Update stop-loss and take-profit on an open paper position | Validates LONG SL < TP and SHORT SL > TP |
-| `POST` | `/api/positions/:id/close` | Close an open paper position and verify closure | Computes fees, realized PnL, compounding entry, cooldown |
-| `POST` | `/api/mainnet/attempt-order` | Test or submit a live mainnet order request | **Always returns HTTP 403 `BLOCKED`** and records `MAINNET_BLOCKED` audit entry |
-| `POST` | `/api/jupiter/rpc-check` | Read-only Solana RPC health & Jupiter Perps PDA position discovery | Never signs transactions |
-| `GET` | `/api/audit/verify` | Verify SHA-256 hash chain from `GENESIS` to latest event | Returns `{ valid, checkedCount, brokenAtSeq, reason }` |
-| `GET` | `/api/audit/export` | Download complete audit log as JSON | Redacted of secrets |
-| `POST` | `/api/paper/reset` | Reset paper capital to starting collateral | Preserves audit hash chain |
-| `GET` | `/api/docs/:name` | Read allowlisted spec markdown files | Strict path confinement |
-| `POST` | `/api/backtest/run` | Run zero-lookahead historical backtest on SOL/BTC/ETH with hybrid engine | Paper-only simulation; optional Gemini review with deterministic fallback |
-| `GET` | `/api/alerts/status` | Get alert preferences, delivery history, and masked channel status | Never returns plaintext webhook URLs or bot tokens |
-| `PUT` | `/api/alerts/preferences` | Update Discord/Telegram channel toggles and event subscriptions | Validated with `zod`; audited |
-| `POST` | `/api/alerts/discord` | Configure or clear runtime-memory Discord webhook URL | Strict HTTPS official Discord host allowlist; never persisted plaintext on disk |
-| `POST` | `/api/alerts/telegram` | Configure or clear runtime-memory Telegram bot token & chat ID | Strict bot token/chat ID validation; HTTPS `api.telegram.org` only |
-| `POST` | `/api/alerts/test` | Send a live test alert to configured Discord or Telegram channel | `redirect: 'error'`; records delivery status & errors |
+## Public Read-Only Endpoints
+- `GET /api/health` — Liveness, active network, worker ID, heartbeat, `mainnetLock: true`, `postgresConfigured`.
+- `GET /api/db/health` — Live PostgreSQL health check verifying `migrations/001_init.sql` (21 tables) or reporting honest `FALLBACK_JSON_WAL` status.
+- `GET /api/network/status` — Active network mode, Devnet/Mainnet RPC & wallet mask status, Devnet program executability, switch eligibility.
+- `GET /api/state` — Full dashboard snapshot including `markets` (with live Jupiter v1 `poolInfo`, `jupiterPrice`, `priceDivergencePct`), `positions`, `positionRequests`, `capital`, `signer`, `auth`, `network`, `db`, `auditLog`, `releaseGates`, `alerts`, `backtestRuns`.
+- `GET /api/stream` — Server-Sent Events stream pushing tick updates and heartbeats.
+- `GET /api/audit/verify` — Verifies every consecutive SHA-256 hash link from `GENESIS`.
+- `GET /api/alerts/status` — Masked Discord/Telegram webhook configuration and delivery history.
+- `GET /api/docs/:name` — Allowlisted single-source-of-truth markdown docs.
+
+## Authentication & RBAC
+- `GET /api/auth/status` — Returns `{ authenticated, user, setupRequired, envOwnerConfigured, enforcementActive }`.
+- `POST /api/auth/claim-owner` — One-time initial Owner setup (available only when `GODS_OWNER_PASSCODE` is unset and zero users exist). Locks permanently once claimed (HTTP `409`).
+- `POST /api/auth/login` — Verifies credentials via `scrypt` + `timingSafeEqual`; returns `{ ok, token, user }`.
+- `GET /api/auth/users` *(OWNER)* — Lists operator accounts (no password hashes or salts).
+- `POST /api/auth/users` *(OWNER)* — Creates `ADMIN`, `OPERATOR`, or `READ_ONLY` account.
+
+## Network Control
+- `POST /api/network/switch` *(ADMIN)* — Switches between isolated `PAPER` and `DEVNET` buckets. Refuses `MAINNET` (HTTP `403`). Refuses switch when open positions exist, requests are pending, or Autopilot is `RUNNING` (HTTP `409`).
+
+## Configuration & Safety
+- `PATCH /api/config` *(ADMIN)* — Updates Autopilot status, direction mode, selected assets, Gemini flag, and deterministic risk caps. Rejects starting Autopilot outside `PAPER` mode while real execution is locked.
+- `POST /api/kill-switch` *(OPERATOR to activate; ADMIN/OWNER to clear)* — Emergency halt closing all open paper positions and locking trading.
+- `POST /api/signer/revoke` *(ADMIN to revoke; OWNER to lift)* — Emergency revocation of isolated signer authority.
+- `POST /api/risk/reset-cooldown` *(ADMIN)* — Resets consecutive loss brake and cooldown after review.
+
+## Markets, Execution & Diagnostics
+- `POST /api/market/refresh` — Triggers immediate live market refresh across SOL/BTC/ETH.
+- `POST /api/ai/analyze` *(OPERATOR)* — Runs hybrid AI + deterministic strategy evaluation.
+- `POST /api/positions/paper-open` *(OPERATOR)* — Opens a paper position after full deterministic risk, tier, divergence, liquidity, and idempotency checks.
+- `PATCH /api/positions/:id/tpsl` *(OPERATOR)* — Updates Stop-Loss / Take-Profit prices and appends `PositionRequestRecord` entries.
+- `POST /api/positions/:id/partial-close` *(OPERATOR)* — Closes `closeFraction` (`0.05..0.99`) of an open position, realizing pro-rata PnL and compounding verified profits only.
+- `POST /api/positions/:id/close` *(OPERATOR)* — Full position close with compounding accounting and audit hash record.
+- `POST /api/mainnet/attempt-order` — Always refuses with HTTP `403` (`MAINNET_EXECUTION_LOCK`) and records an immutable audit event.
+- `POST /api/jupiter/rpc-check` — Probes Solana `MAINNET` or `DEVNET` RPC latency, slot, and `PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu` executability.
+- `GET /api/audit/export` *(ADMIN)* — Downloads full SHA-256 hash-chained audit JSON.
+- `POST /api/paper/reset` *(ADMIN)* — Resets paper collateral (only allowed in `PAPER` mode).
+
+## Backtesting & Alerts
+- `POST /api/backtest/run` *(OPERATOR)* — Runs zero-lookahead historical backtest on Coinbase candles.
+- `PUT /api/alerts/preferences` *(ADMIN)* — Updates channel and event notification toggles.
+- `POST /api/alerts/discord` *(ADMIN)* — Sets/clears memory Discord webhook URL (HTTPS allowlisted).
+- `POST /api/alerts/telegram` *(ADMIN)* — Sets/clears memory Telegram bot token & chat ID.
+- `POST /api/alerts/test` *(ADMIN)* — Dispatches verified test webhook alert.

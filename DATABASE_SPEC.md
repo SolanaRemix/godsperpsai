@@ -1,16 +1,40 @@
-# DATABASE_SPEC.md — Durable State & WAL Schema
+# GODS PERPS AI — Database Specification (V1.0 Stable)
 
-Current runtime persistence uses an atomic file-backed write-ahead state store (`data/gods-perps-state.json`) implemented in `server/store.ts` via write-to-temp-file + `fs.renameSync`. On restart, the store reloads safely, forces `mainnetLock = true`, rolls daily UTC loss/notional buckets, increments `worker.restartCount`, reconciles open positions, and appends a recovery audit entry.
+## 1. Authoritative Schema (`migrations/001_init.sql`)
+Complete idempotent PostgreSQL DDL defining **21 tables** and an append-only audit mutation trigger (`prevent_audit_mutation()`):
 
-## Core Entities
-- **`config` (`AutopilotConfig`)**: `status`, `requestedMode`, `directionMode`, `selectedAssets`, `useGeminiAnalysis`, `killSwitchActive`, `signerRevoked`, and nested `risk` (`RiskConfig`).
-- **`capital` (`CapitalState`)**: `initialCapitalUsd`, `availableCollateralUsd`, `lockedCollateralUsd`, `realizedProfitTotalUsd`, `realizedProfitTodayUsd`, `unrealizedPnlUsd`, `totalFeesPaidUsd`, `peakEquityUsd`, `currentDrawdownPct`, `consecutiveLosses`, `cooldownUntil`, `dailyNotionalUsedUsd`.
-- **`positions[]` (`Position`)**: `id`, `idempotencyKey`, `mode`, `asset`, `side`, `status`, `entryPrice`, `markPrice`, `sizeUsd`, `collateralUsd`, `leverage`, `liquidationPrice`, `stopLossPrice`, `takeProfitPrice`, `openFeeUsd`, `accumulatedBorrowFeeUsd`, `unrealizedPnlUsd`, `realizedPnlUsd`, `positionPda`, `openTxSignature` (`null` in paper mode), `onChainVerified`, `lifecycleState`.
-- **`decisions[]` (`AIDecision`)**: Hybrid AI / deterministic decisions with full indicator rationale, risk verdict, rejection reasons, fees, liquidation estimate, and max permitted size.
-- **`compoundingHistory[]` (`CompoundingEntry`)**: Strictly records positive verified realized profit splits (`reinvestedUsd` vs `reservedUsd`), never unrealized equity.
-- **`auditLog[]` (`AuditEvent`)**: Append-only SHA-256 hash-chained log (`seq`, `prevHash`, `hash`, `category`, `severity`, `asset`, `message`, `data`).
-- **`idempotencyKeys[]`**: Persistent processed order keys preventing duplicate execution across restarts.
-- **`releaseGates[]`**: All 12 mandatory Mainnet Release Gates.
+1. `roles` — Seeded RBAC definitions (`OWNER`, `ADMIN`, `OPERATOR`, `READ_ONLY`)
+2. `users` — Operator credentials (`scrypt` hash + salt) and active role foreign key
+3. `network_configurations` — `PAPER`, `DEVNET`, `MAINNET` execution policy flags
+4. `wallets` — Masked pubkeys separated strictly by network (`DEVNET` vs `MAINNET`)
+5. `trading_accounts` — Isolated capital & compounding balance state per network
+6. `trading_strategies` — Active direction mode, selected assets, Gemini analysis toggle
+7. `risk_configurations` — Deterministic risk parameters, caps, and X250 explicit opt-in flag
+8. `market_snapshots` — Persisted oracle/Jupiter prices, divergence %, JLP liquidity, and indicators
+9. `trading_decisions` — Every AI/deterministic decision, confidence score, and rejection rationale
+10. `idempotency_keys` — Duplicate order prevention table scoped by network
+11. `positions` — Open/closed positions including `partial_closed_size_usd`, `tp_request_pubkey`, `sl_request_pubkey`
+12. `orders` — Order execution intents and status lifecycle
+13. `position_requests` — Jupiter-aligned request ledger (`OPEN`, `INCREASE`, `DECREASE`, `CLOSE`, `TP`, `SL`, `CANCEL_TPSL`)
+14. `transaction_records` — Real transaction signatures, slot, error, and simulation status (never fabricated)
+15. `realized_pnl` — Immutable record of closed trade realized PnL
+16. `capital_ledger` — Double-entry style capital movements (collateral lock/release, fees, profits)
+17. `compounding_history` — Strictly verified realized profit reinvestment log
+18. `audit_events` — Append-only SHA-256 hash-chained ledger protected by PostgreSQL trigger `trg_audit_events_immutable`
+19. `alerts` — Webhook delivery history with masked destination metadata
+20. `worker_heartbeats` — Worker ID, tick count, RPC latency, and restart recovery counters
+21. `release_gates` — 12 Mainnet readiness gates blocking real execution
 
-## Production Migration Note
-For multi-region high-availability mainnet deployment, migrate the `PersistedState` collections directly to PostgreSQL (append-only `audit_events` trigger + unique index on `idempotency_key` + transactional row locks on `capital_state`).
+## 2. Parameterized Repository Adapter (`server/db.ts`)
+- Uses `pg.Pool` with discrete env vars (`SQL_HOST`, `SQL_USER`, `SQL_PASSWORD`, `SQL_DB_NAME`) plus optional `SQL_PORT` (defaults to `5432`, validated integer `1..65535`) and `SQL_SSL` (defaults to `false`; set `true` for managed/remote TLS PostgreSQL).
+- Neither `SQL_PORT` nor `SQL_SSL` is required for `PAPER` mode or JSON WAL persistence.
+- Strictly parameterized SQL (`$1, $2, ...`) — zero string concatenation with untrusted input.
+- Verifies live schema via `information_schema.tables` on `/api/db/health`.
+- Standalone CLI migration runner: `npx tsx scripts/migrate.ts`.
+
+## 3. Runtime Fallback Behavior
+When PostgreSQL environment credentials are not provisioned in the hosting container, the server **never crashes and never claims PostgreSQL is connected**. It reports:
+- `mode: "JSON_WAL"`
+- `postgresConnected: false`
+- `status: "FALLBACK_JSON_WAL"`
+while persisting atomically to `data/gods-perps-state.json` (schemaVersion 2) with full SHA-256 audit hash-chain verification and restart recovery.

@@ -3,6 +3,8 @@ export type DirectionMode = 'LONG' | 'SHORT' | 'BOTH';
 export type TradeSide = 'LONG' | 'SHORT';
 export type DecisionAction = 'LONG' | 'SHORT' | 'HOLD' | 'CLOSE';
 export type AutopilotStatus = 'RUNNING' | 'PAUSED' | 'STOPPED';
+export type NetworkMode = 'PAPER' | 'DEVNET' | 'MAINNET';
+export type UserRole = 'OWNER' | 'ADMIN' | 'OPERATOR' | 'READ_ONLY';
 export type ImplementationStatus =
   | 'PLANNED'
   | 'IMPLEMENTED'
@@ -39,6 +41,20 @@ export interface TechnicalIndicators {
   reversalWarning: boolean;
 }
 
+export interface JupiterPoolInfo {
+  mint: string;
+  longAvailableLiquidityUsd: number;
+  shortAvailableLiquidityUsd: number;
+  longBorrowRatePercentPerHour: number;
+  shortBorrowRatePercentPerHour: number;
+  longUtilizationPercent: number;
+  shortUtilizationPercent: number;
+  openFeePercent: number;
+  maxRequestExecutionSec: number;
+  maxPriceImpactFeePercent: number;
+  fetchedAt: number;
+}
+
 export interface MarketSnapshot {
   asset: AssetSymbol;
   price: number;
@@ -56,6 +72,11 @@ export interface MarketSnapshot {
   error: string | null;
   indicators: TechnicalIndicators;
   candles: Candle[];
+  jupiterPrice?: number | null;
+  analyticalPrice?: number | null;
+  priceDivergencePct?: number | null;
+  poolInfo?: JupiterPoolInfo | null;
+  rateSource?: 'JUPITER_POOL_INFO' | 'BASELINE_ESTIMATE';
 }
 
 export interface AIDecision {
@@ -85,7 +106,7 @@ export interface AIDecision {
 export interface Position {
   id: string;
   idempotencyKey: string;
-  mode: 'PAPER' | 'MAINNET';
+  mode: NetworkMode;
   asset: AssetSymbol;
   side: TradeSide;
   status: 'OPEN' | 'CLOSING' | 'CLOSED';
@@ -110,6 +131,28 @@ export interface Position {
   positionPda: string;
   lifecycleState: string;
   decisionId: string;
+  partialClosedSizeUsd?: number;
+  tpRequestPubkey?: string | null;
+  slRequestPubkey?: string | null;
+  poolLiquidityAtOpenUsd?: number | null;
+}
+
+export interface PositionRequestRecord {
+  id: string;
+  positionId: string;
+  network: NetworkMode;
+  requestType: 'OPEN' | 'INCREASE' | 'DECREASE' | 'CLOSE' | 'TP' | 'SL' | 'CANCEL_TPSL';
+  status: 'PENDING' | 'SIMULATED' | 'SUBMITTED' | 'CONFIRMED' | 'FAILED' | 'CANCELLED' | 'BLOCKED';
+  asset: AssetSymbol;
+  side: TradeSide;
+  sizeUsdDelta: number;
+  triggerPriceUsd: number | null;
+  positionRequestPubkey: string | null;
+  txSignature: string | null;
+  idempotencyKey: string;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface CompoundingEntry {
@@ -148,7 +191,7 @@ export interface RiskConfig {
 
 export interface AutopilotConfig {
   status: AutopilotStatus;
-  requestedMode: 'PAPER' | 'MAINNET';
+  requestedMode: NetworkMode;
   directionMode: DirectionMode;
   selectedAssets: AssetSymbol[];
   useGeminiAnalysis: boolean;
@@ -218,24 +261,117 @@ export interface WorkerHealth {
 
 export interface SignerStatus {
   mode: string;
+  activeNetwork: NetworkMode;
+  kmsProvider: 'NONE' | 'AWS_KMS' | 'GCP_KMS' | 'HASHICORP_VAULT' | 'TURNKEY';
   tradingWalletConfigured: boolean;
   tradingWalletPubkeyMasked: string | null;
+  devnetWalletConfigured: boolean;
+  devnetWalletPubkeyMasked: string | null;
   encryptedKeyRefConfigured: boolean;
   treasuryWalletExposed: false;
   browserPrivateKeysAllowed: false;
   revoked: boolean;
   dailySpendingLimitUsd: number;
   dailyNotionalUsedUsd: number;
+  dailyTxCount: number;
+  dailyTxLimit: number;
+  allowedPrograms: string[];
   mainnetSigningAllowed: false;
   reason: string;
 }
 
+export interface AuthUserPublic {
+  id: string;
+  username: string;
+  role: UserRole;
+  createdAt: number;
+  lastLoginAt: number | null;
+  active: boolean;
+  source: 'ENV' | 'DB_CLAIMED';
+}
+
+export interface AuthStatusPublic {
+  authenticated: boolean;
+  user: AuthUserPublic | null;
+  setupRequired: boolean;
+  envOwnerConfigured: boolean;
+  enforcementActive: boolean;
+}
+
+export interface NetworkStatusPublic {
+  activeNetwork: NetworkMode;
+  mainnetLock: true;
+  devnetProgramExecutable: boolean | null;
+  devnetRpcConfigured: boolean;
+  devnetRpcSource: 'ENV' | 'PUBLIC_DEFAULT';
+  devnetRpcMasked: string;
+  mainnetRpcConfigured: boolean;
+  mainnetRpcSource: 'ENV' | 'PUBLIC_DEFAULT';
+  mainnetRpcMasked: string;
+  jupiterPerpsApiOrigin: string;
+  devnetWalletConfigured: boolean;
+  devnetWalletMasked: string | null;
+  mainnetWalletConfigured: boolean;
+  mainnetWalletMasked: string | null;
+  canSwitchNetwork: boolean;
+  switchBlockReason: string | null;
+  networks: Array<{
+    mode: NetworkMode;
+    label: string;
+    available: boolean;
+    executionAllowed: boolean;
+    note: string;
+  }>;
+}
+
+export interface EnvConfigItem {
+  key: string;
+  group: 'CORE' | 'NETWORK' | 'SIGNER' | 'DATABASE' | 'OPTIONAL';
+  status: 'CONFIGURED' | 'PUBLIC_DEFAULT' | 'OPTIONAL_UNSET' | 'REQUIRED_FOR_LIVE_MISSING' | 'INVALID';
+  requiredFor: string;
+  effectiveValueMasked: string | null;
+  note: string;
+}
+
+export interface EnvPublicSummary {
+  paperReady: boolean;
+  activeNetworkRequested: NetworkMode;
+  activeNetworkEffective: NetworkMode;
+  mainnetExecutionLock: true;
+  mainnetUnlockAttempted: boolean;
+  jupiterPerpsApiOrigin: string;
+  sqlPort: number;
+  sqlPortValid: boolean;
+  sqlSsl: boolean;
+  postgresPartialConfig: boolean;
+  items: EnvConfigItem[];
+  warnings: string[];
+}
+
+export interface DbHealthStatus {
+  mode: 'POSTGRES' | 'JSON_WAL';
+  postgresConfigured: boolean;
+  postgresConnected: boolean;
+  status: 'CONNECTED' | 'FALLBACK_JSON_WAL' | 'BLOCKED';
+  migrationFile: string;
+  expectedTables: number;
+  verifiedTables: number | null;
+  error: string | null;
+  checkedAt: number | null;
+}
+
 export interface ProtocolMetadata {
   programId: string;
+  apiOrigin?: string;
+  apiBase?: string;
   apiReference: string;
   positionAccountDocs: string;
   rpcConfigured: boolean;
+  rpcSource?: 'ENV' | 'PUBLIC_DEFAULT';
   rpcEndpointMasked: string;
+  devnetRpcConfigured?: boolean;
+  devnetRpcSource?: 'ENV' | 'PUBLIC_DEFAULT';
+  devnetRpcEndpointMasked?: string;
   custodies: Array<{
     asset: string;
     symbol: string;
@@ -372,10 +508,16 @@ export interface BacktestRunResult {
 export interface DashboardState {
   mainnetLock: true;
   ownerApprovedMainnet: false;
+  activeNetwork: NetworkMode;
+  network: NetworkStatusPublic;
+  auth: AuthStatusPublic;
+  db: DbHealthStatus;
   geminiConfigured: boolean;
+  env?: EnvPublicSummary;
   config: AutopilotConfig;
   capital: CapitalState;
   positions: Position[];
+  positionRequests: PositionRequestRecord[];
   decisions: AIDecision[];
   compoundingHistory: CompoundingEntry[];
   auditLog: AuditEvent[];

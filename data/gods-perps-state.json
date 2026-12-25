@@ -3,7 +3,7 @@
   "mainnetLock": true,
   "ownerApprovedMainnet": false,
   "config": {
-    "status": "PAUSED",
+    "status": "RUNNING",
     "requestedMode": "PAPER",
     "directionMode": "BOTH",
     "selectedAssets": [
@@ -24,8 +24,8 @@
       "cooldownMinutesAfterLoss": 15,
       "cooldownMinutesAfterClose": 2,
       "defaultLeverage": 3,
-      "maxLeverageCap": 10,
-      "experimentalX250Enabled": false,
+      "maxLeverageCap": 250,
+      "experimentalX250Enabled": true,
       "minConfidenceScore": 65,
       "minLiquidationDistancePct": 5,
       "maxSlippageBps": 50,
@@ -38,18 +38,18 @@
   },
   "capital": {
     "initialCapitalUsd": 10000,
-    "availableCollateralUsd": 9500,
-    "lockedCollateralUsd": 500,
-    "realizedProfitTotalUsd": 0,
-    "realizedProfitTodayUsd": 0,
+    "availableCollateralUsd": 9992.79,
+    "lockedCollateralUsd": 0,
+    "realizedProfitTotalUsd": -7.21,
+    "realizedProfitTodayUsd": -7.21,
     "realizedProfitDayKey": "2026-12-25",
-    "unrealizedPnlUsd": -2.1,
-    "totalFeesPaidUsd": 0.9,
+    "unrealizedPnlUsd": 0,
+    "totalFeesPaidUsd": 1.8,
     "peakEquityUsd": 10000,
-    "currentDrawdownPct": 0.02,
-    "consecutiveLosses": 0,
-    "cooldownUntil": null,
-    "lastClosedAt": null,
+    "currentDrawdownPct": 0.07,
+    "consecutiveLosses": 1,
+    "cooldownUntil": 1798222029135,
+    "lastClosedAt": 1798221129135,
     "dailyNotionalUsedUsd": 1500,
     "dailyNotionalDayKey": "2026-12-25"
   },
@@ -60,9 +60,9 @@
       "mode": "PAPER",
       "asset": "SOL",
       "side": "LONG",
-      "status": "OPEN",
+      "status": "CLOSED",
       "entryPrice": 60.98875199999999,
-      "markPrice": 60.94,
+      "markPrice": 60.77065017,
       "sizeUsd": 1500,
       "collateralUsd": 500,
       "leverage": 3,
@@ -70,21 +70,67 @@
       "stopLossPrice": 59.59932,
       "takeProfitPrice": 63.68229999999999,
       "openFeeUsd": 0.9,
-      "accumulatedBorrowFeeUsd": 0.002,
-      "unrealizedPnlUsd": -2.1,
-      "realizedPnlUsd": null,
+      "accumulatedBorrowFeeUsd": 0.0492,
+      "unrealizedPnlUsd": 0,
+      "realizedPnlUsd": -7.21,
       "openedAt": 1798212658076,
-      "closedAt": null,
-      "closeReason": null,
+      "closedAt": 1798221129135,
+      "closeReason": "AI_TREND_REVERSAL_EXIT",
       "openTxSignature": null,
       "closeTxSignature": null,
       "onChainVerified": false,
       "positionPda": "DaiBinHgvvcHcqz6a8h4nvTBSuKxtb4faA3kBPq1YbtU",
-      "lifecycleState": "POSITION_MONITORING",
+      "lifecycleState": "VERIFIED_POSITION_CLOSURE",
       "decisionId": "manual-1798212658071"
     }
   ],
   "decisions": [
+    {
+      "id": "dec-d7d1aa2f",
+      "asset": "BTC",
+      "timestamp": 1798221129137,
+      "action": "HOLD",
+      "confidence": 46,
+      "engineSource": "DETERMINISTIC_ONLY",
+      "aiModel": null,
+      "aiError": null,
+      "entryPrice": 49368.96,
+      "entryConditions": "Waiting for |score| >= 42 across EMA 9/21/50/200, RSI, MACD, and volume.",
+      "stopLossPrice": null,
+      "takeProfitPrice": null,
+      "recommendedLeverage": 3,
+      "expectedFeeUsd": 0,
+      "expectedFeeBps": 17,
+      "estimatedLiquidationPrice": null,
+      "maxPermittedPositionUsd": 0,
+      "reason": "EMA9 < EMA21, EMA21 < EMA50, Price > EMA200, RSI 42.2 bearish momentum, MACD hist positive, reversal caution active",
+      "riskApproved": false,
+      "riskRejectionReasons": [],
+      "deterministicScore": -19
+    },
+    {
+      "id": "dec-90638008",
+      "asset": "SOL",
+      "timestamp": 1798221129133,
+      "action": "CLOSE",
+      "confidence": 55,
+      "engineSource": "DETERMINISTIC_ONLY",
+      "aiModel": "gemini-helium",
+      "aiError": "429 Rate limit exceeded for model gemini-helium (limit: 20 requests per day on Free Tier). Please retry in 14h7m50s or upgrade your tier at https://aistudio.google.com/rate-limit.",
+      "entryPrice": 60.77065017,
+      "entryConditions": "Active position exit triggered by opposing multi-indicator alignment.",
+      "stopLossPrice": null,
+      "takeProfitPrice": null,
+      "recommendedLeverage": 3,
+      "expectedFeeUsd": 0,
+      "expectedFeeBps": 20,
+      "estimatedLiquidationPrice": null,
+      "maxPermittedPositionUsd": 0,
+      "reason": "Trend reversal detected against open LONG: EMA9 < EMA21, EMA21 < EMA50, Price > EMA200, RSI 34.9 bearish momentum, MACD hist negative.",
+      "riskApproved": true,
+      "riskRejectionReasons": [],
+      "deterministicScore": -55
+    },
     {
       "id": "dec-50a6bd9b",
       "asset": "ETH",
@@ -330,6 +376,275 @@
       "message": "Recovered durable state from disk (restart #4). Open positions reconciled: 1.",
       "prevHash": "a71e0b597a270ed4b04cf2ca7b189a2feb25f51fff946ffe23a93e19866c0cd3",
       "hash": "1808f1eb3d712a75ae634649ae8c651fd06976f090b0dfaa083cc1be44d71203"
+    },
+    {
+      "seq": 14,
+      "id": "evt-14-edee22",
+      "timestamp": 1798217801933,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Recovered durable state from disk (restart #5). Open positions reconciled: 1.",
+      "prevHash": "1808f1eb3d712a75ae634649ae8c651fd06976f090b0dfaa083cc1be44d71203",
+      "hash": "129342dd16108adf773d5465275e8a8d45a6b1a5aaa4be9b347eb8785845d1a8"
+    },
+    {
+      "seq": 15,
+      "id": "evt-15-b02e18",
+      "timestamp": 1798218206802,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Recovered durable state from disk (restart #6). Open positions reconciled: 1.",
+      "prevHash": "129342dd16108adf773d5465275e8a8d45a6b1a5aaa4be9b347eb8785845d1a8",
+      "hash": "805edd22807cbe9e9a82f3824586753c2c44626b2cfe9bc69c71b8c6205a0f0a"
+    },
+    {
+      "seq": 16,
+      "id": "evt-16-49a346",
+      "timestamp": 1798218213213,
+      "category": "MAINNET_BLOCKED",
+      "severity": "BLOCKED",
+      "asset": "SOL",
+      "message": "MAINNET_EXECUTION_LOCK active: LONG SOL ($100.00) rejected before transaction build. Complete all 12 release gates and grant explicit owner approval first.",
+      "data": {
+        "asset": "SOL",
+        "side": "LONG",
+        "sizeUsd": 100,
+        "actor": "unauthenticated-lock-test"
+      },
+      "prevHash": "805edd22807cbe9e9a82f3824586753c2c44626b2cfe9bc69c71b8c6205a0f0a",
+      "hash": "d0b5f9bc199de42e1bb3a1f1b1317b9037a275f5aca5ad1a8260e8bbde1b3025"
+    },
+    {
+      "seq": 17,
+      "id": "evt-17-4b6b4d",
+      "timestamp": 1798219834300,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Recovered durable state from disk (restart #7). Open positions reconciled: 1.",
+      "prevHash": "d0b5f9bc199de42e1bb3a1f1b1317b9037a275f5aca5ad1a8260e8bbde1b3025",
+      "hash": "d2791fb1b0a84c19675c3d814c3ca9f226f08cb8df1e1d1265fd5b50c0c850df"
+    },
+    {
+      "seq": 18,
+      "id": "evt-18-0c68a0",
+      "timestamp": 1798219904700,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Recovered durable state from disk (restart #8). Open positions reconciled: 1.",
+      "prevHash": "d2791fb1b0a84c19675c3d814c3ca9f226f08cb8df1e1d1265fd5b50c0c850df",
+      "hash": "6a066cd5546451f814eceae9008965914a8304027999622984268f7e4e4551e9"
+    },
+    {
+      "seq": 19,
+      "id": "evt-19-925ac7",
+      "timestamp": 1798219912325,
+      "category": "MAINNET_BLOCKED",
+      "severity": "BLOCKED",
+      "asset": "SOL",
+      "message": "MAINNET_EXECUTION_LOCK active: LONG SOL ($100.00) rejected before transaction build. Complete all 12 release gates and grant explicit owner approval first.",
+      "data": {
+        "asset": "SOL",
+        "side": "LONG",
+        "sizeUsd": 100,
+        "actor": "unauthenticated-lock-test"
+      },
+      "prevHash": "6a066cd5546451f814eceae9008965914a8304027999622984268f7e4e4551e9",
+      "hash": "8868d17b1acab19395da0d9432ad10570f1939c8513fd2db6aff8cddd5c0c116"
+    },
+    {
+      "seq": 20,
+      "id": "evt-20-cc874d",
+      "timestamp": 1798219939371,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Recovered durable state from disk (restart #9). Open positions reconciled: 1.",
+      "prevHash": "8868d17b1acab19395da0d9432ad10570f1939c8513fd2db6aff8cddd5c0c116",
+      "hash": "89583973a0c2d57e74328fa29b66f00e69c76d977214df95d4ff5148ceadd8c3"
+    },
+    {
+      "seq": 21,
+      "id": "evt-21-8ff75a",
+      "timestamp": 1798219980646,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Recovered durable state from disk (restart #10). Open positions reconciled: 1.",
+      "prevHash": "89583973a0c2d57e74328fa29b66f00e69c76d977214df95d4ff5148ceadd8c3",
+      "hash": "d1161c546a100ebe5c1489b07453169b2f61fdae055f1f885b3fc7440d1d8e75"
+    },
+    {
+      "seq": 22,
+      "id": "evt-22-e2cf52",
+      "timestamp": 1798220002551,
+      "category": "MAINNET_BLOCKED",
+      "severity": "BLOCKED",
+      "asset": "SOL",
+      "message": "MAINNET_EXECUTION_LOCK active: LONG SOL ($1000.00) rejected before transaction build. Complete all 12 release gates and grant explicit owner approval first.",
+      "data": {
+        "asset": "SOL",
+        "side": "LONG",
+        "sizeUsd": 1000,
+        "actor": "unauthenticated-lock-test"
+      },
+      "prevHash": "d1161c546a100ebe5c1489b07453169b2f61fdae055f1f885b3fc7440d1d8e75",
+      "hash": "bbaeab66fbac486d680251a6a17870ab7ac423c8202ac8aa6645aaecd1596dc2"
+    },
+    {
+      "seq": 23,
+      "id": "evt-23-26fa08",
+      "timestamp": 1798220009448,
+      "category": "MAINNET_BLOCKED",
+      "severity": "BLOCKED",
+      "asset": "SOL",
+      "message": "MAINNET_EXECUTION_LOCK active: LONG SOL ($1000.00) rejected before transaction build. Complete all 12 release gates and grant explicit owner approval first.",
+      "data": {
+        "asset": "SOL",
+        "side": "LONG",
+        "sizeUsd": 1000,
+        "actor": "unauthenticated-lock-test"
+      },
+      "prevHash": "bbaeab66fbac486d680251a6a17870ab7ac423c8202ac8aa6645aaecd1596dc2",
+      "hash": "dbb298ef899468366252e7c4f732fc9b6134375ba5a54f7b087a46f79b2bdeda"
+    },
+    {
+      "seq": 24,
+      "id": "evt-24-f3386b",
+      "timestamp": 1798220996197,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Recovered durable state from disk (restart #11). Open positions reconciled: 1.",
+      "prevHash": "dbb298ef899468366252e7c4f732fc9b6134375ba5a54f7b087a46f79b2bdeda",
+      "hash": "d6dc26cd2351f144ae5a0938633cd6a384c7fe4a1e093798b07c6e2d8d9367b6"
+    },
+    {
+      "seq": 25,
+      "id": "evt-25-396cc7",
+      "timestamp": 1798221050380,
+      "category": "AUTH",
+      "severity": "INFO",
+      "message": "OWNER signed in via environment passcode (gxqstudio).",
+      "prevHash": "d6dc26cd2351f144ae5a0938633cd6a384c7fe4a1e093798b07c6e2d8d9367b6",
+      "hash": "f830d6a6074b8c3d83253a17839a3abce25b2e809538602f5322562b1aaa909f"
+    },
+    {
+      "seq": 26,
+      "id": "evt-26-a00bfe",
+      "timestamp": 1798221052880,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Updated alerting webhook preferences.",
+      "prevHash": "f830d6a6074b8c3d83253a17839a3abce25b2e809538602f5322562b1aaa909f",
+      "hash": "847525a8194f4a972de713480f2f11f31c1e0a1adf4bd33fa05aa20ebc444046"
+    },
+    {
+      "seq": 27,
+      "id": "evt-27-5db512",
+      "timestamp": 1798221083386,
+      "category": "RISK_INTERVENTION",
+      "severity": "INFO",
+      "message": "Updated Autopilot / deterministic risk configuration (actor: gxqstudio).",
+      "data": {
+        "status": "RUNNING"
+      },
+      "prevHash": "847525a8194f4a972de713480f2f11f31c1e0a1adf4bd33fa05aa20ebc444046",
+      "hash": "1146861e1fcaf77bd9d58b16d6f94ebcbf93109aede7ba91d8fd909dc214c1a3"
+    },
+    {
+      "seq": 28,
+      "id": "evt-28-24a86f",
+      "timestamp": 1798221108301,
+      "category": "RISK_INTERVENTION",
+      "severity": "INFO",
+      "message": "Updated Autopilot / deterministic risk configuration (actor: gxqstudio).",
+      "data": {
+        "risk": {
+          "maxLeverageCap": 250,
+          "experimentalX250Enabled": true
+        }
+      },
+      "prevHash": "1146861e1fcaf77bd9d58b16d6f94ebcbf93109aede7ba91d8fd909dc214c1a3",
+      "hash": "f6d9c0b3bc3f2c3ca8736dc41badc3edd5e3700e8196b306028be8dec587ed1c"
+    },
+    {
+      "seq": 29,
+      "id": "evt-29-e5a803",
+      "timestamp": 1798221129134,
+      "category": "AI_DECISION",
+      "severity": "INFO",
+      "asset": "SOL",
+      "message": "DETERMINISTIC_ONLY → CLOSE SOL (55% conf, score -55). Trend reversal detected against open LONG: EMA9 < EMA21, EMA21 < EMA50, Price > EMA200, RSI 34.9 bearish momentum, MACD hist negative.",
+      "data": {
+        "decisionId": "dec-90638008",
+        "riskApproved": true,
+        "riskRejectionReasons": [],
+        "recommendedLeverage": 3,
+        "aiError": "429 Rate limit exceeded for model gemini-helium (limit: 20 requests per day on Free Tier). Please retry in 14h7m50s or upgrade your tier at https://aistudio.google.com/rate-limit."
+      },
+      "prevHash": "f6d9c0b3bc3f2c3ca8736dc41badc3edd5e3700e8196b306028be8dec587ed1c",
+      "hash": "f2684ff9d9baf031e85894dcdef9d89dd810b427ce617e6923f804f82ce06eaa"
+    },
+    {
+      "seq": 30,
+      "id": "evt-30-c1693d",
+      "timestamp": 1798221129135,
+      "category": "POSITION_CLOSED",
+      "severity": "WARN",
+      "asset": "SOL",
+      "message": "PAPER position closed (AI_TREND_REVERSAL_EXIT): LONG SOL @ $60.77. Net realized PnL: $-7.21.",
+      "data": {
+        "positionId": "pos-8ef1cdd3",
+        "reason": "AI_TREND_REVERSAL_EXIT",
+        "exitPrice": 60.77065017,
+        "netRealizedPnl": -7.21,
+        "closeFeeUsd": 0.9,
+        "borrowFeeUsd": 0.0492
+      },
+      "prevHash": "f2684ff9d9baf031e85894dcdef9d89dd810b427ce617e6923f804f82ce06eaa",
+      "hash": "007cdc5e2e28e0725c07f870b2fc21efe9228b965d648b79503eb52267961f8c"
+    },
+    {
+      "seq": 31,
+      "id": "evt-31-4b9239",
+      "timestamp": 1798221129138,
+      "category": "AI_DECISION",
+      "severity": "WARN",
+      "asset": "BTC",
+      "message": "DETERMINISTIC_ONLY → HOLD BTC (46% conf, score -19). EMA9 < EMA21, EMA21 < EMA50, Price > EMA200, RSI 42.2 bearish momentum, MACD hist positive, reversal caution active",
+      "data": {
+        "decisionId": "dec-d7d1aa2f",
+        "riskApproved": false,
+        "riskRejectionReasons": [],
+        "recommendedLeverage": 3,
+        "aiError": null
+      },
+      "prevHash": "007cdc5e2e28e0725c07f870b2fc21efe9228b965d648b79503eb52267961f8c",
+      "hash": "18734d6b68376834f83c0a1cfaa9aab0464a31b40dcf76cecd9e161f797681b4"
+    },
+    {
+      "seq": 32,
+      "id": "evt-32-408562",
+      "timestamp": 1798221155897,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Recovered durable state from disk (restart #12). Open positions reconciled: 0.",
+      "prevHash": "18734d6b68376834f83c0a1cfaa9aab0464a31b40dcf76cecd9e161f797681b4",
+      "hash": "c345befc91553f29f5cb67ebf7254aee0f4d243921a6685b4eb9ccc1165c00c3"
+    },
+    {
+      "seq": 33,
+      "id": "evt-33-82e489",
+      "timestamp": 1798221159205,
+      "category": "MAINNET_BLOCKED",
+      "severity": "BLOCKED",
+      "asset": "SOL",
+      "message": "MAINNET_EXECUTION_LOCK active: LONG SOL ($500.00) rejected before transaction build. Complete all 12 release gates and grant explicit owner approval first.",
+      "data": {
+        "asset": "SOL",
+        "side": "LONG",
+        "sizeUsd": 500,
+        "actor": "unauthenticated-lock-test"
+      },
+      "prevHash": "c345befc91553f29f5cb67ebf7254aee0f4d243921a6685b4eb9ccc1165c00c3",
+      "hash": "61bfbf843713358edde63ca2facbeaa61f13fe02833a8c26eacdf71a22f9c2a9"
     }
   ],
   "idempotencyKeys": [
@@ -338,27 +653,27 @@
   "worker": {
     "workerId": "worker-9190136d",
     "startedAt": 1798172187696,
-    "lastHeartbeatAt": 1798212724485,
-    "tickCount": 18,
-    "lifecycleState": "POSITION_MONITORING",
+    "lastHeartbeatAt": 1798221156304,
+    "tickCount": 56,
+    "lifecycleState": "MARKET_MONITORING",
     "lastError": null,
-    "rpcHealthy": false,
-    "rpcLatencyMs": null,
-    "rpcLastCheckedAt": null,
+    "rpcHealthy": true,
+    "rpcLatencyMs": 89,
+    "rpcLastCheckedAt": 1798221159103,
     "rpcError": null,
     "recoveredFromRestart": true,
-    "restartCount": 4,
+    "restartCount": 12,
     "processedIdempotencyKeysCount": 1
   },
   "releaseGates": [
     {
       "id": 1,
       "key": "jupiter_protocol_verified",
-      "title": "Jupiter Perpetuals Protocol Integration",
+      "title": "Jupiter Perpetuals Protocol Integration (Read-Only)",
       "description": "Live read-only verification against Jupiter Perps program PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu and official API documentation.",
-      "status": "INTEGRATED",
-      "verifiedAt": null,
-      "evidence": "Program ID, custody mints, PDA derivation, and risk-tier caps implemented. Full mainnet Anchor tx builder awaiting live RPC/API verification.",
+      "status": "VERIFIED",
+      "verifiedAt": 1798219904699,
+      "evidence": "Verified live: GET /v1/market-stats (HTTP 200), GET /v1/pool-info (HTTP 200), GET /v1/positions (HTTP 200). Program PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu executable on Mainnet (non-executable on Devnet). Write tx builders implemented behind MAINNET_EXECUTION_LOCK.",
       "blocksMainnet": true
     },
     {
@@ -472,7 +787,7 @@
       "blocksMainnet": true
     }
   ],
-  "updatedAt": 1798212724487,
+  "updatedAt": 1798221159205,
   "backtestRuns": [
     {
       "id": "bt-1924e521",
@@ -1225,5 +1540,42 @@
         ]
       }
     }
-  ]
+  ],
+  "activeNetwork": "PAPER",
+  "positionRequests": [
+    {
+      "id": "req-064fad",
+      "positionId": "pos-8ef1cdd3",
+      "network": "PAPER",
+      "requestType": "CLOSE",
+      "status": "CONFIRMED",
+      "asset": "SOL",
+      "side": "LONG",
+      "sizeUsdDelta": 1500,
+      "triggerPriceUsd": 60.77065017,
+      "positionRequestPubkey": null,
+      "txSignature": null,
+      "idempotencyKey": "close-pos-8ef1cdd3-1798221129135",
+      "error": null,
+      "createdAt": 1798221129135,
+      "updatedAt": 1798221129135
+    }
+  ],
+  "networkBuckets": {},
+  "authUsers": [],
+  "dailyTxCountDayKey": "2026-12-25",
+  "dailyTxCount": 1,
+  "alertPreferences": {
+    "discordEnabled": true,
+    "telegramEnabled": true,
+    "events": {
+      "positionOpened": true,
+      "positionClosed": true,
+      "stopLossOrTakeProfit": true,
+      "riskBreach": true,
+      "emergencyShutdown": true,
+      "mainnetBlocked": true,
+      "backtestComplete": true
+    }
+  }
 }

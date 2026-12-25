@@ -4,6 +4,7 @@ import {
   Bell,
   CandlestickChart,
   History,
+  KeyRound,
   LayoutDashboard,
   Lock,
   MoreHorizontal,
@@ -12,8 +13,8 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { api } from './lib/api';
-import { AssetSymbol, DashboardState, NavTab } from './types';
+import { api, setUnauthorizedHandler } from './lib/api';
+import { AssetSymbol, DashboardState, NavTab, NetworkMode } from './types';
 import { OverviewView } from './components/OverviewView';
 import { MarketsView } from './components/MarketsView';
 import { PositionsView } from './components/PositionsView';
@@ -21,6 +22,7 @@ import { BacktestView } from './components/BacktestView';
 import { AlertsView } from './components/AlertsView';
 import { ActivityView } from './components/ActivityView';
 import { SecurityView } from './components/SecurityView';
+import { AuthModal } from './components/AuthModal';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; shortLabel: string; icon: typeof LayoutDashboard }> = [
   { id: 'overview', label: 'Autopilot Overview', shortLabel: 'Overview', icon: LayoutDashboard },
@@ -43,6 +45,9 @@ export default function App() {
   const [moreOpen, setMoreOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'error' | 'warn' } | null>(null);
   const [killBusy, setKillBusy] = useState(false);
+  const [netBusy, setNetBusy] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authPrompt, setAuthPrompt] = useState<string | null>(null);
 
   const notify = useCallback((msg: string, tone: 'info' | 'error' | 'warn' = 'info') => {
     setToast({ msg, tone });
@@ -62,6 +67,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    setUnauthorizedHandler((msg) => {
+      setAuthPrompt(msg || 'Sign in with an authorized operator role to perform this action.');
+      setAuthOpen(true);
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
     void fetchLatest();
     const es = new EventSource('/api/stream');
     es.onmessage = () => {
@@ -75,6 +88,20 @@ export default function App() {
       window.clearInterval(fallbackPoll);
     };
   }, [fetchLatest]);
+
+  async function handleSwitchNetwork(network: NetworkMode) {
+    if (!state || network === state.activeNetwork) return;
+    setNetBusy(true);
+    try {
+      const res = await api.switchNetwork(network);
+      setState(res.state);
+      notify(`Switched active environment to ${res.activeNetwork}.`, 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Network switch blocked.', 'warn');
+    } finally {
+      setNetBusy(false);
+    }
+  }
 
   async function handleKillSwitch() {
     if (!state) return;
@@ -168,15 +195,74 @@ export default function App() {
             </h1>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            {state && (
+              <div
+                className="inline-flex items-center rounded-xl bg-black/50 border border-white/10 p-0.5 shrink-0"
+                role="group"
+                aria-label="Active network mode"
+              >
+                {(['PAPER', 'DEVNET', 'MAINNET'] as NetworkMode[]).map((net) => {
+                  const active = state.activeNetwork === net;
+                  return (
+                    <button
+                      key={net}
+                      type="button"
+                      disabled={netBusy}
+                      onClick={() => handleSwitchNetwork(net)}
+                      className={`min-h-[34px] px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-[11px] font-mono-tabular font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+                        active
+                          ? net === 'MAINNET'
+                            ? 'bg-red-500/30 text-red-200 border border-red-400/40'
+                            : net === 'DEVNET'
+                            ? 'bg-sky-500/25 text-sky-200 border border-sky-400/35'
+                            : 'bg-amber-500 text-slate-950'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {net === 'PAPER' ? 'PAPER' : net === 'DEVNET' ? 'DEV' : 'MAIN'}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {state && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthPrompt(null);
+                  setAuthOpen(true);
+                }}
+                className={`min-h-[38px] inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 rounded-xl border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  state.auth.authenticated
+                    ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                    : state.auth.setupRequired
+                    ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                    : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-200'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">
+                  {state.auth.authenticated
+                    ? `${state.auth.user?.role}`
+                    : state.auth.setupRequired
+                    ? 'Setup Owner'
+                    : 'Sign In'}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               disabled={killBusy || !state || state.config.killSwitchActive}
               onClick={handleKillSwitch}
-              className="min-h-[40px] inline-flex items-center gap-2 px-4 rounded-xl bg-red-500/15 hover:bg-red-500/25 disabled:opacity-45 border border-red-400/35 text-xs font-semibold text-red-200 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 sm:px-4 rounded-xl bg-red-500/15 hover:bg-red-500/25 disabled:opacity-45 border border-red-400/35 text-xs font-semibold text-red-200 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
               <Power className="w-3.5 h-3.5" />
-              {state?.config.killSwitchActive ? 'Halted' : 'Kill Switch'}
+              <span className="hidden sm:inline">
+                {state?.config.killSwitchActive ? 'Halted' : 'Kill Switch'}
+              </span>
             </button>
           </div>
         </header>
@@ -311,6 +397,18 @@ export default function App() {
             })}
           </div>
         </div>
+      )}
+
+      {/* RBAC Auth / First-Run Owner Claim Modal */}
+      {state && (
+        <AuthModal
+          open={authOpen}
+          onClose={() => setAuthOpen(false)}
+          authStatus={state.auth}
+          promptReason={authPrompt}
+          onAuthenticated={fetchLatest}
+          onNotify={notify}
+        />
       )}
 
       {/* Notification Toast */}

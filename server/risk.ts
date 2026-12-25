@@ -152,6 +152,26 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
         `Estimated slippage (${market.estimatedSlippageBps} bps) exceeds cap (${risk.maxSlippageBps} bps).`
       );
     }
+    if (
+      market.priceDivergencePct !== undefined &&
+      market.priceDivergencePct !== null &&
+      Math.abs(market.priceDivergencePct) > 2.5
+    ) {
+      reasons.push(
+        `Price divergence (${market.priceDivergencePct.toFixed(2)}%) between Jupiter mark and analytical feed exceeds 2.5% safety limit.`
+      );
+    }
+    if (market.poolInfo) {
+      const availLiq =
+        side === 'LONG'
+          ? market.poolInfo.longAvailableLiquidityUsd
+          : market.poolInfo.shortAvailableLiquidityUsd;
+      if (availLiq < 10_000) {
+        reasons.push(
+          `Insufficient Jupiter ${side} pool liquidity ($${availLiq.toFixed(0)} < $10,000 minimum).`
+        );
+      }
+    }
   }
 
   // 5. Open position count & no-averaging-down / no-reopen-before-close
@@ -269,6 +289,19 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
 
   const positionSizeUsd = Number((collateralUsd * effectiveLeverage).toFixed(2));
 
+  // Jupiter pool liquidity capacity check (size must not exceed live available liquidity)
+  if (market?.poolInfo) {
+    const availLiq =
+      side === 'LONG'
+        ? market.poolInfo.longAvailableLiquidityUsd
+        : market.poolInfo.shortAvailableLiquidityUsd;
+    if (availLiq >= 10_000 && positionSizeUsd > availLiq) {
+      reasons.push(
+        `Position size ($${positionSizeUsd.toFixed(0)}) exceeds live Jupiter ${side} pool liquidity ($${availLiq.toFixed(0)}).`
+      );
+    }
+  }
+
   // Daily signer spending limit check
   if (capital.dailyNotionalUsedUsd + positionSizeUsd > risk.dailySpendingLimitUsd) {
     reasons.push(
@@ -315,6 +348,21 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     if (!takeProfitPrice) {
       takeProfitPrice =
         side === 'LONG' ? price * (1 + tpPct / 100) : price * (1 - tpPct / 100);
+    }
+    if (side === 'LONG') {
+      if (stopLossPrice >= price) {
+        reasons.push(`LONG stop-loss ($${stopLossPrice.toFixed(2)}) must be below entry price ($${price.toFixed(2)}).`);
+      }
+      if (takeProfitPrice <= price) {
+        reasons.push(`LONG take-profit ($${takeProfitPrice.toFixed(2)}) must be above entry price ($${price.toFixed(2)}).`);
+      }
+    } else {
+      if (stopLossPrice <= price) {
+        reasons.push(`SHORT stop-loss ($${stopLossPrice.toFixed(2)}) must be above entry price ($${price.toFixed(2)}).`);
+      }
+      if (takeProfitPrice >= price) {
+        reasons.push(`SHORT take-profit ($${takeProfitPrice.toFixed(2)}) must be below entry price ($${price.toFixed(2)}).`);
+      }
     }
   }
 

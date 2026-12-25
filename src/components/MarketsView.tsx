@@ -264,6 +264,44 @@ export function MarketsView({
               </span>
             </div>
           </div>
+
+          {snap?.poolInfo && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-3 mt-3 border-t border-white/10 text-xs">
+              <div>
+                <span className="text-slate-500 block">JLP Long Liquidity</span>
+                <span className="font-mono-tabular text-emerald-300 font-medium">
+                  {fmtUsd(snap.poolInfo.longAvailableLiquidityUsd, 0)}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">JLP Short Liquidity</span>
+                <span className="font-mono-tabular text-red-300 font-medium">
+                  {fmtUsd(snap.poolInfo.shortAvailableLiquidityUsd, 0)}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Jup Open Fee / Util</span>
+                <span className="font-mono-tabular text-slate-200">
+                  {snap.poolInfo.openFeePercent.toFixed(2)}% · {snap.poolInfo.longUtilizationPercent.toFixed(1)}% L
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Oracle Divergence</span>
+                <span
+                  className={`font-mono-tabular font-medium ${
+                    Math.abs(snap.priceDivergencePct ?? 0) > 1.5 ? 'text-amber-300' : 'text-slate-200'
+                  }`}
+                >
+                  {snap.priceDivergencePct !== null && snap.priceDivergencePct !== undefined
+                    ? `${snap.priceDivergencePct >= 0 ? '+' : ''}${snap.priceDivergencePct.toFixed(2)}%`
+                    : '—'}{' '}
+                  <span className="text-[10px] text-slate-500">
+                    ({snap.rateSource === 'JUPITER_POOL_INFO' ? 'v1' : 'est'})
+                  </span>
+                </span>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Manual Paper Order Ticket (still strictly checked by deterministic risk engine) */}
@@ -341,8 +379,12 @@ export function MarketsView({
                 <span className="text-white">{fmtUsd(estNotional)}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Est. Open Fee (6 bps)</span>
-                <span className="text-white">{fmtUsd(estNotional * 0.0006)}</span>
+                <span className="text-slate-400">
+                  Est. Open Fee ({snap?.poolInfo ? `${Math.round(snap.poolInfo.openFeePercent * 100)} bps` : '6 bps'})
+                </span>
+                <span className="text-white">
+                  {fmtUsd(estNotional * ((snap?.poolInfo?.openFeePercent ?? 0.06) / 100))}
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Est. Liquidation</span>

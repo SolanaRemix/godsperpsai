@@ -1,23 +1,25 @@
-# MASTER_SPEC.md — GODS PERPS AI (Jupiter Autopilot X250)
+# GODS PERPS AI — Master Specification (V1.0 Stable)
 
-## Mission
-Autonomous AI + deterministic perpetuals trading control center targeting **Jupiter Perpetuals** (`PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu`) on Solana Mainnet for **SOL, BTC, and ETH** markets.
+## 1. Mission & Scope
+Autonomous Jupiter Perpetuals trading control center for **SOL**, **BTC**, and **ETH** perpetual markets with strict capital protection, hybrid AI + deterministic strategy evaluation, isolated network buckets (`PAPER`, `DEVNET`, `MAINNET`), and immutable SHA-256 hash-chained audit logging.
 
-## Core Design Principles
-1. **One Account. One Control Center. Automated Trading.**
-2. **Deterministic Risk Supremacy**: AI (`gemini-helium` via `@google/genai` Interactions API) may propose `LONG`, `SHORT`, `HOLD`, or `CLOSE`, but **cannot** override drawdown limits, daily loss caps, exposure ceilings, consecutive-loss brakes, cooldowns, no-martingale sizing, slippage caps, or stale-price blocks.
-3. **Experimental X250 Guard**: Maximum 250x leverage is supported in quote/risk math for eligible JLP pool positions subject to market size-tier caps, **strictly disabled by default** (`experimentalX250Enabled = false`). Default leverage is conservative (`3x`).
-4. **Mainnet Lock Enforcement**: `MAINNET_EXECUTION_LOCK` remains **LOCKED** until all 12 release gates pass independent verification and explicit owner approval is recorded. All real-order requests are strictly refused and audited as `BLOCKED`.
-5. **Zero Fabricated Metrics**: Live market prices and 15m OHLCV candles come directly from public exchange/Jupiter APIs. Paper positions never fabricate on-chain transaction signatures.
+- **Official Program ID**: `PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu`
+- **Official OpenAPI Reference**: `https://perps-api.jup.ag/v2/docs` (REST base `https://perps-api.jup.ag/v1`)
+- **Primary Environment Lock**: `MAINNET_EXECUTION_LOCK = true` (immutable until all 12 release gates are verified and explicit owner approval is granted)
 
-## Autonomous 15-State Lifecycle
-`MARKET_MONITORING` → `SIGNAL_VALIDATION` → `RISK_VALIDATION` → `POSITION_QUOTE` → `TRANSACTION_BUILD` → `SECURE_SIGNING` → `TRANSACTION_EXECUTION` → `CONFIRMATION` → `ON_CHAIN_POSITION_READBACK` → `POSITION_MONITORING` → `EXIT_EVALUATION` → `VERIFIED_POSITION_CLOSURE` → `COOLDOWN` → `NEW_MARKET_ANALYSIS` → `REOPEN_QUALIFIED`.
+## 2. Authoritative Architecture
+Single source of truth across backend modules:
+- **Market Data**: `server/market.ts` — parallel Jupiter Perps v1 (`/v1/market-stats`, `/v1/pool-info`) + Coinbase Exchange 15m candle feed for technical indicators (EMA 9/21/50/200, RSI 14, MACD, ATR 14) with `2.5%` oracle price divergence protection.
+- **Jupiter Adapter**: `server/jupiter.ts` — authoritative `/v1/market-stats`, `/v1/pool-info`, `/v1/positions`, `/v1/collateral-limits`, increase/decrease/TP/SL/cancel tx builders, pre-flight simulation guard, Devnet + Mainnet RPC health checks, and locked Mainnet execution guard.
+- **Hybrid Strategy Engine**: `server/ai.ts` — deterministic scoring combined with optional Gemini (`@google/genai`) confirmation. AI can never override deterministic risk controls.
+- **Deterministic Risk Engine**: `server/risk.ts` — drawdown caps, daily realized loss cap, max open positions, anti-martingale sizing, consecutive-loss cooldown, X250 explicit opt-in guard, inverse size-tier leverage caps, price divergence guard, and JLP pool liquidity guard.
+- **Network Controller**: `server/network.ts` — isolated `PAPER` / `DEVNET` / `MAINNET` state buckets, refusing `MAINNET` switching (HTTP 403) and refusing switches with open positions, unresolved requests, or RUNNING autopilot (HTTP 409).
+- **Isolated Signer Boundary**: `server/signer.ts` — program ID allowlist, Devnet/Mainnet wallet separation, daily notional and tx-count caps, and honest KMS/HSM boundary (`BLOCKED` without external KMS + unlocked mainnet).
+- **Persistence**: `migrations/001_init.sql` (21 PostgreSQL tables + append-only audit trigger) + `server/db.ts` (`pg.Pool` parameterized repository) with safe durable JSON WAL fallback (`server/store.ts`) when Postgres credentials are absent.
+- **Auth & RBAC**: `server/auth.ts` — `scrypt` password hashing, HMAC Bearer tokens held strictly in JS memory on the client, one-time first-run Owner claim, and role hierarchy (`READ_ONLY < OPERATOR < ADMIN < OWNER`).
+- **Alerting & Backtesting**: `server/alerts.ts` (HTTPS allowlisted Discord/Telegram webhooks with SSRF blocking) and `server/backtest.ts` (zero-lookahead historical simulation).
 
-No asset may reopen before its prior position transitions to `CLOSED`.
-
-## Runtime Topology
-- **Backend (`server.ts`)**: Express API + SSE live event bus + background `AutopilotWorker` (persists independently of open browser tabs).
-- **Persistence (`server/store.ts`)**: Atomic write-rename durable state file (`data/gods-perps-state.json`) with tamper-evident SHA-256 hash-chained audit log.
-- **Market Data (`server/market.ts`)**: Coinbase Exchange 15m candles (primary), Binance Public Klines (failover), Jupiter Price API v2 spot mark overlay, plus EMA 9/21/50/200, RSI 14, MACD 12/26/9, ATR 14, volume ratio, and reversal detection.
-- **Jupiter Adapter (`server/jupiter.ts`)**: Official Program ID `PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu`, real PDA derivation, custody mint metadata (SOL, wBTC, wETH, USDC), read-only RPC health and account discovery.
-- **Signer Guard (`server/signer.ts`)**: Isolated policy guard ensuring no private keys in browser code or logs, masked public key display, daily spending cap, and emergency revocation.
+## 3. Verified External Reality Checks
+- `https://api.jup.ag/price/v2` returns HTTP 404 (replaced by `https://perps-api.jup.ag/v1/market-stats` and `/v1/pool-info`).
+- On Solana **Mainnet**, `PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu` is `executable: true` owned by `BPFLoaderUpgradeab1e11111111111111111111111`.
+- On Solana **Devnet**, `PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu` is `executable: false` owned by `11111111111111111111111111111111` (not deployed as executable on Devnet).

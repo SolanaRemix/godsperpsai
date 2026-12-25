@@ -8,15 +8,34 @@ import {
   validateDiscordWebhookUrl,
   validateTelegramCredentials,
 } from '../server/alerts.ts';
+import { AuthService, hasMinRole, securityHeaders, verifySessionToken } from '../server/auth.ts';
 import { simulateBacktestFromCandles } from '../server/backtest.ts';
+import { PostgresRepository } from '../server/db.ts';
+import {
+  DEFAULT_JUPITER_PERPS_API_ORIGIN,
+  DEFAULT_SOLANA_DEVNET_RPC_URL,
+  DEFAULT_SOLANA_MAINNET_RPC_URL,
+  parseSqlPort,
+  parseSqlSsl,
+  resolveJupiterPerpsApiBase,
+  resolveNetworkRpcUrl,
+  SOLANA_GENESIS_HASHES,
+  validateEnvironment,
+} from '../server/env.ts';
 import { deriveCustodyPda, derivePositionPda, JupiterPerpsAdapter } from '../server/jupiter.ts';
 import { computeIndicators, LiveMarketFeed } from '../server/market.ts';
+import { NetworkController } from '../server/network.ts';
 import {
   calculateLiquidationPrice,
   evaluateTradeRisk,
   getMaxLeverageForSize,
 } from '../server/risk.ts';
-import { assertCanSignMainnet } from '../server/signer.ts';
+import {
+  assertCanSignMainnet,
+  DEFAULT_DAILY_TX_LIMIT,
+  signWithKmsBoundary,
+  validateTransactionProgramAllowlist,
+} from '../server/signer.ts';
 import {
   createDefaultState,
   DurableStore,
@@ -500,3 +519,533 @@ describe('GODS PERPS AI — Alerting Webhook Security', () => {
     assert.ok(!clean.note.includes('AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw'));
   });
 });
+
+describe('GODS PERPS AI — V1.0 Network Control & Isolation', () => {
+  it('blocks MAINNET switch (403), isolates PAPER/DEVNET buckets, and blocks switch while open positions or RUNNING', () => {
+    const store = new DurableStore('', false);
+    const ctrl = new NetworkController(store);
+    assert.equal(ctrl.getActiveNetwork(), 'PAPER');
+
+    const mainnetTry = ctrl.switchNetwork('MAINNET', 'test-admin');
+    assert.equal(mainnetTry.ok, false);
+    assert.equal(mainnetTry.status, 403);
+    assert.equal(ctrl.getActiveNetwork(), 'PAPER');
+
+    // Open a PAPER position -> switch to DEVNET must be refused with 409
+    store.mutate((s) => {
+      s.positions.push({
+        id: 'pos-net-1',
+        idempotencyKey: 'idem-net-1',
+        mode: 'PAPER',
+        asset: 'SOL',
+        side: 'LONG',
+        status: 'OPEN',
+        entryPrice: 150,
+        markPrice: 151,
+        sizeUsd: 1000,
+        collateralUsd: 500,
+        leverage: 2,
+        liquidationPrice: 80,
+        stopLossPrice: 140,
+        takeProfitPrice: 170,
+        openFeeUsd: 0.6,
+        accumulatedBorrowFeeUsd: 0,
+        unrealizedPnlUsd: 6.6,
+        realizedPnlUsd: null,
+        openedAt: Date.now(),
+        closedAt: null,
+        closeReason: null,
+        openTxSignature: null,
+        closeTxSignature: null,
+        onChainVerified: false,
+        positionPda: 'paper-pda',
+        lifecycleState: 'POSITION_MONITORING',
+        decisionId: 'd1',
+      });
+    });
+    const blockedOpen = ctrl.switchNetwork('DEVNET', 'test-admin');
+    assert.equal(blockedOpen.ok, false);
+    assert.equal(blockedOpen.status, 409);
+
+    // Close position and stop autopilot -> DEVNET switch succeeds with empty isolated bucket
+    store.mutate((s) => {
+      s.positions[0].status = 'CLOSED';
+      s.config.status = 'STOPPED';
+    });
+    const devnetOk = ctrl.switchNetwork('DEVNET', 'test-admin');
+    assert.equal(devnetOk.ok, true);
+    assert.equal(ctrl.getActiveNetwork(), 'DEVNET');
+    assert.equal(store.getState().positions.length, 0, 'DEVNET bucket must be isolated from PAPER positions');
+
+    // Switching back to PAPER restores PAPER history
+    const paperBack = ctrl.switchNetwork('PAPER', 'test-admin');
+    assert.equal(paperBack.ok, true);
+    assert.equal(store.getState().positions.length, 1);
+  });
+});
+
+describe('GODS PERPS AI — V1.0 Signer Allowlist, Wallet Separation & KMS Boundary', () => {
+  it('enforces Jupiter program allowlist, wallet-network separation, daily tx limit, and KMS BLOCKED boundary', async () => {
+    assert.equal(validateTransactionProgramAllowlist([JUPITER_PERPS_PROGRAM_ID]).valid, true);
+    assert.equal(validateTransactionProgramAllowlist(['EvilProgram1111111111111111111111111111111']).valid, false);
+    assert.equal(validateTransactionProgramAllowlist(['11111111111111111111111111111111']).valid, false);
+    assert.equal(validateTransactionProgramAllowlist([]).valid, false);
+
+    const state = createDefaultState();
+    const txCapCheck = assertCanSignMainnet(state.config, 100, 0, {
+      dailyTxCount: DEFAULT_DAILY_TX_LIMIT,
+      programIds: [JUPITER_PERPS_PROGRAM_ID],
+    });
+    assert.equal(txCapCheck.allowed, false);
+    assert.ok(txCapCheck.reason.includes('Daily transaction count limit'));
+
+    const prevDevnet = process.env.DEVNET_SIGNER_PUBKEY;
+    try {
+      process.env.DEVNET_SIGNER_PUBKEY = 'DevnetTestPubkey111111111111111111111111111';
+      const mismatch = assertCanSignMainnet(state.config, 100, 0, {
+        targetNetwork: 'MAINNET',
+        walletPubkey: process.env.DEVNET_SIGNER_PUBKEY,
+      });
+      assert.equal(mismatch.allowed, false);
+      assert.ok(mismatch.reason.includes('Devnet test wallet'));
+    } finally {
+      if (prevDevnet === undefined) delete process.env.DEVNET_SIGNER_PUBKEY;
+      else process.env.DEVNET_SIGNER_PUBKEY = prevDevnet;
+    }
+
+    const kmsResult = await signWithKmsBoundary({
+      network: 'MAINNET',
+      serializedTxBase64: '',
+      programIds: [JUPITER_PERPS_PROGRAM_ID],
+      notionalUsd: 100,
+    });
+    assert.equal(kmsResult.ok, false);
+    assert.equal(kmsResult.status, 'BLOCKED');
+  });
+});
+
+describe('GODS PERPS AI — V1.0 Partial Close, TP/SL Lifecycle, Divergence Guard & Emergency Halt', () => {
+  it('blocks excessive oracle price divergence and thin Jupiter pool liquidity', () => {
+    const state = createDefaultState();
+    const diverged = evaluateTradeRisk({
+      decision: {
+        asset: 'SOL',
+        action: 'LONG',
+        confidence: 90,
+        recommendedLeverage: 3,
+        stopLossPrice: 175,
+        takeProfitPrice: 195,
+      },
+      market: makeFreshMarket(180, { priceDivergencePct: 4.2 }),
+      config: state.config,
+      capital: state.capital,
+      openPositions: [],
+    });
+    assert.equal(diverged.approved, false);
+    assert.ok(diverged.reasons.some((r) => r.toLowerCase().includes('divergence')));
+
+    const thinPool = evaluateTradeRisk({
+      decision: {
+        asset: 'SOL',
+        action: 'LONG',
+        confidence: 90,
+        recommendedLeverage: 3,
+        stopLossPrice: 175,
+        takeProfitPrice: 195,
+      },
+      market: makeFreshMarket(180, {
+        poolInfo: {
+          mint: 'So11111111111111111111111111111111111111112',
+          longAvailableLiquidityUsd: 2_500,
+          shortAvailableLiquidityUsd: 100_000,
+          longBorrowRatePercentPerHour: 0.002,
+          shortBorrowRatePercentPerHour: 0.002,
+          longUtilizationPercent: 95,
+          shortUtilizationPercent: 30,
+          openFeePercent: 0.06,
+          maxRequestExecutionSec: 45,
+          maxPriceImpactFeePercent: 0.94,
+          fetchedAt: Date.now(),
+        },
+      }),
+      config: state.config,
+      capital: state.capital,
+      openPositions: [],
+    });
+    assert.equal(thinPool.approved, false);
+    assert.ok(thinPool.reasons.some((r) => r.toLowerCase().includes('liquidity')));
+
+    // Invalid SL/TP directionality must be blocked
+    const badSlTp = evaluateTradeRisk({
+      decision: {
+        asset: 'SOL',
+        action: 'LONG',
+        confidence: 90,
+        recommendedLeverage: 3,
+        stopLossPrice: 190, // above entry 180!
+        takeProfitPrice: 170, // below entry 180!
+      },
+      market: makeFreshMarket(180),
+      config: state.config,
+      capital: state.capital,
+      openPositions: [],
+    });
+    assert.equal(badSlTp.approved, false);
+    assert.ok(badSlTp.reasons.some((r) => r.includes('stop-loss')));
+    assert.ok(badSlTp.reasons.some((r) => r.includes('take-profit')));
+
+    // Position size exceeding live Jupiter pool liquidity must be blocked
+    const oversizedForPool = evaluateTradeRisk({
+      decision: {
+        asset: 'SOL',
+        action: 'LONG',
+        confidence: 90,
+        recommendedLeverage: 10,
+        stopLossPrice: 175,
+        takeProfitPrice: 195,
+      },
+      market: makeFreshMarket(180, {
+        poolInfo: {
+          mint: 'So11111111111111111111111111111111111111112',
+          longAvailableLiquidityUsd: 12_000, // passes $10k min, but < $20,000 size!
+          shortAvailableLiquidityUsd: 100_000,
+          longBorrowRatePercentPerHour: 0.002,
+          shortBorrowRatePercentPerHour: 0.002,
+          longUtilizationPercent: 85,
+          shortUtilizationPercent: 30,
+          openFeePercent: 0.06,
+          maxRequestExecutionSec: 45,
+          maxPriceImpactFeePercent: 0.94,
+          fetchedAt: Date.now(),
+        },
+      }),
+      config: state.config,
+      capital: state.capital,
+      openPositions: [],
+      requestedCollateralUsd: 2_000,
+      requestedLeverage: 10,
+    });
+    assert.equal(oversizedForPool.approved, false);
+    assert.ok(oversizedForPool.reasons.some((r) => r.includes('exceeds live Jupiter')));
+  });
+
+  it('executes partial close, TP/SL updates, emergency shutdown, and recovers in-flight requests on restart', async () => {
+    const tmpFile = path.join(os.tmpdir(), `gods-perps-v1-${Date.now()}.json`);
+    try {
+      const store = new DurableStore(tmpFile, true);
+      const feed = new LiveMarketFeed();
+      (feed as unknown as { snapshots: Map<string, MarketSnapshot> }).snapshots.set(
+        'SOL',
+        makeFreshMarket(180)
+      );
+      const jup = new JupiterPerpsAdapter('');
+      const worker = new AutopilotWorker(store, feed, jup);
+
+      const opened = await worker.openPaperPosition({
+        asset: 'SOL',
+        side: 'LONG',
+        decision: {
+          id: 'd-part-1',
+          asset: 'SOL',
+          timestamp: Date.now(),
+          action: 'LONG',
+          confidence: 88,
+          engineSource: 'DETERMINISTIC_ONLY',
+          aiModel: null,
+          aiError: null,
+          entryPrice: 180,
+          entryConditions: 'test partial',
+          stopLossPrice: 170,
+          takeProfitPrice: 200,
+          recommendedLeverage: 3,
+          expectedFeeUsd: 1,
+          expectedFeeBps: 20,
+          estimatedLiquidationPrice: 120,
+          maxPermittedPositionUsd: 1500,
+          reason: 'partial close test',
+          riskApproved: true,
+          riskRejectionReasons: [],
+          deterministicScore: 70,
+        },
+        requestedCollateralUsd: 600,
+        requestedLeverage: 3,
+      });
+      assert.equal(opened.ok, true);
+      const posId = opened.position!.id;
+      const origSize = opened.position!.sizeUsd;
+
+      const tpsl = worker.updatePositionTpSl(posId, 172, 205);
+      assert.equal(tpsl.ok, true);
+
+      const partial = worker.partialClosePosition(posId, 0.5, 190, 'TEST_PARTIAL');
+      assert.equal(partial.ok, true);
+      const afterPartial = store.getState().positions.find((p) => p.id === posId)!;
+      assert.equal(afterPartial.status, 'OPEN');
+      assert.ok(afterPartial.sizeUsd < origSize);
+      assert.ok((afterPartial.partialClosedSizeUsd ?? 0) > 0);
+      assert.ok((store.getState().positionRequests ?? []).some((r) => r.requestType === 'DECREASE'));
+      assert.ok((store.getState().positionRequests ?? []).some((r) => r.requestType === 'TP'));
+
+      // Inject an in-flight request & simulate crash restart recovery
+      store.mutate((s) => {
+        s.positionRequests = [
+          {
+            id: 'req-inflight-1',
+            positionId: posId,
+            network: 'PAPER',
+            requestType: 'CLOSE',
+            status: 'SUBMITTED',
+            asset: 'SOL',
+            side: 'LONG',
+            sizeUsdDelta: afterPartial.sizeUsd,
+            triggerPriceUsd: null,
+            positionRequestPubkey: null,
+            txSignature: null,
+            idempotencyKey: 'inflight-1',
+            error: null,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          },
+          ...(s.positionRequests ?? []),
+        ];
+      });
+      const storeRecovered = new DurableStore(tmpFile, true);
+      const recReq = (storeRecovered.getState().positionRequests ?? []).find((r) => r.id === 'req-inflight-1');
+      assert.equal(recReq?.status, 'FAILED', 'In-flight SUBMITTED request must be marked FAILED on restart');
+
+      // Emergency shutdown closes remaining open position, records CLOSE request, and locks kill switch
+      const workerRec = new AutopilotWorker(storeRecovered, feed, jup);
+      const txBeforeHalt = storeRecovered.getState().dailyTxCount ?? 0;
+      const halt = workerRec.emergencyCloseAll('Test emergency shutdown');
+      assert.equal(halt.closedCount, 1);
+      assert.equal(storeRecovered.getState().config.killSwitchActive, true);
+      assert.equal(storeRecovered.getState().positions.filter((p) => p.status === 'OPEN').length, 0);
+      assert.ok((storeRecovered.getState().dailyTxCount ?? 0) > txBeforeHalt);
+      assert.ok(
+        (storeRecovered.getState().positionRequests ?? []).some(
+          (r) => r.requestType === 'CLOSE' && r.status === 'CONFIRMED'
+        ),
+        'Full close must append confirmed CLOSE position request record'
+      );
+      assert.equal(storeRecovered.verifyChain().valid, true);
+
+      // Audit mirror hook receives appended events
+      let mirrored = 0;
+      storeRecovered.setAuditListener(() => {
+        mirrored += 1;
+      });
+      storeRecovered.appendAudit({ category: 'SYSTEM', severity: 'INFO', message: 'mirror test' });
+      assert.equal(mirrored, 1);
+
+      // Reset clears positions & positionRequests while preserving audit chain
+      storeRecovered.resetPaperAccount(10_000);
+      assert.equal((storeRecovered.getState().positionRequests ?? []).length, 0);
+      assert.equal(storeRecovered.verifyChain().valid, true);
+
+      // Gate #1 is VERIFIED (read-only), Gates #2-#5 remain BLOCKED
+      const g1 = storeRecovered.getState().releaseGates.find((g) => g.id === 1);
+      const g2 = storeRecovered.getState().releaseGates.find((g) => g.id === 2);
+      const g4 = storeRecovered.getState().releaseGates.find((g) => g.id === 4);
+      assert.equal(g1?.status, 'VERIFIED');
+      assert.equal(g2?.status, 'BLOCKED');
+      assert.equal(g4?.status, 'BLOCKED');
+
+      // PostgresRepository reports honest FALLBACK_JSON_WAL when unconfigured
+      const repo = new PostgresRepository();
+      if (!repo.isConfigured()) {
+        assert.equal(repo.getCachedHealth().status, 'FALLBACK_JSON_WAL');
+      }
+    } finally {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    }
+  });
+});
+
+describe('GODS PERPS AI — V1.0 Auth/RBAC & Security Headers', () => {
+  it('enforces one-time owner claim, scrypt verification, role checks, and security headers', () => {
+    const store = new DurableStore('', false);
+    const prevEnvPass = process.env.GODS_OWNER_PASSCODE;
+    delete process.env.GODS_OWNER_PASSCODE;
+    try {
+      const auth = new AuthService(store);
+      assert.equal(auth.isSetupRequired(), true);
+
+      const claimed = auth.claimInitialOwner('founder', 'StrongPassphrase!99');
+      assert.equal(claimed.ok, true);
+      assert.equal(claimed.user?.role, 'OWNER');
+      assert.equal(auth.isSetupRequired(), false);
+
+      // Second claim attempt must be rejected
+      const secondClaim = auth.claimInitialOwner('attacker', 'AttackerPass!99');
+      assert.equal(secondClaim.ok, false);
+      assert.equal(secondClaim.status, 409);
+
+      // Wrong password rejected; correct password accepted
+      const badLogin = auth.login('founder', 'WrongPassword123');
+      assert.equal(badLogin.ok, false);
+      const goodLogin = auth.login('founder', 'StrongPassphrase!99');
+      assert.equal(goodLogin.ok, true);
+
+      // Owner can create OPERATOR account and verify role token
+      const created = auth.createUser(claimed.user!, 'trader1', 'TraderPass!123', 'OPERATOR');
+      assert.equal(created.ok, true);
+      assert.equal(created.user?.role, 'OPERATOR');
+
+      const opLogin = auth.login('trader1', 'TraderPass!123');
+      assert.equal(opLogin.ok, true);
+      const verified = verifySessionToken(opLogin.token!);
+      assert.equal(verified?.role, 'OPERATOR');
+      assert.equal(hasMinRole('OPERATOR', 'OPERATOR'), true);
+      assert.equal(hasMinRole('OPERATOR', 'ADMIN'), false);
+      assert.equal(hasMinRole('OWNER', 'ADMIN'), true);
+
+      // Security headers omit X-Frame-Options (iframe-safe) and set nosniff/referrer-policy
+      const headers = new Map<string, string>();
+      securityHeaders(
+        {} as never,
+        { setHeader: (k: string, v: string) => headers.set(k.toLowerCase(), v) } as never,
+        () => {}
+      );
+      assert.equal(headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(headers.has('x-frame-options'), false);
+    } finally {
+      if (prevEnvPass !== undefined) process.env.GODS_OWNER_PASSCODE = prevEnvPass;
+    }
+  });
+});
+
+describe('GODS PERPS AI — V1.0 PostgreSQL Schema Migration DDL', () => {
+  it('defines all 21 required tables and append-only audit mutation trigger', () => {
+    const sqlPath = path.resolve(process.cwd(), 'migrations/001_init.sql');
+    assert.ok(fs.existsSync(sqlPath), 'migrations/001_init.sql must exist');
+    const sql = fs.readFileSync(sqlPath, 'utf8');
+    const requiredTables = [
+      'roles',
+      'users',
+      'network_configurations',
+      'wallets',
+      'trading_accounts',
+      'trading_strategies',
+      'risk_configurations',
+      'market_snapshots',
+      'trading_decisions',
+      'idempotency_keys',
+      'positions',
+      'orders',
+      'position_requests',
+      'transaction_records',
+      'realized_pnl',
+      'capital_ledger',
+      'compounding_history',
+      'audit_events',
+      'alerts',
+      'worker_heartbeats',
+      'release_gates',
+    ];
+    for (const tbl of requiredTables) {
+      assert.ok(
+        new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${tbl}\\b`, 'i').test(sql),
+        `Missing required table in migrations/001_init.sql: ${tbl}`
+      );
+    }
+    assert.ok(/prevent_audit_mutation/i.test(sql), 'Missing append-only audit trigger function');
+  });
+});
+
+describe('GODS PERPS AI — Environment Configuration & Network Identity', () => {
+  it('supports PAPER mode without paid RPC, wallet, signer, DB, Gemini, or alert credentials', () => {
+    const keys = [
+      'ACTIVE_NETWORK',
+      'MAINNET_EXECUTION_LOCK',
+      'JUPITER_PERPS_API_URL',
+      'SOLANA_DEVNET_RPC_URL',
+      'SOLANA_RPC_URL',
+      'DEVNET_SIGNER_PUBKEY',
+      'TRADING_SIGNER_PUBKEY',
+      'ENCRYPTED_SIGNER_KEYREF',
+      'SQL_HOST',
+      'SQL_PORT',
+      'SQL_USER',
+      'SQL_PASSWORD',
+      'SQL_DB_NAME',
+      'SQL_SSL',
+      'GEMINI_API_KEY',
+      'DISCORD_WEBHOOK_URL',
+      'TELEGRAM_BOT_TOKEN',
+      'TELEGRAM_CHAT_ID',
+    ];
+    const saved = new Map<string, string | undefined>();
+    for (const k of keys) {
+      saved.set(k, process.env[k]);
+      delete process.env[k];
+    }
+    try {
+      const report = validateEnvironment();
+      assert.equal(report.paperReady, true);
+      assert.equal(report.mainnetExecutionLock, true);
+      assert.equal(report.activeNetworkEffective, 'PAPER');
+      assert.equal(report.jupiterPerpsApiOrigin, DEFAULT_JUPITER_PERPS_API_ORIGIN);
+      assert.equal(report.solanaDevnetRpc.url, DEFAULT_SOLANA_DEVNET_RPC_URL);
+      assert.equal(report.solanaDevnetRpc.source, 'PUBLIC_DEFAULT');
+      assert.equal(report.solanaMainnetRpc.url, DEFAULT_SOLANA_MAINNET_RPC_URL);
+      assert.equal(report.solanaMainnetRpc.source, 'PUBLIC_DEFAULT');
+      assert.equal(report.postgresConfigured, false);
+      assert.equal(report.sqlPort, 5432);
+      assert.equal(report.sqlPortValid, true);
+      assert.equal(report.sqlSsl, false);
+      assert.equal(report.geminiConfigured, false);
+      assert.equal(report.discordConfigured, false);
+      assert.equal(report.telegramConfigured, false);
+
+      // Refuses silent Mainnet unlock or ACTIVE_NETWORK=MAINNET
+      process.env.MAINNET_EXECUTION_LOCK = 'false';
+      process.env.ACTIVE_NETWORK = 'MAINNET';
+      const lockedReport = validateEnvironment();
+      assert.equal(lockedReport.mainnetExecutionLock, true);
+      assert.equal(lockedReport.mainnetUnlockAttempted, true);
+      assert.equal(lockedReport.activeNetworkEffective, 'PAPER');
+
+      // Flags partial PostgreSQL config and invalid SQL_PORT / SQL_SSL
+      process.env.SQL_HOST = 'localhost';
+      process.env.SQL_PORT = 'not-a-port';
+      process.env.SQL_SSL = 'maybe';
+      const partialReport = validateEnvironment();
+      assert.equal(partialReport.postgresPartialConfig, true);
+      assert.equal(partialReport.sqlPortValid, false);
+      assert.equal(parseSqlPort('65536').valid, false);
+      assert.equal(parseSqlPort('5433').port, 5433);
+      assert.equal(parseSqlSsl('true').ssl, true);
+      assert.equal(parseSqlSsl('false').ssl, false);
+      assert.equal(parseSqlSsl('bad').valid, false);
+
+      // Separate RPC URL normalization never mixes Mainnet and Devnet
+      assert.equal(resolveNetworkRpcUrl('DEVNET', 'ftp://bad').valid, false);
+      assert.equal(resolveNetworkRpcUrl('MAINNET', 'http://public-node.example.com').valid, false);
+      assert.equal(resolveJupiterPerpsApiBase('https://perps-api.jup.ag').base, 'https://perps-api.jup.ag/v1');
+      assert.equal(resolveJupiterPerpsApiBase('http://perps-api.jup.ag').valid, false);
+    } finally {
+      for (const [k, v] of saved.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it('rejects mismatched Solana cluster genesis hash in validateNetworkIdentity', async () => {
+    const adapter = new JupiterPerpsAdapter('https://api.mainnet-beta.solana.com', 'https://api.devnet.solana.com');
+    // Stub getGenesisHash on the DEVNET connection to return MAINNET genesis hash (misconfigured RPC)
+    const devnetConn = (adapter as unknown as { devnetConn: { getGenesisHash: () => Promise<string> } }).devnetConn;
+    devnetConn.getGenesisHash = async () => SOLANA_GENESIS_HASHES.MAINNET;
+
+    const mismatch = await adapter.validateNetworkIdentity('DEVNET');
+    assert.equal(mismatch.ok, false);
+    assert.ok(mismatch.error?.includes('NETWORK MISMATCH'));
+
+    // Stub matching DEVNET genesis hash -> passes
+    devnetConn.getGenesisHash = async () => SOLANA_GENESIS_HASHES.DEVNET;
+    const matched = await adapter.validateNetworkIdentity('DEVNET');
+    assert.equal(matched.ok, true);
+    assert.equal(matched.genesisHash, SOLANA_GENESIS_HASHES.DEVNET);
+  });
+});
+

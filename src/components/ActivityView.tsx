@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Download, Search, ShieldCheck, ShieldX } from 'lucide-react';
-import { api, fmtDateTime } from '../lib/api';
+import { api, fmtDateTime, getAuthToken } from '../lib/api';
 import { DashboardState } from '../types';
 
 interface ActivityViewProps {
@@ -63,6 +63,30 @@ export function ActivityView({ state, onNotify }: ActivityViewProps) {
     }
   }
 
+  async function handleExportAudit() {
+    try {
+      const token = getAuthToken();
+      const res = await fetch('/api/audit/export', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        onNotify(data.error || `Export denied (HTTP ${res.status}). Sign in as ADMIN or OWNER.`, 'warn');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'gods-perps-audit-log.json';
+      a.click();
+      URL.revokeObjectURL(url);
+      onNotify('Exported SHA-256 audit log JSON.', 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Export failed', 'error');
+    }
+  }
+
   return (
     <div className="space-y-6">
       <section className="glass-panel rounded-2xl p-5 sm:p-6">
@@ -84,13 +108,14 @@ export function ActivityView({ state, onNotify }: ActivityViewProps) {
               <ShieldCheck className="w-4 h-4" />
               {verifying ? 'Verifying…' : 'Verify Hash Chain'}
             </button>
-            <a
-              href="/api/audit/export"
-              className="min-h-[40px] inline-flex items-center gap-2 px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 whitespace-nowrap"
+            <button
+              type="button"
+              onClick={handleExportAudit}
+              className="min-h-[40px] inline-flex items-center gap-2 px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 whitespace-nowrap cursor-pointer"
             >
               <Download className="w-4 h-4" />
               Export JSON
-            </a>
+            </button>
           </div>
         </div>
 

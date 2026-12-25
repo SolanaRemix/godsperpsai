@@ -1,0 +1,250 @@
+import {
+  maskPubkey,
+  resolveActiveNetworkEnv,
+  resolveJupiterPerpsApiBase,
+  resolveNetworkRpcUrl,
+} from './env.ts';
+import { DurableStore, getTodayUtcKey } from './store.ts';
+import {
+  DEFAULT_PAPER_INITIAL_CAPITAL_USD,
+  NetworkMode,
+  NetworkStateBucket,
+  NetworkStatusPublic,
+} from './types.ts';
+
+function createEmptyBucket(initialCapitalUsd = DEFAULT_PAPER_INITIAL_CAPITAL_USD): NetworkStateBucket {
+  const dayKey = getTodayUtcKey();
+  return {
+    capital: {
+      initialCapitalUsd,
+      availableCollateralUsd: initialCapitalUsd,
+      lockedCollateralUsd: 0,
+      realizedProfitTotalUsd: 0,
+      realizedProfitTodayUsd: 0,
+      realizedProfitDayKey: dayKey,
+      unrealizedPnlUsd: 0,
+      totalFeesPaidUsd: 0,
+      peakEquityUsd: initialCapitalUsd,
+      currentDrawdownPct: 0,
+      consecutiveLosses: 0,
+      cooldownUntil: null,
+      lastClosedAt: null,
+      dailyNotionalUsedUsd: 0,
+      dailyNotionalDayKey: dayKey,
+    },
+    positions: [],
+    decisions: [],
+    compoundingHistory: [],
+    positionRequests: [],
+  };
+}
+
+/**
+ * Authoritative Server-Side Network Control (PAPER / DEVNET / MAINNET).
+ * - Never trusts a client-supplied network identifier for execution decisions.
+ * - Persists network-specific state buckets independently.
+ * - Blocks switching whenever unresolved transactions or open positions exist.
+ * - Never allows Devnet wallets to sign Mainnet txs or vice versa.
+ * - Never silently falls back from failed Mainnet to Devnet or PAPER.
+ */
+export class NetworkController {
+  private store: DurableStore;
+  private devnetProgramExecutable: boolean | null = null;
+
+  constructor(store: DurableStore) {
+    this.store = store;
+  }
+
+  setDevnetProgramExecutable(executable: boolean | null): void {
+    this.devnetProgramExecutable = executable;
+  }
+
+  getActiveNetwork(): NetworkMode {
+    const s = this.store.getState();
+    if (s.activeNetwork === 'DEVNET' || s.activeNetwork === 'PAPER') {
+      return s.activeNetwork;
+    }
+    const envChoice = resolveActiveNetworkEnv();
+    return envChoice.effective;
+  }
+
+  getWalletPubkeyForNetwork(mode: NetworkMode): string {
+    if (mode === 'DEVNET') return (process.env.DEVNET_SIGNER_PUBKEY ?? '').trim();
+    if (mode === 'MAINNET') return (process.env.TRADING_SIGNER_PUBKEY ?? '').trim();
+    return '';
+  }
+
+  assertWalletMatchesNetwork(walletPubkey: string, targetNetwork: NetworkMode): { ok: boolean; error?: string } {
+    if (targetNetwork === 'PAPER') {
+      return { ok: false, error: 'PAPER mode does not sign transactions with any wallet.' };
+    }
+    const devnetWallet = (process.env.DEVNET_SIGNER_PUBKEY ?? '').trim();
+    const mainnetWallet = (process.env.TRADING_SIGNER_PUBKEY ?? '').trim();
+
+    if (devnetWallet && mainnetWallet && devnetWallet === mainnetWallet) {
+      return {
+        ok: false,
+        error: 'ISOLATION VIOLATION: DEVNET_SIGNER_PUBKEY and TRADING_SIGNER_PUBKEY must be separate wallets.',
+      };
+    }
+    if (targetNetwork === 'MAINNET' && devnetWallet && walletPubkey === devnetWallet) {
+      return { ok: false, error: 'BLOCKED: A Devnet test wallet may never sign Mainnet transactions.' };
+    }
+    if (targetNetwork === 'DEVNET' && mainnetWallet && walletPubkey === mainnetWallet) {
+      return { ok: false, error: 'BLOCKED: A Mainnet trading wallet may never sign Devnet transactions.' };
+    }
+    return { ok: true };
+  }
+
+  canSwitchNetwork(): { allowed: boolean; reason: string | null } {
+    const s = this.store.getState();
+    const openPositions = s.positions.filter((p) => p.status !== 'CLOSED');
+    if (openPositions.length > 0) {
+      return {
+        allowed: false,
+        reason: `Cannot switch networks with ${openPositions.length} open/closing position(s). Close and verify all positions first.`,
+      };
+    }
+    const pendingReqs = (s.positionRequests ?? []).filter(
+      (r) => r.status === 'PENDING' || r.status === 'SIMULATED' || r.status === 'SUBMITTED'
+    );
+    if (pendingReqs.length > 0) {
+      return {
+        allowed: false,
+        reason: `Cannot switch networks with ${pendingReqs.length} unresolved position request(s). Reconcile or cancel them first.`,
+      };
+    }
+    if (s.config.status === 'RUNNING') {
+      return {
+        allowed: false,
+        reason: 'Pause Autopilot before switching networks.',
+      };
+    }
+    return { allowed: true, reason: null };
+  }
+
+  switchNetwork(
+    target: NetworkMode,
+    actor: string
+  ): { ok: boolean; status: number; error?: string; activeNetwork: NetworkMode } {
+    const current = this.getActiveNetwork();
+
+    if (target === 'MAINNET') {
+      this.store.appendAudit({
+        category: 'MAINNET_BLOCKED',
+        severity: 'BLOCKED',
+        message: `Operator (${actor}) attempted switch to MAINNET — refused because MAINNET_EXECUTION_LOCK=true.`,
+        data: { from: current, to: target, actor },
+      });
+      return {
+        ok: false,
+        status: 403,
+        error: 'MAINNET_EXECUTION_LOCK is active. All 12 release gates and explicit owner authorization are required before switching to MAINNET.',
+        activeNetwork: current,
+      };
+    }
+
+    if (target === current) {
+      return { ok: true, status: 200, activeNetwork: current };
+    }
+
+    const check = this.canSwitchNetwork();
+    if (!check.allowed) {
+      this.store.appendAudit({
+        category: 'NETWORK_SWITCH',
+        severity: 'WARN',
+        message: `Blocked network switch ${current} -> ${target} by ${actor}: ${check.reason}`,
+      });
+      return { ok: false, status: 409, error: check.reason ?? 'Network switch blocked.', activeNetwork: current };
+    }
+
+    this.store.mutate((s) => {
+      if (!s.networkBuckets) s.networkBuckets = {};
+      // Save current network state bucket cleanly without overwriting history
+      s.networkBuckets[current] = {
+        capital: structuredClone(s.capital),
+        positions: structuredClone(s.positions),
+        decisions: structuredClone(s.decisions),
+        compoundingHistory: structuredClone(s.compoundingHistory),
+        positionRequests: structuredClone(s.positionRequests ?? []),
+      };
+
+      // Restore target network bucket or initialize empty isolated bucket (never copies PAPER trades to DEVNET)
+      const nextBucket =
+        s.networkBuckets[target] ??
+        createEmptyBucket(target === 'DEVNET' ? 0 : DEFAULT_PAPER_INITIAL_CAPITAL_USD);
+      s.capital = structuredClone(nextBucket.capital);
+      s.positions = structuredClone(nextBucket.positions);
+      s.decisions = structuredClone(nextBucket.decisions);
+      s.compoundingHistory = structuredClone(nextBucket.compoundingHistory);
+      s.positionRequests = structuredClone(nextBucket.positionRequests);
+      s.activeNetwork = target;
+      s.config.requestedMode = target;
+      s.config.status = 'PAUSED';
+    });
+
+    this.store.appendAudit({
+      category: 'NETWORK_SWITCH',
+      severity: 'INFO',
+      message: `Switched active network ${current} -> ${target} (actor: ${actor}). Isolated state bucket loaded; Autopilot set to PAUSED.`,
+      data: { from: current, to: target, actor },
+    });
+
+    return { ok: true, status: 200, activeNetwork: target };
+  }
+
+  getPublicStatus(): NetworkStatusPublic {
+    const active = this.getActiveNetwork();
+    const check = this.canSwitchNetwork();
+    const devnetRpc = resolveNetworkRpcUrl('DEVNET');
+    const mainnetRpc = resolveNetworkRpcUrl('MAINNET');
+    const jupApi = resolveJupiterPerpsApiBase();
+    const devnetWallet = (process.env.DEVNET_SIGNER_PUBKEY ?? '').trim();
+    const mainnetWallet = (process.env.TRADING_SIGNER_PUBKEY ?? '').trim();
+
+    return {
+      activeNetwork: active,
+      mainnetLock: true,
+      devnetProgramExecutable: this.devnetProgramExecutable,
+      devnetRpcConfigured: devnetRpc.source === 'ENV',
+      devnetRpcSource: devnetRpc.source,
+      devnetRpcMasked: devnetRpc.masked,
+      mainnetRpcConfigured: mainnetRpc.source === 'ENV',
+      mainnetRpcSource: mainnetRpc.source,
+      mainnetRpcMasked: mainnetRpc.masked,
+      jupiterPerpsApiOrigin: jupApi.origin,
+      devnetWalletConfigured: Boolean(devnetWallet),
+      devnetWalletMasked: maskPubkey(devnetWallet),
+      mainnetWalletConfigured: Boolean(mainnetWallet),
+      mainnetWalletMasked: maskPubkey(mainnetWallet),
+      canSwitchNetwork: check.allowed,
+      switchBlockReason: check.reason,
+      networks: [
+        {
+          mode: 'PAPER',
+          label: 'Paper',
+          available: true,
+          executionAllowed: true,
+          note: 'Runs without wallet, signer, paid RPC, DB, Gemini, or alert credentials.',
+        },
+        {
+          mode: 'DEVNET',
+          label: 'Devnet',
+          available: true,
+          executionAllowed: false,
+          note:
+            this.devnetProgramExecutable === false
+              ? 'Public Devnet RPC verified: official Jupiter Perps program is NOT executable on Solana Devnet.'
+              : 'Uses free public Devnet RPC by default (or SOLANA_DEVNET_RPC_URL). Jupiter Perps execution disabled until verified executable on Devnet.',
+        },
+        {
+          mode: 'MAINNET',
+          label: 'Mainnet',
+          available: false,
+          executionAllowed: false,
+          note: 'Strictly locked (MAINNET_EXECUTION_LOCK=true) until all 12 release gates pass and owner authorizes release.',
+        },
+      ],
+    };
+  }
+}

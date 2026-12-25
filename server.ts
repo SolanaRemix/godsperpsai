@@ -5,18 +5,20 @@ import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { z } from 'zod';
 import { AlertWebhookService } from './server/alerts.ts';
+import { AuthedRequest, AuthService, securityHeaders } from './server/auth.ts';
 import { runHistoricalBacktest } from './server/backtest.ts';
+import { PostgresRepository } from './server/db.ts';
+import { logStructured, validateEnvironment } from './server/env.ts';
 import { JupiterPerpsAdapter } from './server/jupiter.ts';
 import { LiveMarketFeed } from './server/market.ts';
+import { NetworkController } from './server/network.ts';
 import { getSignerStatus } from './server/signer.ts';
 import { DurableStore } from './server/store.ts';
 import { AssetSymbol } from './server/types.ts';
 import { AutopilotWorker } from './server/worker.ts';
 
-const PORT = Number(process.env.PORT || 3000);
 const isProd = process.env.NODE_ENV === 'production';
 
-// Allowed doc files for the single-source-of-truth viewer
 const SPEC_DOCS = new Set([
   'MASTER_SPEC.md',
   'IMPLEMENTATION_STATUS.md',
@@ -49,11 +51,7 @@ const riskPatchSchema = z.object({
 const configPatchSchema = z.object({
   status: z.enum(['RUNNING', 'PAUSED', 'STOPPED']).optional(),
   directionMode: z.enum(['LONG', 'SHORT', 'BOTH']).optional(),
-  selectedAssets: z
-    .array(z.enum(['SOL', 'BTC', 'ETH']))
-    .min(1)
-    .max(3)
-    .optional(),
+  selectedAssets: z.array(z.enum(['SOL', 'BTC', 'ETH'])).min(1).max(3).optional(),
   useGeminiAnalysis: z.boolean().optional(),
   risk: riskPatchSchema.optional(),
 });
@@ -75,15 +73,56 @@ const mainnetAttemptSchema = z.object({
 });
 
 async function bootstrap() {
+  const envReport = validateEnvironment();
+  logStructured('info', 'startup_env_validated', {
+    nodeEnv: envReport.nodeEnv,
+    port: envReport.port,
+    activeNetworkRequested: envReport.activeNetworkRequested,
+    activeNetworkEffective: envReport.activeNetworkEffective,
+    paperReady: envReport.paperReady,
+    jupiterPerpsApiOrigin: envReport.jupiterPerpsApiOrigin,
+    devnetRpcSource: envReport.solanaDevnetRpc.source,
+    mainnetRpcSource: envReport.solanaMainnetRpc.source,
+    geminiConfigured: envReport.geminiConfigured,
+    postgresConfigured: envReport.postgresConfigured,
+    mainnetLock: true,
+    warnings: envReport.warnings.length,
+  });
+  for (const w of envReport.warnings) {
+    logStructured('warn', 'env_notice', { message: w });
+  }
+
   const app = express();
+  app.use(securityHeaders);
   app.use(express.json({ limit: '512kb' }));
 
   const store = new DurableStore();
+  const db = new PostgresRepository();
+  const auth = new AuthService(store);
+  const networkCtrl = new NetworkController(store);
+  if (db.isConfigured()) {
+    store.setAuditListener((event) => {
+      void db.appendAuditMirror(event, networkCtrl.getActiveNetwork());
+    });
+    void db.checkHealth().catch(() => {});
+  }
   const market = new LiveMarketFeed(store.getState().config.risk.maxPriceStaleMs);
   const jupiter = new JupiterPerpsAdapter();
   const alerts = new AlertWebhookService(store);
   const worker = new AutopilotWorker(store, market, jupiter, undefined, alerts);
   worker.startLoop();
+
+  // Check Solana Devnet Jupiter program executability once in background (non-blocking)
+  void jupiter.checkRpcHealth('DEVNET').then((res) => {
+    networkCtrl.setDevnetProgramExecutable(res.programAccountExists);
+    logStructured('info', 'devnet_program_checked', {
+      healthy: res.healthy,
+      programAccountExists: res.programAccountExists,
+      programOwner: res.programOwner,
+    });
+  }).catch(() => {});
+
+  app.use(auth.attachAuthUser);
 
   // Lightweight in-memory rate limiter for mutation endpoints
   const rateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -103,17 +142,36 @@ async function bootstrap() {
     next();
   };
 
-  function buildDashboardPayload() {
+  function buildDashboardPayload(req?: AuthedRequest) {
     const state = store.getState();
+    const activeNetwork = networkCtrl.getActiveNetwork();
+    const liveEnv = validateEnvironment();
     return {
       mainnetLock: state.mainnetLock,
       ownerApprovedMainnet: state.ownerApprovedMainnet,
-      geminiConfigured: Boolean(
-        process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
-      ),
+      activeNetwork,
+      network: networkCtrl.getPublicStatus(),
+      auth: auth.getStatus(req ?? ({} as AuthedRequest)),
+      db: db.getCachedHealth(),
+      geminiConfigured: liveEnv.geminiConfigured,
+      env: {
+        paperReady: liveEnv.paperReady,
+        activeNetworkRequested: liveEnv.activeNetworkRequested,
+        activeNetworkEffective: liveEnv.activeNetworkEffective,
+        mainnetExecutionLock: liveEnv.mainnetExecutionLock,
+        mainnetUnlockAttempted: liveEnv.mainnetUnlockAttempted,
+        jupiterPerpsApiOrigin: liveEnv.jupiterPerpsApiOrigin,
+        sqlPort: liveEnv.sqlPort,
+        sqlPortValid: liveEnv.sqlPortValid,
+        sqlSsl: liveEnv.sqlSsl,
+        postgresPartialConfig: liveEnv.postgresPartialConfig,
+        items: liveEnv.items,
+        warnings: liveEnv.warnings,
+      },
       config: state.config,
       capital: state.capital,
       positions: state.positions,
+      positionRequests: (state.positionRequests ?? []).slice(0, 80),
       decisions: state.decisions,
       compoundingHistory: state.compoundingHistory,
       auditLog: state.auditLog.slice(-150).reverse(),
@@ -121,7 +179,7 @@ async function bootstrap() {
       worker: state.worker,
       releaseGates: state.releaseGates,
       markets: market.getAllSnapshots(),
-      signer: getSignerStatus(state.config, state.capital),
+      signer: getSignerStatus(state.config, state.capital, activeNetwork, state.dailyTxCount ?? 0),
       protocol: jupiter.getProtocolMetadata(),
       alerts: alerts.getPublicStatus(),
       backtestRuns: (state.backtestRuns ?? []).slice(0, 12),
@@ -129,31 +187,56 @@ async function bootstrap() {
     };
   }
 
-  // Health
+  // ===== Public Read-Only Health & Telemetry =====
   app.get('/api/health', (_req, res) => {
     const s = store.getState();
     res.json({
       ok: true,
       mainnetLock: true,
-      mode: 'PAPER',
+      mode: networkCtrl.getActiveNetwork(),
       workerId: s.worker.workerId,
       tickCount: s.worker.tickCount,
       lastHeartbeatAt: s.worker.lastHeartbeatAt,
+      postgresConfigured: db.isConfigured(),
     });
   });
 
-  // Full state snapshot
-  app.get('/api/state', (_req, res) => {
-    res.json(buildDashboardPayload());
+  app.get('/api/db/health', async (_req, res) => {
+    const health = await db.checkHealth();
+    res.json(health);
   });
 
-  // Live SSE event stream (never required to keep worker alive)
+  app.get('/api/network/status', (_req, res) => {
+    res.json(networkCtrl.getPublicStatus());
+  });
+
+  app.get('/api/env/status', (_req, res) => {
+    const liveEnv = validateEnvironment();
+    res.json({
+      paperReady: liveEnv.paperReady,
+      activeNetworkRequested: liveEnv.activeNetworkRequested,
+      activeNetworkEffective: liveEnv.activeNetworkEffective,
+      mainnetExecutionLock: liveEnv.mainnetExecutionLock,
+      mainnetUnlockAttempted: liveEnv.mainnetUnlockAttempted,
+      jupiterPerpsApiOrigin: liveEnv.jupiterPerpsApiOrigin,
+      sqlPort: liveEnv.sqlPort,
+      sqlPortValid: liveEnv.sqlPortValid,
+      sqlSsl: liveEnv.sqlSsl,
+      postgresPartialConfig: liveEnv.postgresPartialConfig,
+      items: liveEnv.items,
+      warnings: liveEnv.warnings,
+    });
+  });
+
+  app.get('/api/state', (req: AuthedRequest, res) => {
+    res.json(buildDashboardPayload(req));
+  });
+
   app.get('/api/stream', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
-
     const send = (payload: { type: string; timestamp: number }) => {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
@@ -162,15 +245,99 @@ async function bootstrap() {
     const keepalive = setInterval(() => {
       res.write(`: heartbeat ${Date.now()}\n\n`);
     }, 25_000);
-
     req.on('close', () => {
       clearInterval(keepalive);
       unsub();
     });
   });
 
-  // Update Autopilot / Risk configuration (server-side enforced)
-  app.patch('/api/config', rateLimit, (req, res) => {
+  // ===== Authentication & RBAC =====
+  app.get('/api/auth/status', (req: AuthedRequest, res) => {
+    res.json(auth.getStatus(req));
+  });
+
+  app.post('/api/auth/claim-owner', rateLimit, (req, res) => {
+    const parsed = z
+      .object({ username: z.string().min(3).max(64), password: z.string().min(8).max(128) })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide username (3+ chars) and password (8+ chars).' });
+      return;
+    }
+    const result = auth.claimInitialOwner(parsed.data.username, parsed.data.password);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(result.status).json({ ok: true, token: result.token, user: result.user });
+  });
+
+  app.post('/api/auth/login', rateLimit, (req, res) => {
+    const parsed = z
+      .object({ username: z.string().min(1).max(64), password: z.string().min(1).max(128) })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Username and password are required.' });
+      return;
+    }
+    const result = auth.login(parsed.data.username, parsed.data.password);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, token: result.token, user: result.user });
+  });
+
+  app.get('/api/auth/users', auth.requireRole('OWNER'), (_req, res) => {
+    res.json({ users: auth.listUsersPublic() });
+  });
+
+  app.post('/api/auth/users', rateLimit, auth.requireRole('OWNER'), (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        username: z.string().min(3).max(64),
+        password: z.string().min(8).max(128),
+        role: z.enum(['ADMIN', 'OPERATOR', 'READ_ONLY']),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid user payload.' });
+      return;
+    }
+    const result = auth.createUser(req.authUser!, parsed.data.username, parsed.data.password, parsed.data.role);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ ok: true, user: result.user });
+  });
+
+  // ===== Network Control (Protected: ADMIN) =====
+  app.post('/api/network/switch', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+    const parsed = z.object({ network: z.enum(['PAPER', 'DEVNET', 'MAINNET']) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid network mode. Expected PAPER, DEVNET, or MAINNET.' });
+      return;
+    }
+    const result = networkCtrl.switchNetwork(parsed.data.network, req.authUser?.username ?? 'admin');
+    if (!result.ok) {
+      res.status(result.status).json({
+        ok: false,
+        error: result.error,
+        activeNetwork: result.activeNetwork,
+        state: buildDashboardPayload(req),
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      activeNetwork: result.activeNetwork,
+      state: buildDashboardPayload(req),
+    });
+  });
+
+  // ===== Config & Risk Controls (Protected: ADMIN) =====
+  app.patch('/api/config', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
     const parsed = configPatchSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid configuration payload', details: parsed.error.flatten() });
@@ -185,6 +352,9 @@ async function bootstrap() {
           }
           if (patch.status === 'RUNNING' && s.config.signerRevoked) {
             throw new Error('Cannot start Autopilot while isolated signer is revoked.');
+          }
+          if (patch.status === 'RUNNING' && networkCtrl.getActiveNetwork() !== 'PAPER') {
+            throw new Error(`Autopilot automated execution is only permitted in PAPER mode while ${networkCtrl.getActiveNetwork()} execution is blocked.`);
           }
           s.config.status = patch.status;
         }
@@ -216,14 +386,14 @@ async function bootstrap() {
     store.appendAudit({
       category: 'RISK_INTERVENTION',
       severity: 'INFO',
-      message: 'Updated Autopilot / deterministic risk configuration.',
+      message: `Updated Autopilot / deterministic risk configuration (actor: ${req.authUser?.username}).`,
       data: patch as Record<string, unknown>,
     });
-    res.json(buildDashboardPayload());
+    res.json(buildDashboardPayload(req));
   });
 
-  // Kill switch toggle / reset
-  app.post('/api/kill-switch', rateLimit, (req, res) => {
+  // Kill switch: OPERATOR may activate emergency halt; ADMIN required to reset/clear
+  app.post('/api/kill-switch', rateLimit, auth.requireRole('OPERATOR'), (req: AuthedRequest, res) => {
     const schema = z.object({
       active: z.boolean(),
       reason: z.string().max(240).optional(),
@@ -235,9 +405,13 @@ async function bootstrap() {
     }
     if (parsed.data.active) {
       const result = worker.emergencyCloseAll(
-        parsed.data.reason || 'Operator activated global kill switch'
+        parsed.data.reason || `Operator (${req.authUser?.username}) activated global kill switch`
       );
-      res.json({ ok: true, ...result, state: buildDashboardPayload() });
+      res.json({ ok: true, ...result, state: buildDashboardPayload(req) });
+      return;
+    }
+    if (req.authUser?.role !== 'ADMIN' && req.authUser?.role !== 'OWNER') {
+      res.status(403).json({ error: 'Only ADMIN or OWNER may reset the global kill switch.' });
       return;
     }
     store.mutate((s) => {
@@ -248,16 +422,20 @@ async function bootstrap() {
     store.appendAudit({
       category: 'RISK_INTERVENTION',
       severity: 'WARN',
-      message: 'Global kill switch cleared by operator. Autopilot left PAUSED.',
+      message: `Global kill switch cleared by ${req.authUser?.username}. Autopilot left PAUSED.`,
     });
-    res.json({ ok: true, state: buildDashboardPayload() });
+    res.json({ ok: true, state: buildDashboardPayload(req) });
   });
 
-  // Emergency signer revocation toggle
-  app.post('/api/signer/revoke', rateLimit, (req, res) => {
+  // Emergency signer revocation: ADMIN can revoke, OWNER required to lift revocation
+  app.post('/api/signer/revoke', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
     const parsed = z.object({ revoked: z.boolean() }).safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid request' });
+      return;
+    }
+    if (!parsed.data.revoked && req.authUser?.role !== 'OWNER') {
+      res.status(403).json({ error: 'Only OWNER may lift emergency signer revocation.' });
       return;
     }
     store.mutate((s) => {
@@ -268,22 +446,21 @@ async function bootstrap() {
       category: 'SECURITY',
       severity: parsed.data.revoked ? 'CRITICAL' : 'WARN',
       message: parsed.data.revoked
-        ? 'Isolated signer authority REVOKED by operator. Autopilot halted.'
-        : 'Isolated signer revocation lifted (mainnet lock remains active).',
+        ? `Isolated signer authority REVOKED by ${req.authUser?.username}. Autopilot halted.`
+        : `Isolated signer revocation lifted by OWNER ${req.authUser?.username} (mainnet lock remains active).`,
     });
     if (parsed.data.revoked) {
       void alerts.dispatch({
         eventKey: 'emergencyShutdown',
         severity: 'CRITICAL',
         title: 'Isolated Signer Revoked',
-        body: 'Operator revoked trading signer authority. Autopilot stopped immediately.',
+        body: `Operator ${req.authUser?.username} revoked trading signer authority. Autopilot stopped immediately.`,
       });
     }
-    res.json(buildDashboardPayload());
+    res.json(buildDashboardPayload(req));
   });
 
-  // Reset consecutive loss counter after manual review
-  app.post('/api/risk/reset-cooldown', rateLimit, (_req, res) => {
+  app.post('/api/risk/reset-cooldown', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
     store.mutate((s) => {
       s.capital.consecutiveLosses = 0;
       s.capital.cooldownUntil = null;
@@ -291,38 +468,33 @@ async function bootstrap() {
     store.appendAudit({
       category: 'RISK_INTERVENTION',
       severity: 'WARN',
-      message: 'Operator cleared consecutive loss brake and cooldown timer after manual review.',
+      message: `Consecutive loss brake and cooldown reset by ${req.authUser?.username} after manual review.`,
     });
-    res.json(buildDashboardPayload());
+    res.json(buildDashboardPayload(req));
   });
 
-  // Force live market refresh + optional tick
-  app.post('/api/market/refresh', rateLimit, async (_req, res) => {
+  // ===== Market Refresh & AI Analysis =====
+  app.post('/api/market/refresh', rateLimit, async (req: AuthedRequest, res) => {
     await worker.runTick({ analyzeAi: false });
-    res.json(buildDashboardPayload());
+    res.json(buildDashboardPayload(req));
   });
 
-  // Run hybrid AI analysis immediately for one asset (or all selected)
-  app.post('/api/ai/analyze', rateLimit, async (req, res) => {
-    const parsed = z
-      .object({ asset: z.enum(['SOL', 'BTC', 'ETH']).optional() })
-      .safeParse(req.body ?? {});
+  app.post('/api/ai/analyze', rateLimit, auth.requireRole('OPERATOR'), async (req: AuthedRequest, res) => {
+    const parsed = z.object({ asset: z.enum(['SOL', 'BTC', 'ETH']).optional() }).safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid asset parameter' });
       return;
     }
-    const assets: AssetSymbol[] = parsed.data.asset
-      ? [parsed.data.asset]
-      : store.getState().config.selectedAssets;
+    const assets: AssetSymbol[] = parsed.data.asset ? [parsed.data.asset] : store.getState().config.selectedAssets;
     const decisions = [];
     for (const a of assets) {
       decisions.push(await worker.runAnalysisForAsset(a, true));
     }
-    res.json({ ok: true, decisions, state: buildDashboardPayload() });
+    res.json({ ok: true, decisions, state: buildDashboardPayload(req) });
   });
 
-  // Manual paper order (routed through identical deterministic risk engine)
-  app.post('/api/positions/paper-open', rateLimit, async (req, res) => {
+  // ===== Positions & Lifecycle (Protected: OPERATOR) =====
+  app.post('/api/positions/paper-open', rateLimit, auth.requireRole('OPERATOR'), async (req: AuthedRequest, res) => {
     const parsed = manualPaperOrderSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid order payload', details: parsed.error.flatten() });
@@ -338,12 +510,12 @@ async function bootstrap() {
       asset: parsed.data.asset,
       timestamp: Date.now(),
       action: parsed.data.side,
-      confidence: 100, // Operator manual entry bypasses AI confidence floor ONLY; all risk rules still apply
+      confidence: 100,
       engineSource: 'DETERMINISTIC_ONLY' as const,
       aiModel: null,
       aiError: null,
       entryPrice: snap.price,
-      entryConditions: 'Operator manual paper order',
+      entryConditions: `Operator manual order (${req.authUser?.username})`,
       stopLossPrice: parsed.data.stopLossPrice ?? null,
       takeProfitPrice: parsed.data.takeProfitPrice ?? null,
       recommendedLeverage: parsed.data.leverage,
@@ -366,23 +538,15 @@ async function bootstrap() {
       idempotencyKey: parsed.data.idempotencyKey,
     });
     if (!result.ok) {
-      res.status(409).json({
-        ok: false,
-        reasons: result.reasons,
-        state: buildDashboardPayload(),
-      });
+      res.status(409).json({ ok: false, reasons: result.reasons, state: buildDashboardPayload(req) });
       return;
     }
-    res.json({ ok: true, position: result.position, state: buildDashboardPayload() });
+    res.json({ ok: true, position: result.position, state: buildDashboardPayload(req) });
   });
 
-  // Update TP/SL on open paper position
-  app.patch('/api/positions/:id/tpsl', rateLimit, (req, res) => {
+  app.patch('/api/positions/:id/tpsl', rateLimit, auth.requireRole('OPERATOR'), (req: AuthedRequest, res) => {
     const parsed = z
-      .object({
-        stopLossPrice: z.number().positive(),
-        takeProfitPrice: z.number().positive(),
-      })
+      .object({ stopLossPrice: z.number().positive(), takeProfitPrice: z.number().positive() })
       .safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid TP/SL values' });
@@ -397,21 +561,39 @@ async function bootstrap() {
       res.status(400).json({ error: result.error });
       return;
     }
-    res.json({ ok: true, state: buildDashboardPayload() });
+    res.json({ ok: true, state: buildDashboardPayload(req) });
   });
 
-  // Close open paper position
-  app.post('/api/positions/:id/close', rateLimit, (req, res) => {
+  app.post('/api/positions/:id/partial-close', rateLimit, auth.requireRole('OPERATOR'), (req: AuthedRequest, res) => {
+    const parsed = z.object({ closeFraction: z.number().min(0.05).max(0.99) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'closeFraction must be between 0.05 and 0.99.' });
+      return;
+    }
+    const result = worker.partialClosePosition(
+      String(req.params.id),
+      parsed.data.closeFraction,
+      undefined,
+      `OPERATOR_PARTIAL_CLOSE_${req.authUser?.username}`
+    );
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, realizedPnlUsd: result.realizedPnlUsd, state: buildDashboardPayload(req) });
+  });
+
+  app.post('/api/positions/:id/close', rateLimit, auth.requireRole('OPERATOR'), (req: AuthedRequest, res) => {
     const result = worker.closePosition(String(req.params.id), undefined, 'OPERATOR_MANUAL_CLOSE');
     if (!result.ok) {
       res.status(404).json({ error: result.error });
       return;
     }
-    res.json({ ok: true, position: result.position, state: buildDashboardPayload() });
+    res.json({ ok: true, position: result.position, state: buildDashboardPayload(req) });
   });
 
-  // Attempt mainnet order — strictly BLOCKED and recorded in hash-chained audit log
-  app.post('/api/mainnet/attempt-order', rateLimit, (req, res) => {
+  // Mainnet lock test — always refuses with HTTP 403 and records audit event
+  app.post('/api/mainnet/attempt-order', rateLimit, (req: AuthedRequest, res) => {
     const parsed = mainnetAttemptSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid mainnet order check payload' });
@@ -423,7 +605,7 @@ async function bootstrap() {
       severity: 'BLOCKED',
       asset: parsed.data.asset,
       message: blocked.reason,
-      data: parsed.data as Record<string, unknown>,
+      data: { ...parsed.data, actor: req.authUser?.username ?? 'unauthenticated-lock-test' },
     });
     void alerts.dispatch({
       eventKey: 'mainnetBlocked',
@@ -436,49 +618,65 @@ async function bootstrap() {
       status: 'BLOCKED',
       mainnetLock: true,
       reason: blocked.reason,
-      state: buildDashboardPayload(),
+      state: buildDashboardPayload(req),
     });
   });
 
-  // Live Jupiter / Solana Mainnet RPC read-only health check
-  app.post('/api/jupiter/rpc-check', rateLimit, async (_req, res) => {
-    const health = await worker.checkRpc();
-    const pubkey = (process.env.TRADING_SIGNER_PUBKEY ?? '').trim();
+  app.post('/api/jupiter/rpc-check', rateLimit, async (req: AuthedRequest, res) => {
+    const parsedNet = z.enum(['DEVNET', 'MAINNET']).safeParse(req.body?.network ?? 'MAINNET');
+    if (!parsedNet.success) {
+      res.status(400).json({ error: 'Specify network: "DEVNET" or "MAINNET". PAPER mode does not require RPC execution.' });
+      return;
+    }
+    const checkNet = parsedNet.data;
+    const health = await jupiter.checkRpcHealth(checkNet);
+    if (checkNet === 'DEVNET') {
+      networkCtrl.setDevnetProgramExecutable(health.programAccountExists);
+    } else {
+      store.mutate((s) => {
+        s.worker.rpcHealthy = health.healthy;
+        s.worker.rpcLatencyMs = health.latencyMs;
+        s.worker.rpcLastCheckedAt = health.checkedAt;
+        s.worker.rpcError = health.error;
+      });
+    }
+    const pubkey = networkCtrl.getWalletPubkeyForNetwork(checkNet);
     const onChain = pubkey
-      ? await jupiter.readOnChainPositions(pubkey)
+      ? await jupiter.readOnChainPositions(pubkey, checkNet)
       : {
           verified: false,
           positionsFound: 0,
           checkedPdas: [],
-          error: 'TRADING_SIGNER_PUBKEY not set (read-only lookup skipped).',
+          error: `${checkNet === 'DEVNET' ? 'DEVNET_SIGNER_PUBKEY' : 'TRADING_SIGNER_PUBKEY'} not set (read-only lookup skipped).`,
         };
-    res.json({ ok: true, health, onChain, state: buildDashboardPayload() });
+    res.json({ ok: true, health, onChain, state: buildDashboardPayload(req) });
   });
 
-  // Audit log hash chain integrity check
+  // ===== Audit & Paper Reset =====
   app.get('/api/audit/verify', (_req, res) => {
-    const result = store.verifyChain();
-    res.json(result);
+    res.json(store.verifyChain());
   });
 
-  // Export full audit log
-  app.get('/api/audit/export', (_req, res) => {
+  app.get('/api/audit/export', auth.requireRole('ADMIN'), (_req, res) => {
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Content-Disposition', 'attachment; filename="gods-perps-audit-log.json"');
     res.send(JSON.stringify(store.getState().auditLog, null, 2));
   });
 
-  // Reset paper trading account (preserves audit hash chain)
-  app.post('/api/paper/reset', rateLimit, (req, res) => {
+  app.post('/api/paper/reset', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
     const parsed = z
       .object({ initialCapitalUsd: z.number().min(100).max(1_000_000).optional() })
       .safeParse(req.body ?? {});
+    if (networkCtrl.getActiveNetwork() !== 'PAPER') {
+      res.status(409).json({ error: 'Paper reset is only allowed when active network is PAPER.' });
+      return;
+    }
     store.resetPaperAccount(parsed.data?.initialCapitalUsd ?? 10_000);
-    res.json(buildDashboardPayload());
+    res.json(buildDashboardPayload(req));
   });
 
-  // Historical backtesting simulation (SOL / BTC / ETH)
-  app.post('/api/backtest/run', rateLimit, async (req, res) => {
+  // ===== Backtesting Simulator (Protected: OPERATOR) =====
+  app.post('/api/backtest/run', rateLimit, auth.requireRole('OPERATOR'), async (req: AuthedRequest, res) => {
     const backtestSchema = z.object({
       assets: z.array(z.enum(['SOL', 'BTC', 'ETH'])).min(1).max(3),
       timeframe: z.enum(['15m', '1h', '4h']),
@@ -495,10 +693,7 @@ async function bootstrap() {
     }
     try {
       const currentState = store.getState();
-      const mergedRisk = {
-        ...currentState.config.risk,
-        ...(parsed.data.riskOverrides ?? {}),
-      };
+      const mergedRisk = { ...currentState.config.risk, ...(parsed.data.riskOverrides ?? {}) };
       if (!mergedRisk.experimentalX250Enabled && mergedRisk.maxLeverageCap > 50) {
         mergedRisk.maxLeverageCap = 50;
       }
@@ -519,7 +714,7 @@ async function bootstrap() {
       store.appendAudit({
         category: 'SYSTEM',
         severity: 'INFO',
-        message: `Backtest completed (${result.assets.join(', ')} ${result.timeframe}, ${result.lookbackBars} bars): ${result.totalTrades} trades, ${result.winRatePct}% win rate, ${result.totalReturnPct >= 0 ? '+' : ''}${result.totalReturnPct}% return, ${result.maxDrawdownPct}% max DD.`,
+        message: `Backtest completed by ${req.authUser?.username} (${result.assets.join(', ')} ${result.timeframe}, ${result.lookbackBars} bars): ${result.totalTrades} trades, ${result.winRatePct}% win rate, ${result.totalReturnPct >= 0 ? '+' : ''}${result.totalReturnPct}% return.`,
         data: { backtestId: result.id, aiEngine: result.aiReview.engineSource },
       });
       void alerts.dispatch({
@@ -528,7 +723,7 @@ async function bootstrap() {
         title: `Backtest Complete · ${result.assets.join('/')}`,
         body: `${result.timeframe} (${result.lookbackBars} bars): ${result.totalReturnPct >= 0 ? '+' : ''}${result.totalReturnPct}% return, ${result.winRatePct}% win rate, ${result.maxDrawdownPct}% max drawdown.`,
       });
-      res.json({ ok: true, result, state: buildDashboardPayload() });
+      res.json({ ok: true, result, state: buildDashboardPayload(req) });
     } catch (err) {
       res.status(502).json({
         error: err instanceof Error ? err.message : 'Unable to fetch historical candles for backtest.',
@@ -536,12 +731,12 @@ async function bootstrap() {
     }
   });
 
-  // Alerting webhook configuration & testing (never echoes plaintext secrets)
+  // ===== Alerting Webhooks (Preferences/Credentials protected: ADMIN) =====
   app.get('/api/alerts/status', (_req, res) => {
     res.json(alerts.getPublicStatus());
   });
 
-  app.put('/api/alerts/preferences', rateLimit, (req, res) => {
+  app.put('/api/alerts/preferences', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
     const schema = z.object({
       discordEnabled: z.boolean().optional(),
       telegramEnabled: z.boolean().optional(),
@@ -563,10 +758,10 @@ async function bootstrap() {
       return;
     }
     alerts.updatePreferences(parsed.data);
-    res.json({ ok: true, alerts: alerts.getPublicStatus(), state: buildDashboardPayload() });
+    res.json({ ok: true, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
   });
 
-  app.post('/api/alerts/discord', rateLimit, (req, res) => {
+  app.post('/api/alerts/discord', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
     const parsed = z.object({ webhookUrl: z.string().max(400).nullable() }).safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid Discord webhook request' });
@@ -577,15 +772,12 @@ async function bootstrap() {
       res.status(400).json({ error: result.error });
       return;
     }
-    res.json({ ok: true, alerts: alerts.getPublicStatus(), state: buildDashboardPayload() });
+    res.json({ ok: true, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
   });
 
-  app.post('/api/alerts/telegram', rateLimit, (req, res) => {
+  app.post('/api/alerts/telegram', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
     const parsed = z
-      .object({
-        botToken: z.string().max(200).nullable(),
-        chatId: z.string().max(100).nullable(),
-      })
+      .object({ botToken: z.string().max(200).nullable(), chatId: z.string().max(100).nullable() })
       .safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid Telegram credential request' });
@@ -596,22 +788,20 @@ async function bootstrap() {
       res.status(400).json({ error: result.error });
       return;
     }
-    res.json({ ok: true, alerts: alerts.getPublicStatus(), state: buildDashboardPayload() });
+    res.json({ ok: true, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
   });
 
-  app.post('/api/alerts/test', rateLimit, async (req, res) => {
-    const parsed = z
-      .object({ channel: z.enum(['DISCORD', 'TELEGRAM']).optional() })
-      .safeParse(req.body ?? {});
+  app.post('/api/alerts/test', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+    const parsed = z.object({ channel: z.enum(['DISCORD', 'TELEGRAM']).optional() }).safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid test channel' });
       return;
     }
     const records = await alerts.sendTest(parsed.data.channel);
-    res.json({ ok: true, records, alerts: alerts.getPublicStatus(), state: buildDashboardPayload() });
+    res.json({ ok: true, records, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
   });
 
-  // Single-source-of-truth markdown docs viewer
+  // ===== Single-source-of-truth Docs =====
   app.get('/api/docs/:name', (req, res) => {
     const name = String(req.params.name);
     if (!SPEC_DOCS.has(name)) {
@@ -627,7 +817,7 @@ async function bootstrap() {
     res.json({ name, content: fs.readFileSync(resolved, 'utf8') });
   });
 
-  // Vite dev middleware vs production static serve
+  // ===== Vite dev middleware (with DISABLE_HMR WebSocket fix) vs Production static =====
   if (!isProd) {
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
@@ -662,14 +852,32 @@ async function bootstrap() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(
-      `[GODS PERPS AI] Control Center listening on http://localhost:${PORT} (MAINNET_LOCK=ACTIVE)`
-    );
+  const server = app.listen(envReport.port, '0.0.0.0', () => {
+    logStructured('info', 'server_listening', {
+      port: envReport.port,
+      activeNetwork: networkCtrl.getActiveNetwork(),
+      mainnetLock: true,
+    });
   });
+
+  // Graceful shutdown for container restarts & deployments
+  const shutdown = async (signal: string) => {
+    logStructured('info', 'graceful_shutdown_started', { signal });
+    worker.stopLoop();
+    await db.close();
+    server.close(() => {
+      logStructured('info', 'graceful_shutdown_complete', { signal });
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 8000).unref();
+  };
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
 }
 
 bootstrap().catch((err) => {
-  console.error('[GODS PERPS AI] Fatal boot error:', err);
+  logStructured('error', 'fatal_boot_error', {
+    message: err instanceof Error ? err.message : 'Unknown boot error',
+  });
   process.exit(1);
 });

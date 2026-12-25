@@ -235,6 +235,17 @@ export async function generateHybridDecision(params: {
           borrowRateHourlyBps: market.borrowRateHourlyBps,
           estimatedSlippageBps: market.estimatedSlippageBps,
           liquidityTier: market.liquidityTier,
+          jupiterPrice: market.jupiterPrice ?? null,
+          priceDivergencePct: market.priceDivergencePct ?? null,
+          poolInfo: market.poolInfo
+            ? {
+                longAvailableLiquidityUsd: market.poolInfo.longAvailableLiquidityUsd,
+                shortAvailableLiquidityUsd: market.poolInfo.shortAvailableLiquidityUsd,
+                longUtilizationPercent: market.poolInfo.longUtilizationPercent,
+                shortUtilizationPercent: market.poolInfo.shortUtilizationPercent,
+                openFeePercent: market.poolInfo.openFeePercent,
+              }
+            : null,
           deterministicBaseline: det,
           openPosition: openPos
             ? {
@@ -358,7 +369,10 @@ export async function generateHybridDecision(params: {
   });
 
   const estSize = riskEval.positionSizeUsd || 0;
-  const expectedFeeBps = JUPITER_OPEN_CLOSE_FEE_BPS * 2 + market.estimatedSlippageBps;
+  const openFeeBps = market.poolInfo
+    ? Math.round(market.poolInfo.openFeePercent * 100)
+    : JUPITER_OPEN_CLOSE_FEE_BPS;
+  const expectedFeeBps = openFeeBps * 2 + market.estimatedSlippageBps;
   const expectedFeeUsd = Number(((estSize * expectedFeeBps) / 10_000).toFixed(2));
   const estLiqPrice =
     riskEval.liquidationPrice ??

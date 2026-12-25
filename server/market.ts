@@ -1,4 +1,5 @@
-import { AssetSymbol, Candle, MarketSnapshot, TechnicalIndicators } from './types.ts';
+import { fetchJupiterMarketStats, fetchJupiterPoolInfo } from './jupiter.ts';
+import { AssetSymbol, Candle, JupiterPoolInfo, MarketSnapshot, TechnicalIndicators } from './types.ts';
 
 const COINBASE_PRODUCTS: Record<AssetSymbol, string> = {
   SOL: 'SOL-USD',
@@ -12,13 +13,7 @@ const BINANCE_SYMBOLS: Record<AssetSymbol, string> = {
   ETH: 'ETHUSDT',
 };
 
-const JUPITER_MINTS: Record<AssetSymbol, string> = {
-  SOL: 'So11111111111111111111111111111111111111112',
-  BTC: '3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh',
-  ETH: '7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs',
-};
-
-// Baseline hourly borrow/funding estimates (bps/hr) reflecting JLP utilization ranges
+// Fallback hourly borrow/funding estimates (bps/hr) ONLY used when Jupiter /v1/pool-info is temporarily unreachable
 const BASELINE_RATES_BPS: Record<AssetSymbol, { borrow: number; funding: number; slippage: number }> = {
   SOL: { borrow: 0.72, funding: 0.48, slippage: 8 },
   BTC: { borrow: 0.45, funding: 0.35, slippage: 5 },
@@ -140,7 +135,6 @@ export function computeIndicators(candles: Candle[]): TechnicalIndicators {
     else volatilityRegime = 'EXTREME';
   }
 
-  // Reversal warning when RSI is stretched or MACD histogram flips against EMA trend
   const prevHist =
     macdSeries.length >= 2 && macdSignalArr.length >= 2 && macdSignalArr[macdSignalArr.length - 2] !== null
       ? macdSeries[macdSeries.length - 2] - (macdSignalArr[macdSignalArr.length - 2] as number)
@@ -217,7 +211,6 @@ async function fetchCoinbaseCandles(asset: AssetSymbol): Promise<{
   source: string;
 }> {
   const product = COINBASE_PRODUCTS[asset];
-  // Granularity 900 = 15m; returns up to 300 candles newest-first
   const res = await fetchWithTimeout(
     `https://api.exchange.coinbase.com/products/${product}/candles?granularity=900`
   );
@@ -238,22 +231,6 @@ async function fetchCoinbaseCandles(asset: AssetSymbol): Promise<{
       volume: Number(r[5]),
     }));
   return { candles, source: 'Coinbase Exchange (15m)' };
-}
-
-async function fetchJupiterSpotPrice(asset: AssetSymbol): Promise<number | null> {
-  try {
-    const mint = JUPITER_MINTS[asset];
-    const res = await fetchWithTimeout(`https://api.jup.ag/price/v2?ids=${mint}`, 4000);
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      data?: Record<string, { price?: string }>;
-    };
-    const raw = json?.data?.[mint]?.price;
-    const num = raw ? Number(raw) : NaN;
-    return Number.isFinite(num) && num > 0 ? num : null;
-  } catch {
-    return null;
-  }
 }
 
 export class LiveMarketFeed {
@@ -294,31 +271,50 @@ export class LiveMarketFeed {
         candleData = await fetchBinanceKlines(asset);
       }
 
-      const jupPrice = await fetchJupiterSpotPrice(asset);
+      // Fetch authoritative Jupiter Perps v1 market-stats and pool-info in parallel
+      const [jupStatsRes, jupPoolRes] = await Promise.allSettled([
+        fetchJupiterMarketStats(asset),
+        fetchJupiterPoolInfo(asset),
+      ]);
+
+      const jupStats = jupStatsRes.status === 'fulfilled' ? jupStatsRes.value : null;
+      const poolInfo: JupiterPoolInfo | null =
+        jupPoolRes.status === 'fulfilled' ? jupPoolRes.value : null;
+
       const candles = candleData.candles;
       const lastCandle = candles[candles.length - 1];
-      const livePrice = jupPrice ?? lastCandle.close;
-      const sourceLabel = jupPrice
-        ? `Jupiter Price API + ${candleData.source}`
+      const analyticalPrice = lastCandle.close;
+      const jupiterPrice = jupStats?.price ?? null;
+      const livePrice = jupiterPrice ?? analyticalPrice;
+      const priceDivergencePct =
+        jupiterPrice && analyticalPrice > 0
+          ? Number((((jupiterPrice - analyticalPrice) / analyticalPrice) * 100).toFixed(3))
+          : null;
+
+      const sourceLabel = jupStats
+        ? `Jupiter Perps v1 + ${candleData.source}`
         : candleData.source;
 
-      // 24h metrics across last 96 x 15m candles
       const window24h = candles.slice(-96);
       const open24h = window24h[0]?.open ?? livePrice;
-      const change24hPct = open24h > 0 ? ((livePrice - open24h) / open24h) * 100 : 0;
-      const high24h = Math.max(...window24h.map((c) => c.high), livePrice);
-      const low24h = Math.min(...window24h.map((c) => c.low), livePrice);
+      const change24hPct =
+        jupStats?.priceChange24hPct ??
+        (open24h > 0 ? ((livePrice - open24h) / open24h) * 100 : 0);
+      const high24h = jupStats?.priceHigh24h ?? Math.max(...window24h.map((c) => c.high), livePrice);
+      const low24h = jupStats?.priceLow24h ?? Math.min(...window24h.map((c) => c.low), livePrice);
       const volume24hBase = window24h.reduce((sum, c) => sum + c.volume, 0);
-      const volume24hUsd = volume24hBase * livePrice;
+      const volume24hUsd = jupStats?.volume24hUsd || volume24hBase * livePrice;
 
-      // Update latest candle close to live Jupiter mark if present
+      // Keep analytical candle history aligned with exchange candles (avoid distorting RSI/EMA if oracle diverges)
       const adjustedCandles = candles.slice();
-      adjustedCandles[adjustedCandles.length - 1] = {
-        ...lastCandle,
-        close: livePrice,
-        high: Math.max(lastCandle.high, livePrice),
-        low: Math.min(lastCandle.low, livePrice),
-      };
+      if (jupiterPrice && (priceDivergencePct === null || Math.abs(priceDivergencePct) < 5)) {
+        adjustedCandles[adjustedCandles.length - 1] = {
+          ...lastCandle,
+          close: jupiterPrice,
+          high: Math.max(lastCandle.high, jupiterPrice),
+          low: Math.min(lastCandle.low, jupiterPrice),
+        };
+      }
 
       const indicators = computeIndicators(adjustedCandles);
       const rates = BASELINE_RATES_BPS[asset];
@@ -329,6 +325,24 @@ export class LiveMarketFeed {
           ? 1.5
           : 1.0;
 
+      // Prefer live borrow rate from Jupiter /v1/pool-info (percent/hr * 100 = bps/hr)
+      const borrowRateHourlyBps = poolInfo
+        ? Number((Math.max(poolInfo.longBorrowRatePercentPerHour, poolInfo.shortBorrowRatePercentPerHour) * 100).toFixed(3))
+        : rates.borrow;
+      const rateSource: MarketSnapshot['rateSource'] = poolInfo
+        ? 'JUPITER_POOL_INFO'
+        : 'BASELINE_ESTIMATE';
+
+      const minPoolLiquidity = poolInfo
+        ? Math.min(poolInfo.longAvailableLiquidityUsd, poolInfo.shortAvailableLiquidityUsd)
+        : volume24hUsd;
+      const liquidityTier: MarketSnapshot['liquidityTier'] =
+        minPoolLiquidity >= 5_000_000
+          ? 'DEEP'
+          : minPoolLiquidity >= 500_000
+          ? 'NORMAL'
+          : 'THIN';
+
       const snapshot: MarketSnapshot = {
         asset,
         price: livePrice,
@@ -338,19 +352,19 @@ export class LiveMarketFeed {
         volume24hUsd,
         source: sourceLabel,
         fundingRateHourlyBps: Number((rates.funding * volMult).toFixed(2)),
-        borrowRateHourlyBps: rates.borrow,
-        liquidityTier:
-          volume24hUsd > 100_000_000
-            ? 'DEEP'
-            : volume24hUsd > 10_000_000
-            ? 'NORMAL'
-            : 'THIN',
+        borrowRateHourlyBps,
+        liquidityTier,
         estimatedSlippageBps: Math.round(rates.slippage * volMult),
         timestamp: now,
         stale: false,
         error: null,
         indicators,
         candles: adjustedCandles.slice(-120),
+        jupiterPrice,
+        analyticalPrice,
+        priceDivergencePct,
+        poolInfo,
+        rateSource,
       };
 
       this.snapshots.set(asset, snapshot);
@@ -397,6 +411,11 @@ export class LiveMarketFeed {
           reversalWarning: false,
         },
         candles: [],
+        jupiterPrice: null,
+        analyticalPrice: null,
+        priceDivergencePct: null,
+        poolInfo: null,
+        rateSource: 'BASELINE_ESTIMATE',
       };
       this.snapshots.set(asset, empty);
       return empty;
