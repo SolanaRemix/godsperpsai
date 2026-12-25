@@ -6,8 +6,10 @@ import {
   JUPITER_CUSTODY_INFO,
   MarketSnapshot,
   MAX_LEVERAGE,
+  MAX_NOTIONAL_USD,
   Position,
   RiskEvaluationResult,
+  TARGET_NOTIONAL_USD,
   TradeSide,
 } from './types.ts';
 
@@ -374,8 +376,12 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     : hasVerifiedSlippage
     ? rawSlippageBps!
     : 0;
-  // Reserve 4 hours of borrow cost + round-trip open/close fee + slippage
-  const roundTripCostBps = openFeeBps * 2 + slippageBps + borrowBpsPerHr * 4;
+  const fundingBpsPerHr =
+    !usingBacktestModel && market && Number.isFinite(market.fundingRateHourlyBps)
+      ? Math.max(0, market.fundingRateHourlyBps)
+      : 0;
+  // Reserve 4 hours of borrow + funding cost + round-trip open/close fee + slippage
+  const roundTripCostBps = openFeeBps * 2 + slippageBps + (borrowBpsPerHr + fundingBpsPerHr) * 4;
   const roundTripCostFraction = roundTripCostBps / 10_000;
   const roundTripCostPct = roundTripCostBps / 100;
 
@@ -439,19 +445,58 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     stopDistancePct / 100 + roundTripCostFraction
   );
 
-  // Size notional directly from stop-loss risk budget (never collateral-first)
+  // Size notional directly from stop-loss risk budget, collateral, exposure, and $10,000 target/max ceiling.
+  // $10,000 is an exposure ceiling, NEVER a forced minimum trade size or guaranteed borrowed capital.
+  const configuredMaxNotional = Math.max(
+    50,
+    Math.min(risk.maxNotionalUsd ?? MAX_NOTIONAL_USD, MAX_NOTIONAL_USD)
+  );
+  const configuredTargetNotional = Math.max(
+    50,
+    Math.min(risk.targetNotionalUsd ?? TARGET_NOTIONAL_USD, configuredMaxNotional)
+  );
+  if (
+    risk.targetNotionalUsd !== undefined &&
+    (!Number.isFinite(risk.targetNotionalUsd) || risk.targetNotionalUsd > MAX_NOTIONAL_USD)
+  ) {
+    reasons.push(
+      `Configured target notional ($${risk.targetNotionalUsd}) exceeds V1.4 maximum ceiling ($${MAX_NOTIONAL_USD}).`
+    );
+  }
+  if (
+    risk.maxNotionalUsd !== undefined &&
+    (!Number.isFinite(risk.maxNotionalUsd) || risk.maxNotionalUsd > MAX_NOTIONAL_USD)
+  ) {
+    reasons.push(
+      `Configured max notional ($${risk.maxNotionalUsd}) exceeds V1.4 hard ceiling ($${MAX_NOTIONAL_USD}).`
+    );
+  }
+
   const riskSizedNotionalUsd = riskBudgetUsd / effectiveRiskPerDollar;
   const maxCollateralByExposure = (realizedCapital * risk.maxPositionExposurePct) / 100;
   const maxCollateralCap = Math.min(
     maxCollateralByExposure,
     capital.availableCollateralUsd
   );
-  const requestedNotionalCap =
+  const collateralNotionalCap =
     requestedCollateralUsd !== undefined
       ? Math.min(requestedCollateralUsd, maxCollateralCap) * effectiveLeverage
       : maxCollateralCap * effectiveLeverage;
 
-  const rawNotionalUsd = Math.min(riskSizedNotionalUsd, requestedNotionalCap);
+  const rawNotionalUsd = Math.min(
+    riskSizedNotionalUsd,
+    collateralNotionalCap,
+    configuredTargetNotional
+  );
+
+  let notionalCappedBy: RiskEvaluationResult['notionalCappedBy'] = 'RISK_BUDGET';
+  if (rawNotionalUsd === configuredTargetNotional && configuredTargetNotional < Math.min(riskSizedNotionalUsd, collateralNotionalCap)) {
+    notionalCappedBy = 'TARGET_CEILING';
+  } else if (collateralNotionalCap <= riskSizedNotionalUsd) {
+    notionalCappedBy =
+      capital.availableCollateralUsd <= maxCollateralByExposure ? 'COLLATERAL' : 'EXPOSURE_CAP';
+  }
+
   const protocolMaxLeverageForSize = getMaxLeverageForSize(
     decision.asset,
     Math.max(1, rawNotionalUsd)
@@ -471,7 +516,11 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     (positionSizeUsd * roundTripCostFraction).toFixed(4)
   );
 
-  if (collateralUsd < 25) {
+  if (capital.availableCollateralUsd < 25) {
+    reasons.push(
+      `Insufficient available collateral ($${capital.availableCollateralUsd.toFixed(2)} < $25 minimum).`
+    );
+  } else if (collateralUsd < 25) {
     reasons.push(
       `Risk-sized collateral ($${collateralUsd.toFixed(2)} from $${riskBudgetUsd.toFixed(2)} stop-loss risk budget) is below $25 minimum.`
     );
@@ -484,6 +533,7 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
         ? market.poolInfo.longAvailableLiquidityUsd
         : market.poolInfo.shortAvailableLiquidityUsd;
     if (availLiq >= 10_000 && positionSizeUsd > availLiq) {
+      notionalCappedBy = 'LIQUIDITY';
       reasons.push(
         `Position size ($${positionSizeUsd.toFixed(0)}) exceeds live Jupiter ${side} pool liquidity ($${availLiq.toFixed(0)}).`
       );
@@ -537,5 +587,8 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     costSource,
     netRewardToRisk,
     protocolMaxLeverageForSize,
+    targetNotionalUsd: configuredTargetNotional,
+    maxNotionalUsd: configuredMaxNotional,
+    notionalCappedBy,
   };
 }

@@ -167,9 +167,10 @@ export class NetworkController {
         decisions: structuredClone(s.decisions),
         compoundingHistory: structuredClone(s.compoundingHistory),
         positionRequests: structuredClone(s.positionRequests ?? []),
+        automationSession: s.automationSession ? structuredClone(s.automationSession) : null,
       };
 
-      // Restore target network bucket or initialize empty isolated bucket (never copies PAPER trades to DEVNET)
+      // Restore target network bucket or initialize empty isolated bucket (never copies PAPER trades/sessions to DEVNET)
       const nextBucket =
         s.networkBuckets[target] ??
         createEmptyBucket(target === 'DEVNET' ? 0 : DEFAULT_PAPER_INITIAL_CAPITAL_USD);
@@ -178,6 +179,9 @@ export class NetworkController {
       s.decisions = structuredClone(nextBucket.decisions);
       s.compoundingHistory = structuredClone(nextBucket.compoundingHistory);
       s.positionRequests = structuredClone(nextBucket.positionRequests);
+      s.automationSession = nextBucket.automationSession
+        ? structuredClone(nextBucket.automationSession)
+        : null;
       s.activeNetwork = target;
       s.config.requestedMode = target;
       s.config.status = 'PAUSED';

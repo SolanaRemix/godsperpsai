@@ -22,7 +22,7 @@ export const DEFAULT_DAILY_TX_LIMIT = Number(process.env.SIGNER_DAILY_TX_LIMIT |
 export interface SignerStatus {
   mode: 'ISOLATED_POLICY_GUARD';
   activeNetwork: NetworkMode;
-  kmsProvider: 'NONE' | 'AWS_KMS' | 'GCP_KMS' | 'HASHICORP_VAULT' | 'TURNKEY';
+  kmsProvider: 'NONE' | 'AWS_KMS' | 'GCP_KMS' | 'HASHICORP_VAULT' | 'NATIVE_VAULT';
   tradingWalletConfigured: boolean;
   tradingWalletPubkeyMasked: string | null;
   devnetWalletConfigured: boolean;
@@ -93,7 +93,7 @@ function detectKmsProvider(): SignerStatus['kmsProvider'] {
   if (ref.startsWith('arn:aws:kms:')) return 'AWS_KMS';
   if (ref.startsWith('projects/') && ref.includes('/cryptokeys/')) return 'GCP_KMS';
   if (ref.startsWith('vault:')) return 'HASHICORP_VAULT';
-  if (ref.startsWith('turnkey:')) return 'TURNKEY';
+  if (ref.startsWith('native-vault:')) return 'NATIVE_VAULT';
   return 'NONE';
 }
 
@@ -211,7 +211,7 @@ export async function signWithKmsBoundary(_params: {
       ok: false,
       status: 'BLOCKED',
       reason:
-        'KMS/HSM signer is not provisioned. Set ENCRYPTED_SIGNER_KEYREF (arn:aws:kms:*, projects/*/cryptokeys/*, vault:*, or turnkey:*) and complete independent security review.',
+        'Native encrypted vault or KMS/HSM signer is not provisioned. Set WALLET_MASTER_KEY for native AES-256-GCM vault or ENCRYPTED_SIGNER_KEYREF (arn:aws:kms:*, projects/*/cryptokeys/*, vault:*) and complete independent security review.',
     };
   }
   const allowCheck = validateTransactionProgramAllowlist(_params.programIds);

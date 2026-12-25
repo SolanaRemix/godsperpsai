@@ -92,6 +92,8 @@ CREATE TABLE IF NOT EXISTS trading_strategies (
 CREATE TABLE IF NOT EXISTS risk_configurations (
   id TEXT PRIMARY KEY,
   network TEXT NOT NULL REFERENCES network_configurations(network),
+  target_notional_usd NUMERIC(20, 4) NOT NULL DEFAULT 5000 CHECK (target_notional_usd >= 50 AND target_notional_usd <= 5000),
+  max_notional_usd NUMERIC(20, 4) NOT NULL DEFAULT 5000 CHECK (max_notional_usd >= 50 AND max_notional_usd <= 5000),
   risk_per_trade_pct NUMERIC(6, 4) NOT NULL DEFAULT 0.25 CHECK (risk_per_trade_pct > 0 AND risk_per_trade_pct <= 1.0),
   max_aggregate_open_risk_pct NUMERIC(6, 4) NOT NULL DEFAULT 0.50 CHECK (max_aggregate_open_risk_pct > 0 AND max_aggregate_open_risk_pct <= 2.0),
   maintenance_margin_ratio NUMERIC(6, 5) NOT NULL DEFAULT 0.005 CHECK (maintenance_margin_ratio > 0 AND maintenance_margin_ratio < 1),
@@ -114,11 +116,18 @@ CREATE TABLE IF NOT EXISTS risk_configurations (
   default_take_profit_pct NUMERIC(6, 2) NOT NULL DEFAULT 4.0 CHECK (default_take_profit_pct > 0),
   daily_spending_limit_usd NUMERIC(20, 4) NOT NULL DEFAULT 25000 CHECK (daily_spending_limit_usd > 0),
   require_smart_money_confirmation BOOLEAN NOT NULL DEFAULT FALSE,
+  trailing_stop_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  trailing_stop_atr_mult NUMERIC(6, 2) NOT NULL DEFAULT 1.25 CHECK (trailing_stop_atr_mult >= 0.5 AND trailing_stop_atr_mult <= 4.0),
+  break_even_trigger_r NUMERIC(6, 2) NOT NULL DEFAULT 1.0 CHECK (break_even_trigger_r >= 0.5 AND break_even_trigger_r <= 3.0),
+  partial_take_profit_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  partial_take_profit_fraction NUMERIC(5, 2) NOT NULL DEFAULT 0.50 CHECK (partial_take_profit_fraction >= 0.10 AND partial_take_profit_fraction <= 0.75),
+  partial_take_profit_r NUMERIC(6, 2) NOT NULL DEFAULT 1.2 CHECK (partial_take_profit_r >= 0.7 AND partial_take_profit_r <= 4.0),
   kill_switch_active BOOLEAN NOT NULL DEFAULT FALSE,
   kill_switch_reason TEXT,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (network),
-  CHECK (default_leverage <= max_leverage_cap)
+  CHECK (default_leverage <= max_leverage_cap),
+  CHECK (target_notional_usd <= max_notional_usd)
 );
 
 CREATE TABLE IF NOT EXISTS market_snapshots (

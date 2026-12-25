@@ -6,12 +6,34 @@ import {
   DEFAULT_LEVERAGE,
   DEFAULT_PAPER_INITIAL_CAPITAL_USD,
   MAX_LEVERAGE,
+  MAX_NOTIONAL_USD,
   PersistedState,
   ReleaseGate,
   RiskConfig,
+  TARGET_NOTIONAL_USD,
 } from './types.ts';
+import type { MultiUserWalletStoreState } from './walletTypes.ts';
+
+export function createEmptyMultiUserWalletState(): MultiUserWalletStoreState {
+  return {
+    wallets: [],
+    walletNetworks: [],
+    encryptedKeys: [],
+    permissions: [],
+    sessions: [],
+    deposits: [],
+    withdrawals: [],
+    transactions: [],
+    feeLedger: [],
+    profitLedger: [],
+    recoveryEvents: [],
+    auditEvents: [],
+  };
+}
 
 export const V1_RISK_DEFAULTS: RiskConfig = {
+  targetNotionalUsd: TARGET_NOTIONAL_USD,
+  maxNotionalUsd: MAX_NOTIONAL_USD,
   riskPerTradePct: 0.25,
   maxAggregateOpenRiskPct: 0.5,
   maintenanceMarginRatio: 0.005,
@@ -34,6 +56,12 @@ export const V1_RISK_DEFAULTS: RiskConfig = {
   defaultTakeProfitPct: 4.0,
   dailySpendingLimitUsd: 25_000,
   requireSmartMoneyConfirmation: false,
+  trailingStopEnabled: true,
+  trailingStopAtrMult: 1.25,
+  breakEvenTriggerR: 1.0,
+  partialTakeProfitEnabled: true,
+  partialTakeProfitFraction: 0.5,
+  partialTakeProfitR: 1.2,
 };
 
 function finiteOr(val: unknown, fallback: number): number {
@@ -68,7 +96,17 @@ export function sanitizeRiskConfigFromDb(raw: Partial<RiskConfig> | null | undef
     0.001,
     Math.min(finiteOr(src.maintenanceMarginRatio, V1_RISK_DEFAULTS.maintenanceMarginRatio!), 0.05)
   );
+  const maxNotionalUsd = Math.max(
+    50,
+    Math.min(finiteOr(src.maxNotionalUsd, V1_RISK_DEFAULTS.maxNotionalUsd!), MAX_NOTIONAL_USD)
+  );
+  const targetNotionalUsd = Math.max(
+    50,
+    Math.min(finiteOr(src.targetNotionalUsd, V1_RISK_DEFAULTS.targetNotionalUsd!), maxNotionalUsd)
+  );
   return {
+    targetNotionalUsd,
+    maxNotionalUsd,
     riskPerTradePct,
     maxAggregateOpenRiskPct,
     maintenanceMarginRatio,
@@ -136,6 +174,24 @@ export function sanitizeRiskConfigFromDb(raw: Partial<RiskConfig> | null | undef
       Math.min(finiteOr(src.dailySpendingLimitUsd, V1_RISK_DEFAULTS.dailySpendingLimitUsd), 5_000_000)
     ),
     requireSmartMoneyConfirmation: Boolean(src.requireSmartMoneyConfirmation),
+    trailingStopEnabled: src.trailingStopEnabled !== false,
+    trailingStopAtrMult: Math.max(
+      0.5,
+      Math.min(finiteOr(src.trailingStopAtrMult, V1_RISK_DEFAULTS.trailingStopAtrMult!), 4.0)
+    ),
+    breakEvenTriggerR: Math.max(
+      0.5,
+      Math.min(finiteOr(src.breakEvenTriggerR, V1_RISK_DEFAULTS.breakEvenTriggerR!), 3.0)
+    ),
+    partialTakeProfitEnabled: src.partialTakeProfitEnabled !== false,
+    partialTakeProfitFraction: Math.max(
+      0.1,
+      Math.min(finiteOr(src.partialTakeProfitFraction, V1_RISK_DEFAULTS.partialTakeProfitFraction!), 0.75)
+    ),
+    partialTakeProfitR: Math.max(
+      0.7,
+      Math.min(finiteOr(src.partialTakeProfitR, V1_RISK_DEFAULTS.partialTakeProfitR!), 4.0)
+    ),
   };
 }
 
@@ -163,7 +219,7 @@ export function redactSecrets(input: unknown): unknown {
   if (typeof input === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
-      if (/(private|secret|seed|mnemonic|passphrase|apikey|token|password|authorization|webhookurl)/i.test(k)) {
+      if (/(private|secret|seed|mnemonic|passphrase|apikey|token|password|authorization|webhookurl|masterkey|ciphertext|authtag)/i.test(k)) {
         out[k] = '[REDACTED]';
       } else {
         out[k] = redactSecrets(v);
@@ -433,6 +489,7 @@ export function createDefaultState(now = Date.now()): PersistedState {
     },
     alertHistory: [],
     backtestRuns: [],
+    userWalletsState: createEmptyMultiUserWalletState(),
     updatedAt: now,
   };
 }
@@ -502,6 +559,51 @@ export class DurableStore {
           req.status = 'FAILED';
           req.error = 'Interrupted by process restart — requires explicit reconciliation.';
           req.updatedAt = Date.now();
+        }
+      }
+
+      // Initialize & reconcile V1.2 multi-user Smart Wallet state on restart
+      if (!parsed.userWalletsState) {
+        parsed.userWalletsState = createEmptyMultiUserWalletState();
+      } else {
+        const ws = parsed.userWalletsState;
+        ws.wallets = ws.wallets ?? [];
+        ws.walletNetworks = ws.walletNetworks ?? [];
+        ws.encryptedKeys = ws.encryptedKeys ?? [];
+        ws.permissions = ws.permissions ?? [];
+        ws.sessions = ws.sessions ?? [];
+        ws.deposits = ws.deposits ?? [];
+        ws.withdrawals = ws.withdrawals ?? [];
+        ws.transactions = ws.transactions ?? [];
+        ws.feeLedger = ws.feeLedger ?? [];
+        ws.profitLedger = ws.profitLedger ?? [];
+        ws.recoveryEvents = ws.recoveryEvents ?? [];
+        ws.auditEvents = ws.auditEvents ?? [];
+        for (const w of ws.wallets) {
+          if (!w.tradingAuthorityPublicKey) {
+            w.tradingAuthorityPublicKey = w.publicKey;
+          }
+          if (typeof w.allocatedTradingCapitalUsd !== 'number') {
+            w.allocatedTradingCapitalUsd = 0;
+          }
+          if (typeof w.encryptionVersion !== 'number') {
+            w.encryptionVersion = 1;
+          }
+        }
+        const restartTs = Date.now();
+        for (const wd of ws.withdrawals) {
+          if (wd.status === 'SUBMITTED') {
+            wd.status = 'FAILED';
+            wd.error = 'Interrupted by process restart — verify on-chain signature before retrying.';
+            wd.updatedAt = restartTs;
+          }
+        }
+        for (const tx of ws.transactions) {
+          if (tx.status === 'PENDING' || tx.status === 'SUBMITTED') {
+            tx.status = 'FAILED';
+            tx.error = 'Interrupted by process restart — requires on-chain reconciliation.';
+            tx.updatedAt = restartTs;
+          }
         }
       }
 

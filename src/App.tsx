@@ -6,6 +6,7 @@ import {
   History,
   KeyRound,
   LayoutDashboard,
+  ListChecks,
   Lock,
   MoreHorizontal,
   Power,
@@ -14,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, setUnauthorizedHandler } from './lib/api';
-import { AssetSymbol, DashboardState, NavTab, NetworkMode } from './types';
+import { AssetSymbol, DashboardState, NavTab, NetworkMode, UserWalletDashboard } from './types';
 import { OverviewView } from './components/OverviewView';
 import { MarketsView } from './components/MarketsView';
 import { PositionsView } from './components/PositionsView';
@@ -22,20 +23,23 @@ import { BacktestView } from './components/BacktestView';
 import { AlertsView } from './components/AlertsView';
 import { ActivityView } from './components/ActivityView';
 import { SecurityView } from './components/SecurityView';
+import { SmartWalletView } from './components/SmartWalletView';
 import { AuthModal } from './components/AuthModal';
+import { OnboardingWizard } from './components/OnboardingWizard';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; shortLabel: string; icon: typeof LayoutDashboard }> = [
   { id: 'overview', label: 'Autopilot Overview', shortLabel: 'Overview', icon: LayoutDashboard },
+  { id: 'wallet', label: 'Smart Wallet', shortLabel: 'Wallet', icon: Wallet },
   { id: 'markets', label: 'Markets & AI Engine', shortLabel: 'Markets', icon: CandlestickChart },
-  { id: 'positions', label: 'Positions & Capital', shortLabel: 'Positions', icon: Wallet },
+  { id: 'positions', label: 'Positions & Capital', shortLabel: 'Positions', icon: KeyRound },
   { id: 'backtest', label: 'Backtesting Simulator', shortLabel: 'Backtest', icon: History },
   { id: 'alerts', label: 'Alerting Webhooks', shortLabel: 'Alerts', icon: Bell },
   { id: 'activity', label: 'Activity & Audit', shortLabel: 'Audit', icon: Activity },
   { id: 'security', label: 'Security & Gates', shortLabel: 'Security', icon: ShieldCheck },
 ];
 
-const MOBILE_PRIMARY_IDS: NavTab[] = ['overview', 'markets', 'backtest', 'alerts'];
-const MOBILE_SECONDARY_IDS: NavTab[] = ['positions', 'activity', 'security'];
+const MOBILE_PRIMARY_IDS: NavTab[] = ['overview', 'wallet', 'markets', 'backtest'];
+const MOBILE_SECONDARY_IDS: NavTab[] = ['positions', 'alerts', 'activity', 'security'];
 
 export default function App() {
   const [state, setState] = useState<DashboardState | null>(null);
@@ -48,6 +52,8 @@ export default function App() {
   const [netBusy, setNetBusy] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [authPrompt, setAuthPrompt] = useState<string | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardWallet, setWizardWallet] = useState<UserWalletDashboard | null>(null);
 
   const notify = useCallback((msg: string, tone: 'info' | 'error' | 'warn' = 'info') => {
     setToast({ msg, tone });
@@ -88,6 +94,17 @@ export default function App() {
       window.clearInterval(fallbackPoll);
     };
   }, [fetchLatest]);
+
+  useEffect(() => {
+    if (!wizardOpen || !state?.auth.authenticated) {
+      if (!state?.auth.authenticated) setWizardWallet(null);
+      return;
+    }
+    void api
+      .getMyWallet(state.activeNetwork)
+      .then((d) => setWizardWallet(d))
+      .catch(() => setWizardWallet(null));
+  }, [wizardOpen, state?.auth.authenticated, state?.activeNetwork]);
 
   async function handleSwitchNetwork(network: NetworkMode) {
     if (!state || network === state.activeNetwork) return;
@@ -172,13 +189,21 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-white/10 text-xs text-slate-400 space-y-1.5">
+        <div className="p-4 border-t border-white/10 text-xs text-slate-400 space-y-2.5">
+          <button
+            type="button"
+            onClick={() => setWizardOpen(true)}
+            className="w-full min-h-[38px] inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-400/25 text-amber-200 font-medium text-xs cursor-pointer transition-colors"
+          >
+            <ListChecks className="w-3.5 h-3.5" />
+            13-Step Setup Wizard
+          </button>
           <div className="flex items-center gap-1.5 text-amber-300 font-medium">
             <Lock className="w-3.5 h-3.5 shrink-0" />
             Mainnet Execution Locked
           </div>
           <p className="text-[11px] text-slate-500 leading-relaxed">
-            Jupiter Perpetuals Solana Mainnet adapter running in verified Paper mode.
+            Jupiter Perpetuals Solana adapter running with V1.4 risk ceilings.
           </p>
         </div>
       </aside>
@@ -294,6 +319,17 @@ export default function App() {
               onState={setState}
               onNavigate={handleNavigate}
               onNotify={notify}
+              onOpenWizard={() => setWizardOpen(true)}
+            />
+          ) : activeTab === 'wallet' ? (
+            <SmartWalletView
+              state={state}
+              onState={setState}
+              onNotify={notify}
+              onOpenAuth={() => {
+                setAuthPrompt('Sign in to access your tenant-isolated Smart Wallet.');
+                setAuthOpen(true);
+              }}
             />
           ) : activeTab === 'markets' ? (
             <MarketsView
@@ -408,6 +444,21 @@ export default function App() {
           promptReason={authPrompt}
           onAuthenticated={fetchLatest}
           onNotify={notify}
+        />
+      )}
+
+      {/* 13-Step Production Onboarding Wizard */}
+      {state && (
+        <OnboardingWizard
+          open={wizardOpen}
+          onClose={() => setWizardOpen(false)}
+          state={state}
+          walletDashboard={wizardWallet}
+          onNavigate={(tab) => handleNavigate(tab)}
+          onOpenAuth={() => {
+            setAuthPrompt(null);
+            setAuthOpen(true);
+          }}
         />
       )}
 

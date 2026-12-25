@@ -3,17 +3,26 @@ import {
   AlertEventKey,
   AlertStatusPublic,
   AssetSymbol,
+  AuthenticatedRecoveryBundle,
   AuthStatusPublic,
   AuthUserPublic,
+  AutomationDurationHours,
+  AutomationSessionState,
   BacktestRunResult,
   BacktestTimeframe,
+  CollateralValidationResult,
   DashboardState,
   DbHealthStatus,
   DirectionMode,
   NetworkMode,
   NetworkStatusPublic,
   RiskConfig,
+  SessionExpirationPolicy,
+  SupportedCollateralSymbol,
   TradeSide,
+  UserWalletDashboard,
+  WalletProviderHealth,
+  WithdrawalPreview,
 } from '../types';
 
 // Strictly in-memory session token storage (never localStorage or sessionStorage)
@@ -87,17 +96,102 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
 
+  register: (username: string, password: string, email?: string) =>
+    requestJson<{ ok: boolean; token: string; user: AuthUserPublic }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(email ? { username, password, email } : { username, password }),
+    }),
+
+  changePassword: (currentPassword: string, newPassword: string) =>
+    requestJson<{ ok: boolean; token: string; user: AuthUserPublic }>('/api/auth/password/change', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+
+  revokeAllAuthSessions: () =>
+    requestJson<{ ok: boolean; tokenVersion: number }>('/api/auth/sessions/revoke-all', {
+      method: 'POST',
+    }),
+
+  requestPasswordReset: (identifier: string) =>
+    requestJson<{
+      ok: boolean;
+      expiresAt?: number;
+      deliveryMode?: 'LOCAL_DEV_PREVIEW' | 'SMTP_REQUIRED';
+      devResetToken?: string;
+      message: string;
+    }>('/api/auth/password/reset-request', {
+      method: 'POST',
+      body: JSON.stringify({ identifier }),
+    }),
+
+  confirmPasswordReset: (identifier: string, resetToken: string, newPassword: string) =>
+    requestJson<{ ok: boolean }>('/api/auth/password/reset-confirm', {
+      method: 'POST',
+      body: JSON.stringify({ identifier, resetToken, newPassword }),
+    }),
+
+  requestEmailVerification: (email?: string) =>
+    requestJson<{
+      ok: boolean;
+      email?: string;
+      expiresAt?: number;
+      deliveryMode?: 'LOCAL_DEV_PREVIEW' | 'SMTP_REQUIRED';
+      devVerificationCode?: string;
+    }>('/api/auth/email/request-verification', {
+      method: 'POST',
+      body: JSON.stringify(email ? { email } : {}),
+    }),
+
+  verifyEmailCode: (code: string) =>
+    requestJson<{ ok: boolean; user: AuthUserPublic }>('/api/auth/email/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+
   logout: () => {
     setAuthToken(null);
   },
 
   listUsers: () => requestJson<{ users: AuthUserPublic[] }>('/api/auth/users'),
 
-  createUser: (username: string, password: string, role: 'ADMIN' | 'OPERATOR' | 'READ_ONLY') =>
+  createUser: (username: string, password: string, role: 'ADMIN' | 'OPERATOR' | 'USER' | 'READ_ONLY') =>
     requestJson<{ ok: boolean; user: AuthUserPublic }>('/api/auth/users', {
       method: 'POST',
       body: JSON.stringify({ username, password, role }),
     }),
+
+  startAutomationSession: (body: {
+    durationHours: AutomationDurationHours;
+    directionMode: DirectionMode;
+    expirationPolicy: SessionExpirationPolicy;
+    maxNotionalUsd?: number;
+    maxLeverage?: number;
+  }) =>
+    requestJson<{ ok: boolean; session: AutomationSessionState; state: DashboardState }>(
+      '/api/automation/session/start',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
+
+  stopAutomationSession: () =>
+    requestJson<{ ok: boolean; session: AutomationSessionState | null; state: DashboardState }>(
+      '/api/automation/session/stop',
+      {
+        method: 'POST',
+      }
+    ),
+
+  updateAutomationPolicy: (expirationPolicy: SessionExpirationPolicy) =>
+    requestJson<{ ok: boolean; session: AutomationSessionState; state: DashboardState }>(
+      '/api/automation/session/policy',
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ expirationPolicy }),
+      }
+    ),
 
   patchConfig: (body: {
     status?: 'RUNNING' | 'PAUSED' | 'STOPPED';
@@ -273,6 +367,160 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(channel ? { channel } : {}),
     }),
+
+  // ===== V1.2 Multi-User Smart Wallet API =====
+  getWalletProviderStatus: () =>
+    requestJson<{ provider: WalletProviderHealth; activeNetwork: NetworkMode }>('/api/wallets/provider-status'),
+
+  getMyWallet: (network?: NetworkMode) =>
+    requestJson<UserWalletDashboard>(
+      network ? `/api/wallets/me?network=${encodeURIComponent(network)}` : '/api/wallets/me'
+    ),
+
+  createSmartWallet: (network?: NetworkMode) =>
+    requestJson<{ ok: boolean; dashboard: UserWalletDashboard }>('/api/wallets/create', {
+      method: 'POST',
+      body: JSON.stringify(network ? { network } : {}),
+    }),
+
+  syncSmartWalletBalances: (network?: NetworkMode) =>
+    requestJson<{ ok: boolean; dashboard: UserWalletDashboard }>('/api/wallets/sync-balances', {
+      method: 'POST',
+      body: JSON.stringify(network ? { network } : {}),
+    }),
+
+  verifyWalletDeposit: (body: {
+    network?: NetworkMode;
+    txSignature: string;
+    asset: SupportedCollateralSymbol;
+    paperSimulatedAmount?: number;
+  }) =>
+    requestJson<{ ok: boolean; dashboard: UserWalletDashboard }>('/api/wallets/deposits/verify', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  validateWalletCollateral: (body: {
+    network?: NetworkMode;
+    asset: AssetSymbol;
+    side: TradeSide;
+    requiredCollateralUsd: number;
+    maxSlippageBps?: number;
+  }) =>
+    requestJson<{ ok: boolean; validation: CollateralValidationResult }>('/api/wallets/collateral/validate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  createWalletSession: (body: { network?: NetworkMode; ttlMinutes?: number }) =>
+    requestJson<{ ok: boolean; dashboard: UserWalletDashboard }>('/api/wallets/sessions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  revokeWalletSession: (body: { network?: NetworkMode; reason?: string }) =>
+    requestJson<{ ok: boolean; revokedCount: number; dashboard: UserWalletDashboard }>('/api/wallets/sessions/revoke', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateWalletSettings: (body: {
+    network?: NetworkMode;
+    minSolGasReserve?: number;
+    autoReinvestProfits?: boolean;
+    autopilotEnabled?: boolean;
+    directionMode?: DirectionMode;
+    targetNotionalUsd?: number;
+    maxLeverage?: number;
+    dailyTxLimit?: number;
+    dailyNotionalLimitUsd?: number;
+  }) =>
+    requestJson<{ ok: boolean; dashboard: UserWalletDashboard }>('/api/wallets/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  previewWalletWithdrawal: (body: {
+    network?: NetworkMode;
+    recipientAddress: string;
+    asset: SupportedCollateralSymbol;
+    amount: number;
+  }) =>
+    requestJson<{ ok: boolean; preview: WithdrawalPreview }>('/api/wallets/withdrawals/preview', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  executeWalletWithdrawal: (body: {
+    network?: NetworkMode;
+    recipientAddress: string;
+    asset: SupportedCollateralSymbol;
+    amount: number;
+    password: string;
+    confirmWithdrawal: boolean;
+    idempotencyKey: string;
+  }) =>
+    requestJson<{ ok: boolean; dashboard: UserWalletDashboard }>('/api/wallets/withdrawals/execute', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateWalletAllocation: (body: { network?: NetworkMode; allocatedTradingCapitalUsd: number }) =>
+    requestJson<{ ok: boolean; allocatedTradingCapitalUsd: number; dashboard: UserWalletDashboard }>(
+      '/api/wallets/allocation',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
+
+  initiateWalletRecovery: (body: {
+    network?: NetworkMode;
+    password?: string;
+    recoveryPassphrase?: string;
+    reason?: string;
+  }) =>
+    requestJson<{ ok: boolean; bundle?: AuthenticatedRecoveryBundle | null; dashboard: UserWalletDashboard }>(
+      '/api/wallets/recovery',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
+
+  createWalletRecoveryBackup: (body: {
+    network?: NetworkMode;
+    password: string;
+    recoveryPassphrase: string;
+    reason?: string;
+  }) =>
+    requestJson<{ ok: boolean; bundle: AuthenticatedRecoveryBundle | null; dashboard: UserWalletDashboard }>(
+      '/api/wallets/recovery/backup',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
+
+  restoreWalletRecoveryBackup: (body: {
+    network?: NetworkMode;
+    password: string;
+    recoveryPassphrase: string;
+    bundle: AuthenticatedRecoveryBundle;
+  }) =>
+    requestJson<{ ok: boolean; dashboard: UserWalletDashboard }>('/api/wallets/recovery/restore', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  emergencyStopWallet: (body: { network?: NetworkMode; reason?: string }) =>
+    requestJson<{ ok: boolean; revokedSessions: number; dashboard: UserWalletDashboard; state: DashboardState }>(
+      '/api/wallets/emergency-stop',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
 };
 
 export function fmtUsd(n: number | null | undefined, digits = 2): string {

@@ -16,15 +16,58 @@ import { SmartMoneyProvider } from './smartMoney.ts';
 import { DurableStore, getTodayUtcKey } from './store.ts';
 import {
   AIDecision,
+  ALLOWED_AUTOMATION_DURATIONS,
   AssetSymbol,
+  AutomationDurationHours,
+  AutomationSessionState,
+  DirectionMode,
   LifecycleState,
   MarketSnapshot,
   MAX_LEVERAGE,
+  MAX_NOTIONAL_USD,
   Position,
+  SessionExpirationPolicy,
   TradeSide,
 } from './types.ts';
 
 type Subscriber = (payload: { type: string; timestamp: number }) => void;
+
+export interface AdaptiveIntervals {
+  monitorIntervalMs: number;
+  signalIntervalMs: number;
+  backoffMs: number;
+}
+
+export function computeAdaptiveIntervals(params: {
+  hasOpenPositions: boolean;
+  volatilityRegime: 'LOW' | 'NORMAL' | 'ELEVATED' | 'EXTREME';
+  consecutiveErrors: number;
+  baseSignalMs?: number;
+}): AdaptiveIntervals {
+  const monitorIntervalMs =
+    params.hasOpenPositions ||
+    params.volatilityRegime === 'ELEVATED' ||
+    params.volatilityRegime === 'EXTREME'
+      ? 2_000
+      : 5_000;
+
+  let baseSignal =
+    params.volatilityRegime === 'ELEVATED' || params.volatilityRegime === 'EXTREME'
+      ? 15_000
+      : params.volatilityRegime === 'LOW'
+      ? 30_000
+      : 22_000;
+
+  if (params.baseSignalMs && Number.isFinite(params.baseSignalMs)) {
+    baseSignal = Math.min(30_000, Math.max(15_000, Math.round(params.baseSignalMs)));
+  }
+
+  const errs = Math.max(0, Math.floor(params.consecutiveErrors));
+  const backoffMs = errs > 0 ? Math.min(60_000, 2_000 * Math.pow(2, errs - 1)) : 0;
+  const signalIntervalMs = errs > 0 ? Math.min(60_000, baseSignal + backoffMs) : baseSignal;
+
+  return { monitorIntervalMs, signalIntervalMs, backoffMs };
+}
 
 export class AutopilotWorker {
   private store: DurableStore;
@@ -32,23 +75,30 @@ export class AutopilotWorker {
   private jupiter: JupiterPerpsAdapter;
   private alerts?: AlertWebhookService;
   private smartMoney?: SmartMoneyProvider;
-  private timer: NodeJS.Timeout | null = null;
+  private signalTimer: NodeJS.Timeout | null = null;
+  private monitorTimer: NodeJS.Timeout | null = null;
+  private running = false;
   private tickInFlight = false;
+  private monitorInFlight = false;
+  private unsubscribeTick: (() => void) | null = null;
   private subscribers = new Set<Subscriber>();
-  private intervalMs: number;
+  private baseSignalMs?: number;
 
   constructor(
     store: DurableStore,
     market: LiveMarketFeed,
     jupiter: JupiterPerpsAdapter,
-    intervalMs = Number(process.env.WORKER_TICK_INTERVAL_MS || 20_000),
+    intervalMs?: number,
     alerts?: AlertWebhookService,
     smartMoney?: SmartMoneyProvider
   ) {
     this.store = store;
     this.market = market;
     this.jupiter = jupiter;
-    this.intervalMs = Math.max(5_000, intervalMs);
+    const envInterval = process.env.WORKER_TICK_INTERVAL_MS
+      ? Number(process.env.WORKER_TICK_INTERVAL_MS)
+      : undefined;
+    this.baseSignalMs = intervalMs ?? envInterval;
     this.alerts = alerts;
     this.smartMoney = smartMoney;
   }
@@ -84,19 +134,411 @@ export class AutopilotWorker {
     }
   }
 
+  private getDominantVolatility(): 'LOW' | 'NORMAL' | 'ELEVATED' | 'EXTREME' {
+    const rank: Record<'LOW' | 'NORMAL' | 'ELEVATED' | 'EXTREME', number> = {
+      LOW: 0,
+      NORMAL: 1,
+      ELEVATED: 2,
+      EXTREME: 3,
+    };
+    let highest: 'LOW' | 'NORMAL' | 'ELEVATED' | 'EXTREME' = 'NORMAL';
+    const snaps = this.market.getAllSnapshots();
+    if (snaps.length === 0) return 'NORMAL';
+    highest = 'LOW';
+    for (const s of snaps) {
+      const reg = s.indicators.volatilityRegime;
+      if (rank[reg] > rank[highest]) highest = reg;
+    }
+    return highest;
+  }
+
+  private syncSchedulerTelemetry(intervals: AdaptiveIntervals, nextMonitorAt?: number, nextEvaluationAt?: number) {
+    const stream = this.market.getStreamHealth();
+    this.store.mutate((s) => {
+      s.worker.monitorIntervalMs = intervals.monitorIntervalMs;
+      s.worker.signalIntervalMs = intervals.signalIntervalMs;
+      s.worker.backoffMs = intervals.backoffMs;
+      s.worker.marketTransport = stream.transport;
+      s.worker.wsConnected = stream.wsConnected;
+      if (nextMonitorAt !== undefined) s.worker.nextMonitorAt = nextMonitorAt;
+      if (nextEvaluationAt !== undefined) s.worker.nextEvaluationAt = nextEvaluationAt;
+      s.worker.schedulerHealthy = (s.worker.consecutiveErrors ?? 0) < 4;
+    });
+  }
+
+  private scheduleNextMonitor() {
+    if (!this.running) return;
+    if (this.monitorTimer) clearTimeout(this.monitorTimer);
+    const s = this.store.getState();
+    const hasOpen = s.positions.some((p) => p.status !== 'CLOSED');
+    const intervals = computeAdaptiveIntervals({
+      hasOpenPositions: hasOpen,
+      volatilityRegime: this.getDominantVolatility(),
+      consecutiveErrors: s.worker.consecutiveErrors ?? 0,
+      baseSignalMs: this.baseSignalMs,
+    });
+    const nextMonitorAt = Date.now() + intervals.monitorIntervalMs;
+    this.syncSchedulerTelemetry(intervals, nextMonitorAt, undefined);
+    this.monitorTimer = setTimeout(() => {
+      void this.evaluateOpenPositionsNow().finally(() => {
+        this.scheduleNextMonitor();
+      });
+    }, intervals.monitorIntervalMs);
+  }
+
+  private scheduleNextSignal() {
+    if (!this.running) return;
+    if (this.signalTimer) clearTimeout(this.signalTimer);
+    const s = this.store.getState();
+    const hasOpen = s.positions.some((p) => p.status !== 'CLOSED');
+    const intervals = computeAdaptiveIntervals({
+      hasOpenPositions: hasOpen,
+      volatilityRegime: this.getDominantVolatility(),
+      consecutiveErrors: s.worker.consecutiveErrors ?? 0,
+      baseSignalMs: this.baseSignalMs,
+    });
+    const nextEvaluationAt = Date.now() + intervals.signalIntervalMs;
+    this.syncSchedulerTelemetry(intervals, undefined, nextEvaluationAt);
+    this.signalTimer = setTimeout(() => {
+      void this.runTick({ analyzeAi: true }).finally(() => {
+        this.scheduleNextSignal();
+      });
+    }, intervals.signalIntervalMs);
+  }
+
   startLoop() {
-    if (this.timer) return;
+    if (this.running) return;
+    this.running = true;
+
+    // Event-driven WebSocket tick listener: triggers immediate position protection checks on risk-relevant price moves
+    this.unsubscribeTick = this.market.onPriceTick((evt) => {
+      const openForAsset = this.store
+        .getState()
+        .positions.filter((p) => p.status !== 'CLOSED' && p.asset === evt.asset);
+      if (openForAsset.length === 0) return;
+
+      const significantMove = Math.abs(evt.pctMove) >= 0.35;
+      const riskTriggered = openForAsset.some((pos) =>
+        pos.side === 'LONG'
+          ? evt.price <= pos.stopLossPrice * 1.003 ||
+            evt.price >= pos.takeProfitPrice * 0.997 ||
+            evt.price <= pos.liquidationPrice * 1.01
+          : evt.price >= pos.stopLossPrice * 0.997 ||
+            evt.price <= pos.takeProfitPrice * 1.003 ||
+            evt.price >= pos.liquidationPrice * 0.99
+      );
+      if (significantMove || riskTriggered) {
+        void this.evaluateOpenPositionsNow();
+      }
+    });
+
     // Initial immediate tick in background without blocking HTTP boot
-    void this.runTick({ analyzeAi: false });
-    this.timer = setInterval(() => {
-      void this.runTick({ analyzeAi: true });
-    }, this.intervalMs);
+    void this.runTick({ analyzeAi: false }).finally(() => {
+      this.scheduleNextMonitor();
+      this.scheduleNextSignal();
+    });
   }
 
   stopLoop() {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
+    this.running = false;
+    if (this.signalTimer) {
+      clearTimeout(this.signalTimer);
+      this.signalTimer = null;
+    }
+    if (this.monitorTimer) {
+      clearTimeout(this.monitorTimer);
+      this.monitorTimer = null;
+    }
+    if (this.unsubscribeTick) {
+      this.unsubscribeTick();
+      this.unsubscribeTick = null;
+    }
+  }
+
+  /**
+   * Starts a time-bounded user-selected automation session (1h / 4h / 8h / 24h)
+   * with an explicit expiration policy.
+   */
+  startAutomationSession(
+    actor: { id: string; username: string },
+    params: {
+      durationHours: AutomationDurationHours;
+      directionMode: DirectionMode;
+      expirationPolicy: SessionExpirationPolicy;
+      maxNotionalUsd?: number;
+      maxLeverage?: number;
+    },
+    now = Date.now()
+  ): { ok: boolean; status: number; session?: AutomationSessionState; error?: string } {
+    if (!ALLOWED_AUTOMATION_DURATIONS.includes(params.durationHours)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Automation duration must be exactly 1, 4, 8, or 24 hours.',
+      };
+    }
+    const state = this.store.getState();
+    const activeNet = state.activeNetwork ?? state.config.requestedMode;
+    if (state.config.killSwitchActive) {
+      return { ok: false, status: 409, error: 'Cannot start automation while global kill switch is active.' };
+    }
+    if (state.config.signerRevoked) {
+      return { ok: false, status: 409, error: 'Cannot start automation while isolated signer is revoked.' };
+    }
+    if (activeNet === 'MAINNET') {
+      return {
+        ok: false,
+        status: 403,
+        error: 'MAINNET_EXECUTION_LOCK is active. Automated live execution requires independent certification.',
+      };
+    }
+    if (activeNet !== 'PAPER') {
+      return {
+        ok: false,
+        status: 409,
+        error: 'Automated trading loop is currently unlocked for PAPER mode only while DEVNET Jupiter Perps is non-executable.',
+      };
+    }
+    if (
+      params.maxLeverage !== undefined &&
+      (!Number.isFinite(params.maxLeverage) || params.maxLeverage < 1 || params.maxLeverage > MAX_LEVERAGE)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Session max leverage cannot exceed ${MAX_LEVERAGE}x (X250 disabled).`,
+      };
+    }
+    if (
+      params.maxNotionalUsd !== undefined &&
+      (!Number.isFinite(params.maxNotionalUsd) || params.maxNotionalUsd < 50 || params.maxNotionalUsd > MAX_NOTIONAL_USD)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Session max notional must be between $50 and $${MAX_NOTIONAL_USD.toLocaleString()}.`,
+      };
+    }
+
+    const effectiveMaxLeverage = Math.min(
+      MAX_LEVERAGE,
+      Math.max(1, params.maxLeverage ?? state.config.risk.maxLeverageCap)
+    );
+    const effectiveMaxNotional = Math.min(
+      MAX_NOTIONAL_USD,
+      Math.max(50, params.maxNotionalUsd ?? state.config.risk.maxNotionalUsd ?? MAX_NOTIONAL_USD)
+    );
+
+    const session: AutomationSessionState = {
+      id: `auto-${crypto.randomBytes(5).toString('hex')}`,
+      userId: actor.id,
+      username: actor.username,
+      network: activeNet,
+      durationHours: params.durationHours,
+      startedAt: now,
+      expiresAt: now + params.durationHours * 3_600_000,
+      status: 'ACTIVE',
+      directionMode: params.directionMode,
+      expirationPolicy: params.expirationPolicy,
+      maxNotionalUsd: effectiveMaxNotional,
+      maxLeverage: effectiveMaxLeverage,
+      sessionPnlUsd: 0,
+      tradeCount: 0,
+      openEntriesBlockedAt: null,
+      stoppedAt: null,
+    };
+
+    this.store.mutate((s) => {
+      s.automationSession = session;
+      s.config.directionMode = params.directionMode;
+      s.config.risk.maxLeverageCap = effectiveMaxLeverage;
+      s.config.risk.defaultLeverage = Math.min(s.config.risk.defaultLeverage, effectiveMaxLeverage);
+      s.config.risk.maxNotionalUsd = effectiveMaxNotional;
+      s.config.risk.targetNotionalUsd = Math.min(
+        s.config.risk.targetNotionalUsd ?? effectiveMaxNotional,
+        effectiveMaxNotional
+      );
+      s.config.status = 'RUNNING';
+    });
+
+    this.store.appendAudit({
+      category: 'STATE_TRANSITION',
+      severity: 'INFO',
+      message: `Automation session ${session.id} started by ${actor.username} for ${session.durationHours}h (${session.directionMode === 'BOTH' ? 'DYNAMIC' : session.directionMode}, max $${effectiveMaxNotional}, max ${effectiveMaxLeverage}x, policy=${session.expirationPolicy}).`,
+      data: {
+        sessionId: session.id,
+        durationHours: session.durationHours,
+        expiresAt: session.expiresAt,
+        expirationPolicy: session.expirationPolicy,
+      },
+    });
+    this.broadcast('state');
+    return { ok: true, status: 201, session };
+  }
+
+  stopAutomationSession(actor: { username: string }, reason = 'USER_STOPPED'): {
+    ok: boolean;
+    session: AutomationSessionState | null;
+  } {
+    const now = Date.now();
+    let updated: AutomationSessionState | null = null;
+    this.store.mutate((s) => {
+      s.config.status = 'PAUSED';
+      if (s.automationSession && s.automationSession.status === 'ACTIVE') {
+        s.automationSession.status = 'STOPPED';
+        s.automationSession.openEntriesBlockedAt = now;
+        s.automationSession.stoppedAt = now;
+        updated = { ...s.automationSession };
+      }
+    });
+    this.store.appendAudit({
+      category: 'STATE_TRANSITION',
+      severity: 'INFO',
+      message: `Automation session stopped by ${actor.username} (${reason}). New entries halted; existing open positions remain actively monitored.`,
+    });
+    this.broadcast('state');
+    return { ok: true, session: updated };
+  }
+
+  updateAutomationExpirationPolicy(
+    actor: { username: string },
+    expirationPolicy: SessionExpirationPolicy
+  ): { ok: boolean; status: number; session?: AutomationSessionState; error?: string } {
+    const cur = this.store.getState().automationSession;
+    if (!cur) {
+      return { ok: false, status: 404, error: 'No active automation session to update.' };
+    }
+    let next: AutomationSessionState = cur;
+    this.store.mutate((s) => {
+      if (s.automationSession) {
+        s.automationSession.expirationPolicy = expirationPolicy;
+        next = { ...s.automationSession };
+      }
+    });
+    this.store.appendAudit({
+      category: 'STATE_TRANSITION',
+      severity: 'INFO',
+      message: `Automation session ${next.id} expiration policy updated to ${expirationPolicy} by ${actor.username}.`,
+    });
+    this.broadcast('state');
+    return { ok: true, status: 200, session: next };
+  }
+
+  /**
+   * Enforces user-selected automation session expiration:
+   * - Stops opening any new positions immediately on expiry.
+   * - Cancels eligible unfilled entry requests.
+   * - Closes open positions ONLY if expirationPolicy === 'CLOSE_AT_EXPIRATION'.
+   * - Never abandons open leveraged positions without continuous protective monitoring.
+   */
+  enforceSessionExpiration(now = Date.now()): {
+    expiredNow: boolean;
+    cancelledRequests: number;
+    closedPositions: number;
+  } {
+    const state = this.store.getState();
+    const session = state.automationSession;
+    if (!session || session.status !== 'ACTIVE' || now < session.expiresAt) {
+      return { expiredNow: false, cancelledRequests: 0, closedPositions: 0 };
+    }
+
+    let cancelledRequests = 0;
+    const policy = session.expirationPolicy;
+    this.store.mutate((s) => {
+      if (s.automationSession) {
+        s.automationSession.status = 'EXPIRED';
+        s.automationSession.openEntriesBlockedAt = now;
+      }
+      // Cancel eligible unfilled entry orders
+      for (const req of s.positionRequests ?? []) {
+        if (
+          (req.requestType === 'OPEN' || req.requestType === 'INCREASE') &&
+          (req.status === 'PENDING' || req.status === 'SIMULATED')
+        ) {
+          req.status = 'CANCELLED';
+          req.error = 'Cancelled due to automation session expiration';
+          req.updatedAt = now;
+          cancelledRequests += 1;
+        }
+      }
+      if (policy === 'CLOSE_AT_EXPIRATION') {
+        s.config.status = 'PAUSED';
+      }
+    });
+
+    let closedPositions = 0;
+    if (policy === 'CLOSE_AT_EXPIRATION') {
+      const openPositions = this.store
+        .getState()
+        .positions.filter((p) => p.status !== 'CLOSED');
+      for (const pos of openPositions) {
+        const res = this.closePosition(pos.id, undefined, 'SESSION_EXPIRED_POLICY_CLOSE');
+        if (res.ok) closedPositions += 1;
+      }
+    }
+
+    this.store.appendAudit({
+      category: 'STATE_TRANSITION',
+      severity: 'WARN',
+      message:
+        policy === 'CLOSE_AT_EXPIRATION'
+          ? `Automation session ${session.id} (${session.durationHours}h) expired. New entries halted, cancelled ${cancelledRequests} pending entry request(s), and safely closed ${closedPositions} open position(s) per CLOSE_AT_EXPIRATION policy.`
+          : `Automation session ${session.id} (${session.durationHours}h) expired. New entries halted and cancelled ${cancelledRequests} pending entry request(s); continuing protective SL/TP/trailing management on open positions per STOP_NEW_ENTRIES_MANAGE_OPEN policy.`,
+      data: {
+        sessionId: session.id,
+        expirationPolicy: policy,
+        cancelledRequests,
+        closedPositions,
+      },
+    });
+    this.broadcast('state');
+    return { expiredNow: true, cancelledRequests, closedPositions };
+  }
+
+  async evaluateOpenPositionsNow() {
+    if (this.monitorInFlight) return;
+    this.monitorInFlight = true;
+    try {
+      this.enforceSessionExpiration();
+      const openPositions = this.store.getState().positions.filter((p) => p.status !== 'CLOSED');
+      const stream = this.market.getStreamHealth();
+      if (openPositions.length === 0) {
+        this.store.mutate((s) => {
+          s.worker.marketTransport = stream.transport;
+          s.worker.wsConnected = stream.wsConnected;
+          s.worker.lastHeartbeatAt = Date.now();
+        });
+        return;
+      }
+
+      const snapshots: MarketSnapshot[] = [];
+      const seen = new Set<AssetSymbol>();
+      for (const pos of openPositions) {
+        if (seen.has(pos.asset)) continue;
+        seen.add(pos.asset);
+        let snap = this.market.getSnapshot(pos.asset);
+        const maxStale = this.store.getState().config.risk.maxPriceStaleMs;
+        if (!snap || snap.price <= 0 || Date.now() - snap.timestamp > Math.min(maxStale, 15_000)) {
+          snap = await this.market.refreshAsset(pos.asset);
+        }
+        if (snap) snapshots.push(snap);
+      }
+
+      if (snapshots.length > 0) {
+        this.updateMarkPricesAndCheckExits(snapshots);
+      }
+      this.store.mutate((s) => {
+        s.worker.marketTransport = stream.transport;
+        s.worker.wsConnected = stream.wsConnected;
+        s.worker.lastHeartbeatAt = Date.now();
+      });
+    } catch (err) {
+      this.store.mutate((s) => {
+        s.worker.lastError = err instanceof Error ? err.message : 'Position monitor failure';
+        s.worker.lastHeartbeatAt = Date.now();
+      });
+    } finally {
+      this.monitorInFlight = false;
     }
   }
 
@@ -112,12 +554,19 @@ export class AutopilotWorker {
     return res;
   }
 
+  /** Exposed for deterministic tests & live position monitoring */
+  evaluatePositionProtections(snapshots: MarketSnapshot[]) {
+    this.updateMarkPricesAndCheckExits(snapshots);
+  }
+
   private updateMarkPricesAndCheckExits(snapshots: MarketSnapshot[]) {
     const byAsset = new Map<AssetSymbol, MarketSnapshot>();
     for (const snap of snapshots) byAsset.set(snap.asset, snap);
 
     const now = Date.now();
     const toClose: Array<{ positionId: string; price: number; reason: string }> = [];
+    const toPartialClose: Array<{ positionId: string; fraction: number; price: number; reason: string }> = [];
+    const protectionEvents: Array<{ asset: AssetSymbol; message: string; data: Record<string, unknown> }> = [];
 
     this.store.mutate((s) => {
       // Daily rollover check
@@ -143,6 +592,12 @@ export class AutopilotWorker {
         const snap = byAsset.get(pos.asset);
         if (snap && snap.price > 0) {
           pos.markPrice = snap.price;
+          pos.highestPriceSeen = Math.max(pos.highestPriceSeen ?? pos.entryPrice, snap.price);
+          pos.lowestPriceSeen = Math.min(pos.lowestPriceSeen ?? pos.entryPrice, snap.price);
+          if (pos.initialStopLossPrice === undefined) {
+            pos.initialStopLossPrice = pos.stopLossPrice;
+          }
+
           const elapsedHours = Math.max(0, (now - pos.openedAt) / 3_600_000);
           pos.accumulatedBorrowFeeUsd = Number(
             (pos.sizeUsd * ((snap.borrowRateHourlyBps || 0.5) / 10_000) * elapsedHours).toFixed(4)
@@ -155,7 +610,88 @@ export class AutopilotWorker {
             (pos.sizeUsd * priceDiffPct - pos.openFeeUsd - pos.accumulatedBorrowFeeUsd).toFixed(2)
           );
 
-          // Check emergency kill switch, liquidation, TP, SL
+          // Automatic Break-Even, Trailing Stop & Partial Profit Taking (strictly non-loosening)
+          const initialRiskDist = Math.abs(pos.entryPrice - pos.initialStopLossPrice);
+          const favorableMove =
+            pos.side === 'LONG'
+              ? pos.markPrice - pos.entryPrice
+              : pos.entryPrice - pos.markPrice;
+          const rMultiple = initialRiskDist > 0 ? favorableMove / initialRiskDist : 0;
+
+          // 1) Break-even protection at configured R multiple (default 1.0R)
+          const beTriggerR = s.config.risk.breakEvenTriggerR ?? 1.0;
+          if (!pos.breakEvenActivated && initialRiskDist > 0 && rMultiple >= beTriggerR) {
+            const feeBufferedBe =
+              pos.side === 'LONG'
+                ? Number((pos.entryPrice * 1.0015).toFixed(4))
+                : Number((pos.entryPrice * 0.9985).toFixed(4));
+            const tightensLong =
+              pos.side === 'LONG' && feeBufferedBe > pos.stopLossPrice && feeBufferedBe < pos.markPrice;
+            const tightensShort =
+              pos.side === 'SHORT' && feeBufferedBe < pos.stopLossPrice && feeBufferedBe > pos.markPrice;
+            if (tightensLong || tightensShort) {
+              pos.stopLossPrice = feeBufferedBe;
+              pos.breakEvenActivated = true;
+              protectionEvents.push({
+                asset: pos.asset,
+                message: `Break-even protection activated on ${pos.side} ${pos.asset}: SL raised to $${feeBufferedBe.toFixed(2)} (${rMultiple.toFixed(2)}R).`,
+                data: { positionId: pos.id, stopLossPrice: feeBufferedBe, rMultiple: Number(rMultiple.toFixed(2)) },
+              });
+            }
+          }
+
+          // 2) Trailing stop (active once break-even reached; strictly ratchets in profitable direction)
+          if (s.config.risk.trailingStopEnabled !== false && pos.breakEvenActivated && initialRiskDist > 0) {
+            const atrMult = s.config.risk.trailingStopAtrMult ?? 1.25;
+            const atrDist = snap.indicators.atr14
+              ? snap.indicators.atr14 * atrMult
+              : pos.entryPrice * 0.01 * atrMult;
+            const trailDist = Math.max(atrDist, initialRiskDist * 0.85);
+            if (pos.side === 'LONG') {
+              const candidateSl = Number(((pos.highestPriceSeen ?? pos.markPrice) - trailDist).toFixed(4));
+              if (candidateSl > pos.stopLossPrice && candidateSl < pos.markPrice) {
+                pos.stopLossPrice = candidateSl;
+                pos.trailingStopActive = true;
+                protectionEvents.push({
+                  asset: pos.asset,
+                  message: `Trailing stop ratcheted on LONG ${pos.asset}: SL → $${candidateSl.toFixed(2)} (high $${(pos.highestPriceSeen ?? pos.markPrice).toFixed(2)}).`,
+                  data: { positionId: pos.id, stopLossPrice: candidateSl, highestPriceSeen: pos.highestPriceSeen },
+                });
+              }
+            } else {
+              const candidateSl = Number(((pos.lowestPriceSeen ?? pos.markPrice) + trailDist).toFixed(4));
+              if (candidateSl < pos.stopLossPrice && candidateSl > pos.markPrice) {
+                pos.stopLossPrice = candidateSl;
+                pos.trailingStopActive = true;
+                protectionEvents.push({
+                  asset: pos.asset,
+                  message: `Trailing stop ratcheted on SHORT ${pos.asset}: SL → $${candidateSl.toFixed(2)} (low $${(pos.lowestPriceSeen ?? pos.markPrice).toFixed(2)}).`,
+                  data: { positionId: pos.id, stopLossPrice: candidateSl, lowestPriceSeen: pos.lowestPriceSeen },
+                });
+              }
+            }
+          }
+
+          // 3) Partial profit taking (default 50% at 1.2R, preserving >= $25 remaining collateral)
+          const partialR = s.config.risk.partialTakeProfitR ?? 1.2;
+          const partialFrac = Math.min(0.75, Math.max(0.2, s.config.risk.partialTakeProfitFraction ?? 0.5));
+          if (
+            s.config.risk.partialTakeProfitEnabled !== false &&
+            !pos.partialTpTaken &&
+            initialRiskDist > 0 &&
+            rMultiple >= partialR &&
+            pos.collateralUsd * (1 - partialFrac) >= 25
+          ) {
+            pos.partialTpTaken = true;
+            toPartialClose.push({
+              positionId: pos.id,
+              fraction: partialFrac,
+              price: pos.markPrice,
+              reason: 'PARTIAL_TAKE_PROFIT',
+            });
+          }
+
+          // Check emergency kill switch, liquidation, TP, SL (including trailing/BE stops)
           if (s.config.killSwitchActive) {
             toClose.push({
               positionId: pos.id,
@@ -175,10 +711,15 @@ export class AutopilotWorker {
             (pos.side === 'LONG' && pos.markPrice <= pos.stopLossPrice) ||
             (pos.side === 'SHORT' && pos.markPrice >= pos.stopLossPrice)
           ) {
+            const stopReason = pos.trailingStopActive
+              ? 'TRAILING_STOP_HIT'
+              : pos.breakEvenActivated
+              ? 'BREAK_EVEN_STOP_HIT'
+              : 'STOP_LOSS_HIT';
             toClose.push({
               positionId: pos.id,
               price: pos.markPrice,
-              reason: 'STOP_LOSS_HIT',
+              reason: stopReason,
             });
           } else if (
             (pos.side === 'LONG' && pos.markPrice >= pos.takeProfitPrice) ||
@@ -212,6 +753,23 @@ export class AutopilotWorker {
             )
           : 0;
     });
+
+    for (const ev of protectionEvents) {
+      this.store.appendAudit({
+        category: 'RISK_INTERVENTION',
+        severity: 'INFO',
+        asset: ev.asset,
+        message: ev.message,
+        data: ev.data,
+      });
+    }
+
+    const closingIds = new Set(toClose.map((c) => c.positionId));
+    for (const item of toPartialClose) {
+      if (!closingIds.has(item.positionId)) {
+        this.partialClosePosition(item.positionId, item.fraction, item.price, item.reason);
+      }
+    }
 
     for (const item of toClose) {
       this.closePosition(item.positionId, item.price, item.reason);
@@ -354,6 +912,13 @@ export class AutopilotWorker {
       '11111111111111111111111111111111';
     const positionPda = await derivePositionPda(walletPubkey, params.asset, params.side);
 
+    const resolvedStopLoss =
+      riskResult.stopLossPrice ??
+      (params.side === 'LONG' ? quote.entryPrice * 0.975 : quote.entryPrice * 1.025);
+    const resolvedTakeProfit =
+      riskResult.takeProfitPrice ??
+      (params.side === 'LONG' ? quote.entryPrice * 1.045 : quote.entryPrice * 0.955);
+
     const pos: Position = {
       id: `pos-${crypto.randomBytes(4).toString('hex')}`,
       idempotencyKey,
@@ -369,8 +934,14 @@ export class AutopilotWorker {
       liquidationPrice:
         riskResult.liquidationPrice ??
         calculateLiquidationPrice(quote.entryPrice, quote.leverage, params.side),
-      stopLossPrice: riskResult.stopLossPrice ?? quote.entryPrice * 0.975,
-      takeProfitPrice: riskResult.takeProfitPrice ?? quote.entryPrice * 1.045,
+      stopLossPrice: resolvedStopLoss,
+      takeProfitPrice: resolvedTakeProfit,
+      initialStopLossPrice: resolvedStopLoss,
+      highestPriceSeen: Math.max(quote.entryPrice, market.price),
+      lowestPriceSeen: Math.min(quote.entryPrice, market.price),
+      breakEvenActivated: false,
+      trailingStopActive: false,
+      partialTpTaken: false,
       openFeeUsd: quote.openFeeUsd,
       accumulatedBorrowFeeUsd: 0,
       unrealizedPnlUsd: Number((-quote.openFeeUsd).toFixed(2)),
@@ -427,6 +998,9 @@ export class AutopilotWorker {
         updatedAt: Date.now(),
       });
       s.positionRequests = reqList.slice(0, 200);
+      if (s.automationSession && s.automationSession.status === 'ACTIVE') {
+        s.automationSession.tradeCount += 1;
+      }
       s.worker.lifecycleState = 'POSITION_MONITORING';
     });
 
@@ -592,6 +1166,21 @@ export class AutopilotWorker {
         updatedAt: now,
       });
       s.positionRequests = reqList.slice(0, 200);
+      const latestCandleTs =
+        snap && snap.candles.length > 0 ? snap.candles[snap.candles.length - 1].timestamp : now;
+      s.lastClosedByAsset = {
+        ...(s.lastClosedByAsset ?? {}),
+        [target.asset]: {
+          closedAt: now,
+          decisionId: target.decisionId,
+          candleTs: latestCandleTs,
+        },
+      };
+      if (s.automationSession) {
+        s.automationSession.sessionPnlUsd = Number(
+          (s.automationSession.sessionPnlUsd + netRealizedPnl).toFixed(2)
+        );
+      }
       s.worker.lifecycleState = 'COOLDOWN';
     });
 
@@ -822,6 +1411,11 @@ export class AutopilotWorker {
       s.config.killSwitchActive = true;
       s.config.killSwitchReason = reason;
       s.config.status = 'STOPPED';
+      if (s.automationSession && s.automationSession.status === 'ACTIVE') {
+        s.automationSession.status = 'STOPPED';
+        s.automationSession.openEntriesBlockedAt = Date.now();
+        s.automationSession.stoppedAt = Date.now();
+      }
     });
     this.store.appendAudit({
       category: 'RISK_INTERVENTION',
@@ -883,6 +1477,28 @@ export class AutopilotWorker {
     return decision;
   }
 
+  /** Verifies that an automated re-entry has a genuinely new independent signal after prior close */
+  canReenterAfterClose(asset: AssetSymbol, decision: AIDecision): { allowed: boolean; reason?: string } {
+    const lastClosed = this.store.getState().lastClosedByAsset?.[asset];
+    if (!lastClosed) return { allowed: true };
+    if (decision.id === lastClosed.decisionId || decision.timestamp <= lastClosed.closedAt) {
+      return {
+        allowed: false,
+        reason: `Re-entry blocked for ${asset}: awaiting a new independent signal created after prior close (${new Date(lastClosed.closedAt).toISOString()}).`,
+      };
+    }
+    const snap = this.market.getSnapshot(asset);
+    const latestCandleTs =
+      snap && snap.candles.length > 0 ? snap.candles[snap.candles.length - 1].timestamp : 0;
+    if (latestCandleTs > 0 && lastClosed.candleTs > 0 && latestCandleTs <= lastClosed.candleTs) {
+      return {
+        allowed: false,
+        reason: `Re-entry blocked for ${asset}: current market bar (${latestCandleTs}) has not advanced past closed-position bar (${lastClosed.candleTs}); will not reopen blindly.`,
+      };
+    }
+    return { allowed: true };
+  }
+
   async runTick(opts: { analyzeAi?: boolean } = {}) {
     if (this.tickInFlight) return;
     this.tickInFlight = true;
@@ -890,15 +1506,27 @@ export class AutopilotWorker {
       this.market.setMaxStaleMs(this.store.getState().config.risk.maxPriceStaleMs);
       const snapshots = await this.market.refreshAll();
       this.updateMarkPricesAndCheckExits(snapshots);
+      const stream = this.market.getStreamHealth();
 
       this.store.mutate((s) => {
         s.worker.tickCount += 1;
         s.worker.lastHeartbeatAt = Date.now();
         s.worker.lastError = null;
+        s.worker.consecutiveErrors = 0;
+        s.worker.backoffMs = 0;
+        s.worker.schedulerHealthy = true;
+        s.worker.marketTransport = stream.transport;
+        s.worker.wsConnected = stream.wsConnected;
       });
 
+      this.enforceSessionExpiration();
       const currentState = this.store.getState();
       const activeNet = currentState.activeNetwork ?? currentState.config.requestedMode;
+      const autoSession = currentState.automationSession ?? null;
+      const entriesAllowedBySession =
+        !autoSession ||
+        (autoSession.status === 'ACTIVE' && Date.now() < autoSession.expiresAt);
+
       if (
         opts.analyzeAi &&
         activeNet === 'PAPER' &&
@@ -919,9 +1547,20 @@ export class AutopilotWorker {
             this.closePosition(openPos.id, undefined, 'AI_TREND_REVERSAL_EXIT');
           } else if (
             !openPos &&
+            entriesAllowedBySession &&
             (decision.action === 'LONG' || decision.action === 'SHORT') &&
             decision.riskApproved
           ) {
+            const reentry = this.canReenterAfterClose(asset, decision);
+            if (!reentry.allowed) {
+              this.store.appendAudit({
+                category: 'TRADE_REJECTED',
+                severity: 'INFO',
+                asset,
+                message: reentry.reason ?? `Re-entry blocked for ${asset}: waiting for fresh independent signal.`,
+              });
+              continue;
+            }
             if (currentState.config.risk.requireSmartMoneyConfirmation) {
               const smCheck = this.smartMoney?.evaluateConfirmation(asset, decision.action);
               if (!smCheck?.confirmed) {
@@ -951,6 +1590,10 @@ export class AutopilotWorker {
       this.broadcast('tick');
     } catch (err) {
       this.store.mutate((s) => {
+        const nextErrs = (s.worker.consecutiveErrors ?? 0) + 1;
+        s.worker.consecutiveErrors = nextErrs;
+        s.worker.backoffMs = Math.min(60_000, 2_000 * Math.pow(2, nextErrs - 1));
+        s.worker.schedulerHealthy = nextErrs < 4;
         s.worker.lastError = err instanceof Error ? err.message : 'Worker tick failure';
         s.worker.lastHeartbeatAt = Date.now();
       });

@@ -255,13 +255,16 @@ export function validateEnvironment(): EnvValidationReport {
   const devnetWalletConfigured = isNonPlaceholder(process.env.DEVNET_SIGNER_PUBKEY);
   const kmsKeyRefConfigured = isNonPlaceholder(process.env.ENCRYPTED_SIGNER_KEYREF);
 
+  const databaseUrlRaw = (process.env.DATABASE_URL ?? '').trim();
+  const databaseUrlValid = /^postgres(ql)?:\/\//i.test(databaseUrlRaw);
+  const databaseUrlInvalid = Boolean(databaseUrlRaw) && !databaseUrlValid;
   const sqlHostSet = isNonPlaceholder(process.env.SQL_HOST);
   const sqlUserSet = isNonPlaceholder(process.env.SQL_USER);
   const sqlPassSet = isNonPlaceholder(process.env.SQL_PASSWORD);
   const sqlDbSet = isNonPlaceholder(process.env.SQL_DB_NAME);
   const sqlSetCount = [sqlHostSet, sqlUserSet, sqlPassSet, sqlDbSet].filter(Boolean).length;
-  const postgresConfigured = sqlSetCount === 4;
-  const postgresPartialConfig = sqlSetCount > 0 && sqlSetCount < 4;
+  const postgresConfigured = databaseUrlValid || sqlSetCount === 4;
+  const postgresPartialConfig = databaseUrlInvalid || (!databaseUrlValid && sqlSetCount > 0 && sqlSetCount < 4);
 
   const portParsed = parseSqlPort(process.env.SQL_PORT);
   const sslParsed = parseSqlSsl(process.env.SQL_SSL);
@@ -392,20 +395,36 @@ export function validateEnvironment(): EnvValidationReport {
       status: kmsKeyRefConfigured ? 'CONFIGURED' : 'REQUIRED_FOR_LIVE_MISSING',
       requiredFor: 'Live MAINNET signing only',
       effectiveValueMasked: kmsKeyRefConfigured ? 'Configured (masked)' : null,
-      note: 'Not required for PAPER. Requires AWS KMS, GCP KMS, Vault, or Turnkey URI.',
+      note: 'Not required for PAPER. Optional KMS/HSM URI (AWS KMS, GCP KMS, HashiCorp Vault, or native-vault:*).',
     },
     {
-      key: 'SQL_HOST / USER / PASSWORD / DB_NAME',
+      key: 'WALLET_MASTER_KEY',
+      group: 'SIGNER',
+      status: (process.env.WALLET_MASTER_KEY ?? '').trim().length >= 32 ? 'CONFIGURED' : 'OPTIONAL_UNSET',
+      requiredFor: 'Native AES-256-GCM Smart Wallet Vault on DEVNET/MAINNET (NOT required for PAPER)',
+      effectiveValueMasked: (process.env.WALLET_MASTER_KEY ?? '').trim() ? 'Configured (masked)' : null,
+      note: 'Single 32-byte server encryption key (64-char hex or base64). Never auto-generated; never falls back to plaintext.',
+    },
+    {
+      key: 'DATABASE_URL',
       group: 'DATABASE',
       status: postgresConfigured
         ? 'CONFIGURED'
         : postgresPartialConfig
         ? 'INVALID'
         : 'OPTIONAL_UNSET',
-      requiredFor: 'Optional for PAPER (JSON WAL used); required for Postgres production',
-      effectiveValueMasked: postgresConfigured ? 'All 4 set' : postgresPartialConfig ? `Partial (${sqlSetCount}/4)` : 'JSON_WAL fallback',
+      requiredFor: 'Optional for PAPER (JSON WAL used); required for PostgreSQL production',
+      effectiveValueMasked: databaseUrlValid
+        ? 'DATABASE_URL configured (masked)'
+        : postgresConfigured
+        ? 'SQL_* configured (4/4)'
+        : postgresPartialConfig
+        ? databaseUrlInvalid
+          ? 'Invalid DATABASE_URL scheme'
+          : `Partial SQL_* (${sqlSetCount}/4)`
+        : 'JSON_WAL fallback',
       note: postgresPartialConfig
-        ? 'Incomplete SQL_* values detected. Set all 4 or leave all unset.'
+        ? 'Provide a valid postgres:// DATABASE_URL or leave unset to use atomic JSON WAL.'
         : 'Not required for PAPER mode; atomic JSON WAL handles persistence cleanly.',
     },
     {

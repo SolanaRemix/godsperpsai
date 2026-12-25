@@ -50,6 +50,7 @@ export interface SmartMoneySignal {
   asset: AssetSymbol;
   side: TradeSide | 'NEUTRAL';
   confidence: number; // 0..100 (advisory only; NEVER overrides deterministic risk controls)
+  directionalAgreementPct?: number; // 0..100 share of eligible votes agreeing on side
   supportingWallets: number;
   source: 'JUPITER_VERIFIED_POSITIONS';
   freshnessMs: number;
@@ -641,11 +642,14 @@ export class JupiterSmartMoneyProvider implements SmartMoneyProvider {
         const total = v.LONG + v.SHORT;
         const side: TradeSide | 'NEUTRAL' =
           v.LONG > v.SHORT ? 'LONG' : v.SHORT > v.LONG ? 'SHORT' : 'NEUTRAL';
+        const agreementPct =
+          total > 0 ? Math.round((Math.max(v.LONG, v.SHORT) / total) * 100) : 0;
         return {
           asset,
           side,
           confidence:
             total > 0 ? Math.min(90, Math.round((Math.max(v.LONG, v.SHORT) / total) * 80)) : 0,
+          directionalAgreementPct: agreementPct,
           supportingWallets: total,
           source: 'JUPITER_VERIFIED_POSITIONS',
           freshnessMs: 0,

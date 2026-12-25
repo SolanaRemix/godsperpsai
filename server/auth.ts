@@ -2,16 +2,25 @@ import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { getSessionSecret } from './env.ts';
 import { DurableStore } from './store.ts';
-import { AuthStatusPublic, AuthUserPublic, AuthUserRecord, UserRole } from './types.ts';
+import {
+  AuthStatusPublic,
+  AuthUserPublic,
+  AuthUserRecord,
+  DEFAULT_OWNER_EMAIL,
+  UserRole,
+} from './types.ts';
 
 const ROLE_RANK: Record<UserRole, number> = {
   READ_ONLY: 1,
+  USER: 1,
   OPERATOR: 2,
   ADMIN: 3,
   OWNER: 4,
 };
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const PASSWORD_RESET_TTL_MS = 15 * 60 * 1000;
+const EMAIL_VERIFY_TTL_MS = 15 * 60 * 1000;
 
 interface TokenPayload {
   sub: string;
@@ -19,6 +28,101 @@ interface TokenPayload {
   role: UserRole;
   exp: number;
   src: 'ENV' | 'DB_CLAIMED';
+  tv?: number;
+}
+
+// Sliding-window in-memory rate limiter for authentication endpoints
+const authRateBuckets = new Map<string, number[]>();
+
+export function checkAuthRateLimit(
+  key: string,
+  maxAttempts = 20,
+  windowMs = 5 * 60 * 1000,
+  now = Date.now()
+): { allowed: boolean; remaining: number; retryAfterSec: number } {
+  const cutoff = now - windowMs;
+  const history = (authRateBuckets.get(key) ?? []).filter((ts) => ts > cutoff);
+  if (history.length >= maxAttempts) {
+    const oldest = history[0] ?? now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    authRateBuckets.set(key, history);
+    return { allowed: false, remaining: 0, retryAfterSec };
+  }
+  history.push(now);
+  authRateBuckets.set(key, history);
+  return { allowed: true, remaining: Math.max(0, maxAttempts - history.length), retryAfterSec: 0 };
+}
+
+export function resetAuthRateLimiter(): void {
+  authRateBuckets.clear();
+}
+
+export function authRateLimitMiddleware(
+  bucketPrefix: string,
+  maxAttempts = 20,
+  windowMs = 5 * 60 * 1000
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const key = `${bucketPrefix}:${ip}`;
+    const result = checkAuthRateLimit(key, maxAttempts, windowMs);
+    if (!result.allowed) {
+      res.setHeader('Retry-After', String(result.retryAfterSec));
+      res.status(429).json({
+        error: `Too many authentication attempts. Try again in ${result.retryAfterSec}s.`,
+        code: 'RATE_LIMITED',
+        retryAfterSec: result.retryAfterSec,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+const WEAK_PASSWORDS = new Set([
+  'password',
+  'password123',
+  '12345678',
+  '123456789',
+  '1234567890',
+  'qwerty123',
+  'admin123',
+  'letmein123',
+  'changeme',
+  'godsperps',
+]);
+
+export function validatePasswordStrength(
+  password: string,
+  requireStrongComplexity = false
+): { ok: boolean; error?: string } {
+  if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+    return { ok: false, error: 'Password must be between 8 and 128 characters.' };
+  }
+  if (WEAK_PASSWORDS.has(password.trim().toLowerCase())) {
+    return { ok: false, error: 'Password is too common. Choose a stronger unique password.' };
+  }
+  if (/^(.)\1+$/.test(password)) {
+    return { ok: false, error: 'Password cannot consist of a single repeated character.' };
+  }
+  if (requireStrongComplexity) {
+    const hasUpper = /[A-Z]/.test(password);
+    const hasLower = /[a-z]/.test(password);
+    const hasDigit = /\d/.test(password);
+    const hasSymbol = /[^A-Za-z0-9]/.test(password);
+    if (!hasUpper || !hasLower || !hasDigit || !hasSymbol || password.length < 10) {
+      return {
+        ok: false,
+        error:
+          'Strong password required: at least 10 characters including uppercase, lowercase, number, and symbol.',
+      };
+    }
+  }
+  return { ok: true };
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
 export function hashPassword(password: string, salt?: string): { hash: string; salt: string } {
@@ -39,6 +143,10 @@ function timingSafeStringEqual(a: string, b: string): boolean {
   const bb = Buffer.from(b, 'utf8');
   if (ab.length !== bb.length) return false;
   return crypto.timingSafeEqual(ab, bb);
+}
+
+function isValidEmail(val: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(val);
 }
 
 function signToken(payload: TokenPayload): string {
@@ -82,6 +190,21 @@ export function getEnvOwnerPasscode(): string {
   return (process.env.GODS_OWNER_PASSCODE ?? '').trim();
 }
 
+function toPublicUser(u: AuthUserRecord): AuthUserPublic {
+  return {
+    id: u.id,
+    username: u.username,
+    email: u.email ?? (isValidEmail(u.username) ? u.username : null),
+    emailVerified: Boolean(u.emailVerified),
+    passwordChangedAt: u.passwordChangedAt ?? null,
+    role: u.role,
+    createdAt: u.createdAt,
+    lastLoginAt: u.lastLoginAt,
+    active: u.active,
+    source: 'DB_CLAIMED',
+  };
+}
+
 export class AuthService {
   private store: DurableStore;
 
@@ -91,6 +214,15 @@ export class AuthService {
 
   private getUsers(): AuthUserRecord[] {
     return this.store.getState().authUsers ?? [];
+  }
+
+  private findUserByIdentifier(identifier: string): AuthUserRecord | undefined {
+    const clean = identifier.trim().toLowerCase();
+    return this.getUsers().find(
+      (u) =>
+        u.active &&
+        (u.username.toLowerCase() === clean || (u.email && u.email.toLowerCase() === clean))
+    );
   }
 
   isSetupRequired(): boolean {
@@ -105,11 +237,16 @@ export class AuthService {
       setupRequired: this.isSetupRequired(),
       envOwnerConfigured: Boolean(getEnvOwnerPasscode()),
       enforcementActive: true,
+      defaultOwnerEmail: DEFAULT_OWNER_EMAIL,
     };
   }
 
+  /**
+   * First-run Owner bootstrap (defaults to gxqstudio@gmail.com).
+   * Never hardcodes a password; requires a fresh strong password at setup time and locks permanently once claimed.
+   */
   claimInitialOwner(
-    username: string,
+    usernameOrEmail: string,
     password: string
   ): { ok: boolean; status: number; token?: string; user?: AuthUserPublic; error?: string } {
     if (getEnvOwnerPasscode()) {
@@ -126,19 +263,29 @@ export class AuthService {
         error: 'Owner account has already been claimed. Sign in with existing credentials.',
       };
     }
-    const cleanUser = username.trim().toLowerCase();
-    if (!/^[a-z0-9._@-]{3,64}$/.test(cleanUser)) {
-      return { ok: false, status: 400, error: 'Username must be 3–64 characters (letters, numbers, . _ @ -).' };
+    const cleanInput = (usernameOrEmail || DEFAULT_OWNER_EMAIL).trim().toLowerCase();
+    if (!/^[a-z0-9._@-]{3,80}$/.test(cleanInput)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Owner email or username must be 3–80 valid characters.',
+      };
     }
-    if (password.length < 8 || password.length > 128) {
-      return { ok: false, status: 400, error: 'Password must be at least 8 characters.' };
+    const pwCheck = validatePasswordStrength(password, true);
+    if (!pwCheck.ok) {
+      return { ok: false, status: 400, error: pwCheck.error };
     }
 
+    const email = isValidEmail(cleanInput) ? cleanInput : DEFAULT_OWNER_EMAIL;
     const { hash, salt } = hashPassword(password);
     const now = Date.now();
     const record: AuthUserRecord = {
       id: `usr-${crypto.randomBytes(4).toString('hex')}`,
-      username: cleanUser,
+      username: cleanInput,
+      email,
+      emailVerified: true,
+      tokenVersion: 1,
+      passwordChangedAt: now,
       role: 'OWNER',
       passwordHash: hash,
       passwordSalt: salt,
@@ -154,42 +301,44 @@ export class AuthService {
     this.store.appendAudit({
       category: 'AUTH',
       severity: 'INFO',
-      message: `Initial OWNER account claimed (${cleanUser}). Setup endpoint is now locked.`,
+      message: `Initial OWNER account claimed (${cleanInput} / ${email}). Setup endpoint is now locked.`,
     });
 
-    const pub: AuthUserPublic = {
-      id: record.id,
-      username: record.username,
-      role: record.role,
-      createdAt: record.createdAt,
-      lastLoginAt: record.lastLoginAt,
-      active: true,
-      source: 'DB_CLAIMED',
-    };
+    const pub = toPublicUser(record);
     const token = signToken({
       sub: pub.id,
       username: pub.username,
       role: pub.role,
       exp: now + SESSION_TTL_MS,
       src: 'DB_CLAIMED',
+      tv: 1,
     });
     return { ok: true, status: 201, token, user: pub };
   }
 
   login(
-    username: string,
+    identifier: string,
     password: string
   ): { ok: boolean; status: number; token?: string; user?: AuthUserPublic; error?: string } {
-    const cleanUser = username.trim().toLowerCase();
+    const cleanUser = identifier.trim().toLowerCase();
     const envPass = getEnvOwnerPasscode();
     const now = Date.now();
 
     // Env passcode always overrides any claimed fallback hash for OWNER sign-in
-    if (envPass && (cleanUser === 'owner' || cleanUser === (process.env.GODS_OWNER_USERNAME ?? 'owner').toLowerCase())) {
+    const envOwnerUsername = (process.env.GODS_OWNER_USERNAME ?? 'owner').trim().toLowerCase();
+    if (
+      envPass &&
+      (cleanUser === 'owner' ||
+        cleanUser === envOwnerUsername ||
+        cleanUser === DEFAULT_OWNER_EMAIL)
+    ) {
       if (timingSafeStringEqual(password, envPass)) {
         const pub: AuthUserPublic = {
           id: 'env-owner',
           username: cleanUser,
+          email: DEFAULT_OWNER_EMAIL,
+          emailVerified: true,
+          passwordChangedAt: null,
           role: 'OWNER',
           createdAt: now,
           lastLoginAt: now,
@@ -202,6 +351,7 @@ export class AuthService {
           role: 'OWNER',
           exp: now + SESSION_TTL_MS,
           src: 'ENV',
+          tv: 1,
         });
         this.store.appendAudit({
           category: 'AUTH',
@@ -212,36 +362,33 @@ export class AuthService {
       }
     }
 
-    const user = this.getUsers().find((u) => u.username === cleanUser && u.active);
+    const user = this.findUserByIdentifier(cleanUser);
     if (!user || !verifyPassword(password, user.passwordHash, user.passwordSalt)) {
       this.store.appendAudit({
         category: 'AUTH',
         severity: 'WARN',
-        message: `Failed sign-in attempt for user "${cleanUser.slice(0, 32)}".`,
+        message: `Failed sign-in attempt for user "${cleanUser.slice(0, 40)}".`,
       });
-      return { ok: false, status: 401, error: 'Invalid username or password.' };
+      return { ok: false, status: 401, error: 'Invalid credentials.' };
     }
 
+    const tokenVersion = user.tokenVersion ?? 1;
     this.store.mutate((s) => {
       const target = (s.authUsers ?? []).find((u) => u.id === user.id);
-      if (target) target.lastLoginAt = now;
+      if (target) {
+        target.lastLoginAt = now;
+        if (!target.tokenVersion) target.tokenVersion = 1;
+      }
     });
 
-    const pub: AuthUserPublic = {
-      id: user.id,
-      username: user.username,
-      role: user.role,
-      createdAt: user.createdAt,
-      lastLoginAt: now,
-      active: user.active,
-      source: 'DB_CLAIMED',
-    };
+    const pub = toPublicUser({ ...user, lastLoginAt: now });
     const token = signToken({
       sub: pub.id,
       username: pub.username,
       role: pub.role,
       exp: now + SESSION_TTL_MS,
       src: 'DB_CLAIMED',
+      tv: tokenVersion,
     });
     this.store.appendAudit({
       category: 'AUTH',
@@ -249,6 +396,386 @@ export class AuthService {
       message: `User "${pub.username}" (${pub.role}) signed in.`,
     });
     return { ok: true, status: 200, token, user: pub };
+  }
+
+  /**
+   * Public self-service registration for individual multi-user Smart Wallet accounts.
+   * Always assigns the non-privileged 'USER' role (never elevates to OPERATOR/ADMIN/OWNER).
+   */
+  registerUser(
+    username: string,
+    password: string,
+    emailInput?: string
+  ): { ok: boolean; status: number; token?: string; user?: AuthUserPublic; error?: string } {
+    const cleanUser = username.trim().toLowerCase();
+    if (!/^[a-z0-9._@-]{3,80}$/.test(cleanUser)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Username must be 3–80 characters (letters, numbers, . _ @ -).',
+      };
+    }
+    const cleanEmail = (emailInput ?? (isValidEmail(cleanUser) ? cleanUser : '')).trim().toLowerCase();
+    if (cleanEmail && !isValidEmail(cleanEmail)) {
+      return { ok: false, status: 400, error: 'Provide a valid email address.' };
+    }
+
+    const reservedOwner = (process.env.GODS_OWNER_USERNAME ?? 'owner').trim().toLowerCase();
+    if (
+      cleanUser === 'owner' ||
+      cleanUser === reservedOwner ||
+      cleanUser === DEFAULT_OWNER_EMAIL ||
+      cleanEmail === DEFAULT_OWNER_EMAIL
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'This username/email is reserved for the system owner.',
+      };
+    }
+
+    const pwCheck = validatePasswordStrength(password, true);
+    if (!pwCheck.ok) {
+      return { ok: false, status: 400, error: pwCheck.error };
+    }
+
+    if (
+      this.getUsers().some(
+        (u) =>
+          u.username.toLowerCase() === cleanUser ||
+          (cleanEmail && u.email && u.email.toLowerCase() === cleanEmail)
+      )
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'Account with that username or email already exists.',
+      };
+    }
+
+    const { hash, salt } = hashPassword(password);
+    const now = Date.now();
+    const rec: AuthUserRecord = {
+      id: `usr-${crypto.randomBytes(6).toString('hex')}`,
+      username: cleanUser,
+      email: cleanEmail || null,
+      emailVerified: false,
+      tokenVersion: 1,
+      passwordChangedAt: now,
+      role: 'USER',
+      passwordHash: hash,
+      passwordSalt: salt,
+      createdAt: now,
+      lastLoginAt: now,
+      active: true,
+    };
+    this.store.mutate((s) => {
+      const list = s.authUsers ?? [];
+      list.push(rec);
+      s.authUsers = list;
+    });
+    this.store.appendAudit({
+      category: 'AUTH',
+      severity: 'INFO',
+      message: `New multi-user account registered: "${cleanUser}" (role: USER).`,
+    });
+
+    const pub = toPublicUser(rec);
+    const token = signToken({
+      sub: pub.id,
+      username: pub.username,
+      role: 'USER',
+      exp: now + SESSION_TTL_MS,
+      src: 'DB_CLAIMED',
+      tv: 1,
+    });
+    return { ok: true, status: 201, token, user: pub };
+  }
+
+  /**
+   * Authenticated password change from Account Security.
+   * Verifies current password, enforces strong new password, updates scrypt hash,
+   * and increments tokenVersion to revoke all previously issued tokens.
+   */
+  changePassword(
+    actor: AuthUserPublic,
+    currentPassword: string,
+    newPassword: string
+  ): { ok: boolean; status: number; token?: string; user?: AuthUserPublic; error?: string } {
+    if (actor.source === 'ENV') {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Environment-configured OWNER password must be rotated via server environment variables.',
+      };
+    }
+    const existing = this.getUsers().find((u) => u.id === actor.id && u.active);
+    if (!existing) {
+      return { ok: false, status: 404, error: 'Account record not found.' };
+    }
+    if (!verifyPassword(currentPassword, existing.passwordHash, existing.passwordSalt)) {
+      this.store.appendAudit({
+        category: 'AUTH',
+        severity: 'WARN',
+        message: `Rejected password change for "${actor.username}": current password mismatch.`,
+      });
+      return { ok: false, status: 401, error: 'Current password is incorrect.' };
+    }
+    if (currentPassword === newPassword) {
+      return { ok: false, status: 400, error: 'New password must be different from current password.' };
+    }
+    const pwCheck = validatePasswordStrength(newPassword, true);
+    if (!pwCheck.ok) {
+      return { ok: false, status: 400, error: pwCheck.error };
+    }
+
+    const { hash, salt } = hashPassword(newPassword);
+    const now = Date.now();
+    const nextTokenVersion = (existing.tokenVersion ?? 1) + 1;
+    let updatedRec: AuthUserRecord | null = null;
+    this.store.mutate((s) => {
+      const target = (s.authUsers ?? []).find((u) => u.id === existing.id);
+      if (!target) return;
+      target.passwordHash = hash;
+      target.passwordSalt = salt;
+      target.tokenVersion = nextTokenVersion;
+      target.passwordChangedAt = now;
+      target.passwordResetTokenHash = null;
+      target.passwordResetExpiresAt = null;
+      updatedRec = { ...target };
+    });
+
+    this.store.appendAudit({
+      category: 'AUTH',
+      severity: 'INFO',
+      message: `Password changed for "${actor.username}". All previous sessions revoked (tokenVersion=${nextTokenVersion}).`,
+    });
+
+    const pub = toPublicUser(updatedRec ?? existing);
+    const freshToken = signToken({
+      sub: pub.id,
+      username: pub.username,
+      role: pub.role,
+      exp: now + SESSION_TTL_MS,
+      src: 'DB_CLAIMED',
+      tv: nextTokenVersion,
+    });
+    return { ok: true, status: 200, token: freshToken, user: pub };
+  }
+
+  /**
+   * Immediately revokes all active Bearer session tokens for the authenticated user
+   * by incrementing their server-side tokenVersion.
+   */
+  revokeAllSessions(actor: AuthUserPublic): {
+    ok: boolean;
+    status: number;
+    tokenVersion?: number;
+    error?: string;
+  } {
+    if (actor.source === 'ENV') {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Rotate SESSION_SECRET on the server to revoke environment-owner sessions.',
+      };
+    }
+    const existing = this.getUsers().find((u) => u.id === actor.id && u.active);
+    if (!existing) {
+      return { ok: false, status: 404, error: 'Account record not found.' };
+    }
+    const nextTokenVersion = (existing.tokenVersion ?? 1) + 1;
+    this.store.mutate((s) => {
+      const target = (s.authUsers ?? []).find((u) => u.id === existing.id);
+      if (target) target.tokenVersion = nextTokenVersion;
+    });
+    this.store.appendAudit({
+      category: 'AUTH',
+      severity: 'WARN',
+      message: `All active sessions revoked for "${actor.username}" (tokenVersion=${nextTokenVersion}).`,
+    });
+    return { ok: true, status: 200, tokenVersion: nextTokenVersion };
+  }
+
+  /**
+   * Requests a time-bounded single-use password reset token (stored ONLY as SHA-256 hash).
+   * In non-production mode without SMTP configured, returns a local-dev reset token directly
+   * so self-hosted/PAPER users can test password recovery end-to-end.
+   */
+  requestPasswordReset(identifier: string): {
+    ok: boolean;
+    status: number;
+    expiresAt?: number;
+    deliveryMode?: 'LOCAL_DEV_PREVIEW' | 'SMTP_REQUIRED';
+    devResetToken?: string;
+    message: string;
+  } {
+    const clean = identifier.trim().toLowerCase();
+    const user = this.findUserByIdentifier(clean);
+    const now = Date.now();
+    const expiresAt = now + PASSWORD_RESET_TTL_MS;
+
+    if (!user) {
+      // Constant-shape response avoids username enumeration in production
+      return {
+        ok: true,
+        status: 200,
+        expiresAt,
+        deliveryMode: process.env.NODE_ENV === 'production' ? 'SMTP_REQUIRED' : 'LOCAL_DEV_PREVIEW',
+        message: 'If an account matches that username or email, a password reset token has been issued.',
+      };
+    }
+
+    const rawToken = crypto.randomBytes(16).toString('hex');
+    const tokenHash = sha256Hex(rawToken);
+    this.store.mutate((s) => {
+      const target = (s.authUsers ?? []).find((u) => u.id === user.id);
+      if (!target) return;
+      target.passwordResetTokenHash = tokenHash;
+      target.passwordResetExpiresAt = expiresAt;
+    });
+    this.store.appendAudit({
+      category: 'AUTH',
+      severity: 'WARN',
+      message: `Password reset requested for "${user.username}" (expires in 15m).`,
+    });
+
+    const isProd = process.env.NODE_ENV === 'production';
+    return {
+      ok: true,
+      status: 200,
+      expiresAt,
+      deliveryMode: isProd ? 'SMTP_REQUIRED' : 'LOCAL_DEV_PREVIEW',
+      ...(isProd ? {} : { devResetToken: rawToken }),
+      message: isProd
+        ? 'Password reset token generated. Deliver via configured transactional email service.'
+        : 'Password reset token generated (local/PAPER preview mode — never logged or stored in plaintext).',
+    };
+  }
+
+  confirmPasswordReset(
+    identifier: string,
+    resetToken: string,
+    newPassword: string
+  ): { ok: boolean; status: number; error?: string } {
+    const user = this.findUserByIdentifier(identifier);
+    if (!user || !user.passwordResetTokenHash || !user.passwordResetExpiresAt) {
+      return { ok: false, status: 400, error: 'Invalid or expired password reset token.' };
+    }
+    const now = Date.now();
+    if (now > user.passwordResetExpiresAt) {
+      return { ok: false, status: 400, error: 'Password reset token has expired. Request a new one.' };
+    }
+    const providedHash = sha256Hex(resetToken.trim());
+    if (!timingSafeStringEqual(providedHash, user.passwordResetTokenHash)) {
+      this.store.appendAudit({
+        category: 'AUTH',
+        severity: 'WARN',
+        message: `Invalid password reset token submitted for "${user.username}".`,
+      });
+      return { ok: false, status: 401, error: 'Invalid or expired password reset token.' };
+    }
+    const pwCheck = validatePasswordStrength(newPassword, true);
+    if (!pwCheck.ok) {
+      return { ok: false, status: 400, error: pwCheck.error };
+    }
+
+    const { hash, salt } = hashPassword(newPassword);
+    const nextTokenVersion = (user.tokenVersion ?? 1) + 1;
+    this.store.mutate((s) => {
+      const target = (s.authUsers ?? []).find((u) => u.id === user.id);
+      if (!target) return;
+      target.passwordHash = hash;
+      target.passwordSalt = salt;
+      target.tokenVersion = nextTokenVersion;
+      target.passwordChangedAt = now;
+      target.passwordResetTokenHash = null;
+      target.passwordResetExpiresAt = null;
+    });
+    this.store.appendAudit({
+      category: 'AUTH',
+      severity: 'INFO',
+      message: `Password reset completed for "${user.username}". All prior sessions revoked.`,
+    });
+    return { ok: true, status: 200 };
+  }
+
+  requestEmailVerification(
+    actor: AuthUserPublic,
+    emailInput?: string
+  ): {
+    ok: boolean;
+    status: number;
+    email?: string;
+    expiresAt?: number;
+    deliveryMode?: 'LOCAL_DEV_PREVIEW' | 'SMTP_REQUIRED';
+    devVerificationCode?: string;
+    error?: string;
+  } {
+    if (actor.source === 'ENV') {
+      return { ok: true, status: 200, email: DEFAULT_OWNER_EMAIL };
+    }
+    const user = this.getUsers().find((u) => u.id === actor.id && u.active);
+    if (!user) return { ok: false, status: 404, error: 'Account not found.' };
+    const email = (emailInput ?? user.email ?? (isValidEmail(user.username) ? user.username : '')).trim().toLowerCase();
+    if (!email || !isValidEmail(email)) {
+      return { ok: false, status: 400, error: 'Provide a valid email address to verify.' };
+    }
+    const code = String(crypto.randomInt(100000, 999999));
+    const codeHash = sha256Hex(code);
+    const expiresAt = Date.now() + EMAIL_VERIFY_TTL_MS;
+    this.store.mutate((s) => {
+      const target = (s.authUsers ?? []).find((u) => u.id === user.id);
+      if (!target) return;
+      target.email = email;
+      target.emailVerificationCodeHash = codeHash;
+      target.emailVerificationExpiresAt = expiresAt;
+    });
+    this.store.appendAudit({
+      category: 'AUTH',
+      severity: 'INFO',
+      message: `Email verification code issued for "${user.username}" (${email}).`,
+    });
+    const isProd = process.env.NODE_ENV === 'production';
+    return {
+      ok: true,
+      status: 200,
+      email,
+      expiresAt,
+      deliveryMode: isProd ? 'SMTP_REQUIRED' : 'LOCAL_DEV_PREVIEW',
+      ...(isProd ? {} : { devVerificationCode: code }),
+    };
+  }
+
+  verifyEmailCode(
+    actor: AuthUserPublic,
+    code: string
+  ): { ok: boolean; status: number; user?: AuthUserPublic; error?: string } {
+    const user = this.getUsers().find((u) => u.id === actor.id && u.active);
+    if (!user || !user.emailVerificationCodeHash || !user.emailVerificationExpiresAt) {
+      return { ok: false, status: 400, error: 'No active email verification code. Request a new code.' };
+    }
+    if (Date.now() > user.emailVerificationExpiresAt) {
+      return { ok: false, status: 400, error: 'Verification code expired. Request a new code.' };
+    }
+    if (!timingSafeStringEqual(sha256Hex(code.trim()), user.emailVerificationCodeHash)) {
+      return { ok: false, status: 401, error: 'Invalid verification code.' };
+    }
+    let updated: AuthUserRecord = user;
+    this.store.mutate((s) => {
+      const target = (s.authUsers ?? []).find((u) => u.id === user.id);
+      if (!target) return;
+      target.emailVerified = true;
+      target.emailVerificationCodeHash = null;
+      target.emailVerificationExpiresAt = null;
+      updated = { ...target };
+    });
+    this.store.appendAudit({
+      category: 'AUTH',
+      severity: 'INFO',
+      message: `Email verified for "${user.username}" (${updated.email ?? 'n/a'}).`,
+    });
+    return { ok: true, status: 200, user: toPublicUser(updated) };
   }
 
   createUser(
@@ -261,23 +788,29 @@ export class AuthService {
       return { ok: false, status: 403, error: 'Only OWNER may create user accounts.' };
     }
     const cleanUser = username.trim().toLowerCase();
-    if (!/^[a-z0-9._@-]{3,64}$/.test(cleanUser)) {
+    if (!/^[a-z0-9._@-]{3,80}$/.test(cleanUser)) {
       return { ok: false, status: 400, error: 'Invalid username format.' };
     }
-    if (password.length < 8) {
-      return { ok: false, status: 400, error: 'Password must be at least 8 characters.' };
+    const pwCheck = validatePasswordStrength(password, false);
+    if (!pwCheck.ok) {
+      return { ok: false, status: 400, error: pwCheck.error };
     }
-    if (this.getUsers().some((u) => u.username === cleanUser)) {
+    if (this.getUsers().some((u) => u.username.toLowerCase() === cleanUser)) {
       return { ok: false, status: 409, error: 'Username already exists.' };
     }
     const { hash, salt } = hashPassword(password);
+    const now = Date.now();
     const rec: AuthUserRecord = {
       id: `usr-${crypto.randomBytes(4).toString('hex')}`,
       username: cleanUser,
+      email: isValidEmail(cleanUser) ? cleanUser : null,
+      emailVerified: false,
+      tokenVersion: 1,
+      passwordChangedAt: now,
       role,
       passwordHash: hash,
       passwordSalt: salt,
-      createdAt: Date.now(),
+      createdAt: now,
       lastLoginAt: null,
       active: true,
     };
@@ -294,28 +827,27 @@ export class AuthService {
     return {
       ok: true,
       status: 201,
-      user: {
-        id: rec.id,
-        username: rec.username,
-        role: rec.role,
-        createdAt: rec.createdAt,
-        lastLoginAt: null,
-        active: true,
-        source: 'DB_CLAIMED',
-      },
+      user: toPublicUser(rec),
     };
   }
 
   listUsersPublic(): AuthUserPublic[] {
-    return this.getUsers().map((u) => ({
-      id: u.id,
-      username: u.username,
-      role: u.role,
-      createdAt: u.createdAt,
-      lastLoginAt: u.lastLoginAt,
-      active: u.active,
-      source: 'DB_CLAIMED' as const,
-    }));
+    return this.getUsers().map((u) => toPublicUser(u));
+  }
+
+  /**
+   * Re-verifies an authenticated user's password for high-risk actions (e.g. Smart Wallet withdrawals).
+   * Delegated Autopilot sessions can NEVER satisfy this check.
+   */
+  verifyUserPassword(user: AuthUserPublic, password: string): boolean {
+    if (!password || typeof password !== 'string') return false;
+    if (user.source === 'ENV' && user.id === 'env-owner') {
+      const envPass = getEnvOwnerPasscode();
+      return Boolean(envPass) && timingSafeStringEqual(password, envPass);
+    }
+    const record = this.getUsers().find((u) => u.id === user.id && u.active);
+    if (!record) return false;
+    return verifyPassword(password, record.passwordHash, record.passwordSalt);
   }
 
   attachAuthUser = (req: AuthedRequest, _res: Response, next: NextFunction) => {
@@ -324,15 +856,25 @@ export class AuthService {
       const token = authHeader.slice(7).trim();
       const payload = verifySessionToken(token);
       if (payload) {
-        req.authUser = {
-          id: payload.sub,
-          username: payload.username,
-          role: payload.role,
-          createdAt: 0,
-          lastLoginAt: null,
-          active: true,
-          source: payload.src,
-        };
+        if (payload.src === 'DB_CLAIMED') {
+          const rec = this.getUsers().find((u) => u.id === payload.sub && u.active);
+          if (rec && (payload.tv ?? 1) === (rec.tokenVersion ?? 1)) {
+            req.authUser = toPublicUser(rec);
+          }
+        } else {
+          req.authUser = {
+            id: payload.sub,
+            username: payload.username,
+            email: DEFAULT_OWNER_EMAIL,
+            emailVerified: true,
+            passwordChangedAt: null,
+            role: payload.role,
+            createdAt: 0,
+            lastLoginAt: null,
+            active: true,
+            source: payload.src,
+          };
+        }
       }
     }
     next();

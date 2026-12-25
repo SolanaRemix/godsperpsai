@@ -4,8 +4,30 @@ export type TradeSide = 'LONG' | 'SHORT';
 export type DecisionAction = 'LONG' | 'SHORT' | 'HOLD' | 'CLOSE';
 export type NetworkMode = 'PAPER' | 'DEVNET' | 'MAINNET';
 export type ExecutionMode = NetworkMode;
-export type UserRole = 'OWNER' | 'ADMIN' | 'OPERATOR' | 'READ_ONLY';
+export type UserRole = 'OWNER' | 'ADMIN' | 'OPERATOR' | 'USER' | 'READ_ONLY';
 export type AutopilotStatus = 'RUNNING' | 'PAUSED' | 'STOPPED';
+export type AutomationDurationHours = 1 | 4 | 8 | 24;
+export const ALLOWED_AUTOMATION_DURATIONS: readonly AutomationDurationHours[] = [1, 4, 8, 24] as const;
+export type SessionExpirationPolicy = 'CLOSE_AT_EXPIRATION' | 'STOP_NEW_ENTRIES_MANAGE_OPEN';
+
+export interface AutomationSessionState {
+  id: string;
+  userId: string;
+  username: string;
+  network: NetworkMode;
+  durationHours: AutomationDurationHours;
+  startedAt: number;
+  expiresAt: number;
+  status: 'ACTIVE' | 'EXPIRED' | 'STOPPED';
+  directionMode: DirectionMode;
+  expirationPolicy: SessionExpirationPolicy;
+  maxNotionalUsd: number;
+  maxLeverage: number;
+  sessionPnlUsd: number;
+  tradeCount: number;
+  openEntriesBlockedAt: number | null;
+  stoppedAt: number | null;
+}
 
 export type LifecycleState =
   | 'MARKET_MONITORING'
@@ -41,6 +63,27 @@ export interface Candle {
   volume: number;
 }
 
+export type TimeframeKey = '1m' | '5m' | '15m' | '1h' | '4h';
+
+export interface TimeframeConfirmation {
+  timeframe: TimeframeKey;
+  bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  available: boolean;
+  emaAligned: boolean;
+  rsi14: number | null;
+  macdPositive: boolean | null;
+}
+
+export interface MultiTimeframeSummary {
+  timeframes: TimeframeConfirmation[];
+  bullishCount: number;
+  bearishCount: number;
+  neutralCount: number;
+  availableCount: number;
+  agreementPct: number;
+  dominantBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+}
+
 export interface TechnicalIndicators {
   ema9: number | null;
   ema21: number | null;
@@ -52,9 +95,17 @@ export interface TechnicalIndicators {
     signal: number | null;
     histogram: number | null;
   };
+  adx14?: number | null;
+  plusDi14?: number | null;
+  minusDi14?: number | null;
   atr14: number | null;
   atrPct: number | null;
+  vwap?: number | null;
   volumeRatio20: number | null;
+  volumeDeltaPct?: number | null;
+  marketStructure?: 'UPTREND_HH_HL' | 'DOWNTREND_LH_LL' | 'RANGING';
+  spreadBps?: number | null;
+  openInterestUsd?: number | null;
   trendBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
   volatilityRegime: 'LOW' | 'NORMAL' | 'ELEVATED' | 'EXTREME';
   reversalWarning: boolean;
@@ -108,6 +159,8 @@ export interface MarketSnapshot {
   poolInfo?: JupiterPoolInfo | null;
   rateSource?: 'JUPITER_POOL_INFO' | 'BASELINE_ESTIMATE';
   slippageVerified?: boolean;
+  multiTimeframe?: MultiTimeframeSummary | null;
+  transport?: 'WEBSOCKET' | 'REST_FALLBACK';
 }
 
 export interface AIDecision {
@@ -132,6 +185,12 @@ export interface AIDecision {
   riskApproved: boolean;
   riskRejectionReasons: string[];
   deterministicScore: number; // -100..+100
+  longScore?: number; // 0..100 independent LONG evaluation
+  shortScore?: number; // 0..100 independent SHORT evaluation
+  independentConfirmations?: number; // Distinct non-correlated evidence families confirming action
+  confirmationFamilies?: string[];
+  mtfAgreementPct?: number | null;
+  mtfBias?: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | null;
   smartMoneyConfirmed?: boolean | null;
   smartMoneyNote?: string | null;
 }
@@ -190,6 +249,12 @@ export interface Position {
   tpRequestPubkey?: string | null;
   slRequestPubkey?: string | null;
   poolLiquidityAtOpenUsd?: number | null;
+  initialStopLossPrice?: number;
+  highestPriceSeen?: number;
+  lowestPriceSeen?: number;
+  breakEvenActivated?: boolean;
+  trailingStopActive?: boolean;
+  partialTpTaken?: boolean;
 }
 
 export interface PositionRequestRecord {
@@ -224,6 +289,8 @@ export interface CompoundingEntry {
 }
 
 export interface RiskConfig {
+  targetNotionalUsd?: number; // Default $10,000 target exposure ceiling (NEVER a forced minimum)
+  maxNotionalUsd?: number; // Default $10,000 hard maximum notional ceiling
   riskPerTradePct?: number; // Default 0.25% of realized equity risked per stop-loss
   maxAggregateOpenRiskPct?: number; // Default 0.50% aggregate stop-loss risk across open positions
   maintenanceMarginRatio?: number; // Default 0.005 (0.5% MMR)
@@ -233,10 +300,10 @@ export interface RiskConfig {
   maxOpenPositions: number; // Default 1
   maxConsecutiveLosses: number; // Default 2
   cooldownMinutesAfterLoss: number; // e.g., 15
-  cooldownMinutesAfterClose: number; // e.g., 3
+  cooldownMinutesAfterClose: number; // e.g., 2
   defaultLeverage: number; // Default 2x
-  maxLeverageCap: number; // Default 5x (V1.0 hard ceiling; X250 disabled)
-  experimentalX250Enabled: boolean; // MUST remain false in V1.0
+  maxLeverageCap: number; // Default 5x (universal hard ceiling; X250 disabled)
+  experimentalX250Enabled: boolean; // MUST remain false
   minConfidenceScore: number; // Default 75
   minLiquidationDistancePct: number; // Default 15%
   maxSlippageBps: number; // Default 20 bps
@@ -246,6 +313,12 @@ export interface RiskConfig {
   defaultTakeProfitPct: number; // e.g., 4.0 price move
   dailySpendingLimitUsd: number; // signer spend cap
   requireSmartMoneyConfirmation?: boolean; // Optional gate requiring verified Smart Money provider
+  trailingStopEnabled?: boolean; // Default true
+  trailingStopAtrMult?: number; // Default 1.25
+  breakEvenTriggerR?: number; // Default 1.0R
+  partialTakeProfitEnabled?: boolean; // Default true
+  partialTakeProfitFraction?: number; // Default 0.5 (50%)
+  partialTakeProfitR?: number; // Default 1.2R
 }
 
 export interface AutopilotConfig {
@@ -331,6 +404,15 @@ export interface WorkerHealth {
   recoveredFromRestart: boolean;
   restartCount: number;
   processedIdempotencyKeysCount: number;
+  nextEvaluationAt?: number | null;
+  nextMonitorAt?: number | null;
+  signalIntervalMs?: number;
+  monitorIntervalMs?: number;
+  marketTransport?: 'WEBSOCKET' | 'REST_FALLBACK';
+  wsConnected?: boolean;
+  consecutiveErrors?: number;
+  backoffMs?: number;
+  schedulerHealthy?: boolean;
 }
 
 export type AlertChannelType = 'DISCORD' | 'TELEGRAM';
@@ -471,6 +553,14 @@ export interface BacktestRunResult {
 export interface AuthUserRecord {
   id: string;
   username: string;
+  email?: string | null;
+  emailVerified?: boolean;
+  emailVerificationCodeHash?: string | null;
+  emailVerificationExpiresAt?: number | null;
+  passwordResetTokenHash?: string | null;
+  passwordResetExpiresAt?: number | null;
+  tokenVersion?: number;
+  passwordChangedAt?: number | null;
   role: UserRole;
   passwordHash: string;
   passwordSalt: string;
@@ -482,6 +572,9 @@ export interface AuthUserRecord {
 export interface AuthUserPublic {
   id: string;
   username: string;
+  email?: string | null;
+  emailVerified?: boolean;
+  passwordChangedAt?: number | null;
   role: UserRole;
   createdAt: number;
   lastLoginAt: number | null;
@@ -495,6 +588,7 @@ export interface AuthStatusPublic {
   setupRequired: boolean;
   envOwnerConfigured: boolean;
   enforcementActive: boolean;
+  defaultOwnerEmail?: string;
 }
 
 export interface NetworkStateBucket {
@@ -503,6 +597,7 @@ export interface NetworkStateBucket {
   decisions: AIDecision[];
   compoundingHistory: CompoundingEntry[];
   positionRequests: PositionRequestRecord[];
+  automationSession?: AutomationSessionState | null;
 }
 
 export interface NetworkStatusPublic {
@@ -565,6 +660,9 @@ export interface PersistedState {
   alertPreferences?: AlertPreferences;
   alertHistory?: AlertDeliveryRecord[];
   backtestRuns?: BacktestRunResult[];
+  lastClosedByAsset?: Partial<Record<AssetSymbol, { closedAt: number; decisionId: string; candleTs: number }>>;
+  automationSession?: AutomationSessionState | null;
+  userWalletsState?: import('./walletTypes.ts').MultiUserWalletStoreState;
   updatedAt: number;
 }
 
@@ -585,9 +683,15 @@ export interface RiskEvaluationResult {
   costSource?: 'LIVE_JUPITER_POOL' | 'BASELINE_ESTIMATE';
   netRewardToRisk?: number | null;
   protocolMaxLeverageForSize?: number | null;
+  targetNotionalUsd?: number;
+  maxNotionalUsd?: number;
+  notionalCappedBy?: 'TARGET_CEILING' | 'RISK_BUDGET' | 'COLLATERAL' | 'EXPOSURE_CAP' | 'LIQUIDITY';
 }
 
-// Universal GODS PERPS AI V1.0 application safety ceiling (separate from Jupiter protocol tiers)
+// Universal GODS PERPS AI V1.4 application safety ceilings (separate from Jupiter protocol tiers)
+export const DEFAULT_OWNER_EMAIL = 'gxqstudio@gmail.com';
+export const TARGET_NOTIONAL_USD = 10000;
+export const MAX_NOTIONAL_USD = 10000;
 export const MAX_LEVERAGE = 5;
 export const DEFAULT_LEVERAGE = 2;
 export const X250_ENABLED = false;

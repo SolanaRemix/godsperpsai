@@ -5,7 +5,12 @@ import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { z } from 'zod';
 import { AlertWebhookService } from './server/alerts.ts';
-import { AuthedRequest, AuthService, securityHeaders } from './server/auth.ts';
+import {
+  AuthedRequest,
+  authRateLimitMiddleware,
+  AuthService,
+  securityHeaders,
+} from './server/auth.ts';
 import { runHistoricalBacktest } from './server/backtest.ts';
 import { PostgresRepository } from './server/db.ts';
 import { logStructured, validateEnvironment } from './server/env.ts';
@@ -15,7 +20,15 @@ import { NetworkController } from './server/network.ts';
 import { getSignerStatus } from './server/signer.ts';
 import { JupiterSmartMoneyProvider } from './server/smartMoney.ts';
 import { DurableStore } from './server/store.ts';
-import { AssetSymbol, MAX_LEVERAGE } from './server/types.ts';
+import {
+  AssetSymbol,
+  AutomationDurationHours,
+  DEFAULT_OWNER_EMAIL,
+  MAX_LEVERAGE,
+  MAX_NOTIONAL_USD,
+} from './server/types.ts';
+import { createWalletProviderFromEnv } from './server/walletProvider.ts';
+import { SmartWalletService } from './server/walletService.ts';
 import { AutopilotWorker } from './server/worker.ts';
 
 const isProd = process.env.NODE_ENV === 'production';
@@ -27,11 +40,19 @@ const SPEC_DOCS = new Set([
   'DATABASE_SPEC.md',
   'SECURITY.md',
   'ACCEPTANCE_EVIDENCE.md',
+  'WALLET_PROVIDER_SETUP.md',
+  'WALLET_SECURITY.md',
+  'WALLET_API_SPEC.md',
+  'WALLET_DATABASE_SPEC.md',
+  'WALLET_RECOVERY_SPEC.md',
+  'WALLET_ACCEPTANCE_EVIDENCE.md',
 ]);
 
 const riskPatchSchema = z.object({
   riskPerTradePct: z.number().min(0.05).max(1.0).optional(),
   maxAggregateOpenRiskPct: z.number().min(0.1).max(2.0).optional(),
+  targetNotionalUsd: z.number().min(50).max(MAX_NOTIONAL_USD).optional(),
+  maxNotionalUsd: z.number().min(50).max(MAX_NOTIONAL_USD).optional(),
   maintenanceMarginRatio: z.number().min(0.001).max(0.05).optional(),
   maxAccountDrawdownPct: z.number().min(1).max(80).optional(),
   maxDailyLossPct: z.number().min(0.5).max(50).optional(),
@@ -51,6 +72,12 @@ const riskPatchSchema = z.object({
   defaultTakeProfitPct: z.number().min(0.4).max(100).optional(),
   dailySpendingLimitUsd: z.number().min(100).max(5_000_000).optional(),
   requireSmartMoneyConfirmation: z.boolean().optional(),
+  trailingStopEnabled: z.boolean().optional(),
+  trailingStopAtrMult: z.number().min(0.5).max(4.0).optional(),
+  breakEvenTriggerR: z.number().min(0.4).max(3.0).optional(),
+  partialTakeProfitEnabled: z.boolean().optional(),
+  partialTakeProfitFraction: z.number().min(0.2).max(0.75).optional(),
+  partialTakeProfitR: z.number().min(0.6).max(4.0).optional(),
 });
 
 const configPatchSchema = z.object({
@@ -115,7 +142,21 @@ async function bootstrap() {
   const jupiter = new JupiterPerpsAdapter();
   const alerts = new AlertWebhookService(store);
   const smartMoney = new JupiterSmartMoneyProvider();
+  const walletProvider = createWalletProviderFromEnv();
+  const smartWallets = new SmartWalletService({
+    store,
+    provider: walletProvider,
+    auth,
+    priceLookup: (sym) => {
+      if (sym === 'USDC' || sym === 'USDT') return 1;
+      if (sym === 'SOL') return market.getSnapshot('SOL')?.price || 150;
+      if (sym === 'WBTC' || sym === 'BTC') return market.getSnapshot('BTC')?.price || 90_000;
+      if (sym === 'WETH' || sym === 'ETH') return market.getSnapshot('ETH')?.price || 3_000;
+      return 1;
+    },
+  });
   const worker = new AutopilotWorker(store, market, jupiter, undefined, alerts, smartMoney);
+  market.startStream();
   worker.startLoop();
   // Continuous background Smart Money refresh (safe no-op when SMART_MONEY_WALLETS is unset)
   smartMoney.startLoop();
@@ -192,6 +233,7 @@ async function bootstrap() {
       alerts: alerts.getPublicStatus(),
       smartMoney: smartMoney.getStatus(),
       backtestRuns: (state.backtestRuns ?? []).slice(0, 12),
+      automationSession: state.automationSession ?? null,
       updatedAt: state.updatedAt,
     };
   }
@@ -279,15 +321,25 @@ async function bootstrap() {
     res.json(auth.getStatus(req));
   });
 
-  app.post('/api/auth/claim-owner', rateLimit, (req, res) => {
+  const authLimiter = authRateLimitMiddleware('auth-api', 20, 5 * 60 * 1000);
+
+  app.post('/api/auth/claim-owner', authLimiter, (req, res) => {
     const parsed = z
-      .object({ username: z.string().min(3).max(64), password: z.string().min(8).max(128) })
+      .object({
+        username: z.string().min(3).max(80).optional(),
+        password: z.string().min(8).max(128),
+      })
       .safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Provide username (3+ chars) and password (8+ chars).' });
+      res.status(400).json({
+        error: `Provide owner email/username (default ${DEFAULT_OWNER_EMAIL}) and a strong password (8+ chars).`,
+      });
       return;
     }
-    const result = auth.claimInitialOwner(parsed.data.username, parsed.data.password);
+    const result = auth.claimInitialOwner(
+      parsed.data.username ?? DEFAULT_OWNER_EMAIL,
+      parsed.data.password
+    );
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
       return;
@@ -295,12 +347,12 @@ async function bootstrap() {
     res.status(result.status).json({ ok: true, token: result.token, user: result.user });
   });
 
-  app.post('/api/auth/login', rateLimit, (req, res) => {
+  app.post('/api/auth/login', authLimiter, (req, res) => {
     const parsed = z
-      .object({ username: z.string().min(1).max(64), password: z.string().min(1).max(128) })
+      .object({ username: z.string().min(1).max(80), password: z.string().min(1).max(128) })
       .safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Username and password are required.' });
+      res.status(400).json({ error: 'Username/email and password are required.' });
       return;
     }
     const result = auth.login(parsed.data.username, parsed.data.password);
@@ -311,6 +363,118 @@ async function bootstrap() {
     res.json({ ok: true, token: result.token, user: result.user });
   });
 
+  app.post('/api/auth/register', authLimiter, (req, res) => {
+    const parsed = z
+      .object({
+        username: z.string().min(3).max(80),
+        password: z.string().min(8).max(128),
+        email: z.string().email().max(120).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide username (3–80 chars), valid optional email, and password (8–128 chars).' });
+      return;
+    }
+    const result = auth.registerUser(parsed.data.username, parsed.data.password, parsed.data.email);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ ok: true, token: result.token, user: result.user });
+  });
+
+  app.post('/api/auth/password/change', authLimiter, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        currentPassword: z.string().min(1).max(128),
+        newPassword: z.string().min(10).max(128),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Provide currentPassword and a strong newPassword (10+ chars with upper, lower, number, and symbol).',
+      });
+      return;
+    }
+    const result = auth.changePassword(req.authUser!, parsed.data.currentPassword, parsed.data.newPassword);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, token: result.token, user: result.user });
+  });
+
+  app.post('/api/auth/sessions/revoke-all', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const result = auth.revokeAllSessions(req.authUser!);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, tokenVersion: result.tokenVersion });
+  });
+
+  app.post('/api/auth/password/reset-request', authLimiter, (req, res) => {
+    const parsed = z.object({ identifier: z.string().min(3).max(120) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide username or email address.' });
+      return;
+    }
+    const result = auth.requestPasswordReset(parsed.data.identifier);
+    res.status(result.status).json(result);
+  });
+
+  app.post('/api/auth/password/reset-confirm', authLimiter, (req, res) => {
+    const parsed = z
+      .object({
+        identifier: z.string().min(3).max(120),
+        resetToken: z.string().min(12).max(128),
+        newPassword: z.string().min(10).max(128),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide identifier, resetToken, and a strong newPassword (10+ chars).' });
+      return;
+    }
+    const result = auth.confirmPasswordReset(
+      parsed.data.identifier,
+      parsed.data.resetToken,
+      parsed.data.newPassword
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/email/request-verification', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const parsed = z.object({ email: z.string().email().max(120).optional() }).safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide a valid email address.' });
+      return;
+    }
+    const result = auth.requestEmailVerification(req.authUser!, parsed.data.email);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/auth/email/verify', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const parsed = z.object({ code: z.string().min(6).max(12) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide the 6-digit verification code.' });
+      return;
+    }
+    const result = auth.verifyEmailCode(req.authUser!, parsed.data.code);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, user: result.user });
+  });
+
   app.get('/api/auth/users', auth.requireRole('OWNER'), (_req, res) => {
     res.json({ users: auth.listUsersPublic() });
   });
@@ -318,9 +482,9 @@ async function bootstrap() {
   app.post('/api/auth/users', rateLimit, auth.requireRole('OWNER'), (req: AuthedRequest, res) => {
     const parsed = z
       .object({
-        username: z.string().min(3).max(64),
+        username: z.string().min(3).max(80),
         password: z.string().min(8).max(128),
-        role: z.enum(['ADMIN', 'OPERATOR', 'READ_ONLY']),
+        role: z.enum(['ADMIN', 'OPERATOR', 'USER', 'READ_ONLY']),
       })
       .safeParse(req.body);
     if (!parsed.success) {
@@ -333,6 +497,73 @@ async function bootstrap() {
       return;
     }
     res.status(201).json({ ok: true, user: result.user });
+  });
+
+  // ===== V1.4 User-Selected Automation Duration Sessions (1h / 4h / 8h / 24h) =====
+  app.post('/api/automation/session/start', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        durationHours: z.union([z.literal(1), z.literal(4), z.literal(8), z.literal(24)]),
+        directionMode: z.enum(['LONG', 'SHORT', 'BOTH']).default('BOTH'),
+        expirationPolicy: z
+          .enum(['CLOSE_AT_EXPIRATION', 'STOP_NEW_ENTRIES_MANAGE_OPEN'])
+          .default('STOP_NEW_ENTRIES_MANAGE_OPEN'),
+        maxNotionalUsd: z.number().min(50).max(MAX_NOTIONAL_USD).optional(),
+        maxLeverage: z.number().min(1).max(MAX_LEVERAGE).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: `Provide durationHours (1, 4, 8, or 24), directionMode (LONG/SHORT/BOTH), expirationPolicy, maxNotionalUsd (<= $${MAX_NOTIONAL_USD.toLocaleString()}), and maxLeverage (<= ${MAX_LEVERAGE}x).`,
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+    const result = worker.startAutomationSession(
+      { id: req.authUser!.id, username: req.authUser!.username },
+      {
+        durationHours: parsed.data.durationHours as AutomationDurationHours,
+        directionMode: parsed.data.directionMode,
+        expirationPolicy: parsed.data.expirationPolicy,
+        maxNotionalUsd: parsed.data.maxNotionalUsd,
+        maxLeverage: parsed.data.maxLeverage,
+      }
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, state: buildDashboardPayload(req) });
+      return;
+    }
+    res.status(result.status).json({
+      ok: true,
+      session: result.session,
+      state: buildDashboardPayload(req),
+    });
+  });
+
+  app.post('/api/automation/session/stop', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const result = worker.stopAutomationSession({ username: req.authUser!.username });
+    res.json({ ok: true, session: result.session, state: buildDashboardPayload(req) });
+  });
+
+  app.patch('/api/automation/session/policy', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        expirationPolicy: z.enum(['CLOSE_AT_EXPIRATION', 'STOP_NEW_ENTRIES_MANAGE_OPEN']),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide expirationPolicy: CLOSE_AT_EXPIRATION or STOP_NEW_ENTRIES_MANAGE_OPEN.' });
+      return;
+    }
+    const result = worker.updateAutomationExpirationPolicy(
+      { username: req.authUser!.username },
+      parsed.data.expirationPolicy
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, session: result.session, state: buildDashboardPayload(req) });
   });
 
   // ===== Network Control (Protected: ADMIN) =====
@@ -388,15 +619,25 @@ async function bootstrap() {
         }
         if (patch.risk) {
           if (patch.risk.experimentalX250Enabled === true) {
-            throw new Error('Experimental X250 leverage is strictly disabled in V1.0 (hard max 5x).');
+            throw new Error('Experimental X250 leverage is strictly disabled (hard max 5x).');
+          }
+          if (
+            (patch.risk.maxNotionalUsd !== undefined && patch.risk.maxNotionalUsd > MAX_NOTIONAL_USD) ||
+            (patch.risk.targetNotionalUsd !== undefined && patch.risk.targetNotionalUsd > MAX_NOTIONAL_USD)
+          ) {
+            throw new Error(`Notional ceiling cannot exceed $${MAX_NOTIONAL_USD.toLocaleString()}.`);
           }
           const nextRisk = { ...s.config.risk, ...patch.risk };
           nextRisk.experimentalX250Enabled = false;
-          if (nextRisk.maxLeverageCap > 5) nextRisk.maxLeverageCap = 5;
-          if (nextRisk.defaultLeverage > 5) nextRisk.defaultLeverage = 5;
+          if (nextRisk.maxLeverageCap > MAX_LEVERAGE) nextRisk.maxLeverageCap = MAX_LEVERAGE;
+          if (nextRisk.defaultLeverage > MAX_LEVERAGE) nextRisk.defaultLeverage = MAX_LEVERAGE;
           if (nextRisk.defaultLeverage > nextRisk.maxLeverageCap) {
             nextRisk.defaultLeverage = nextRisk.maxLeverageCap;
           }
+          const clampedMaxNotional = Math.min(MAX_NOTIONAL_USD, Math.max(50, nextRisk.maxNotionalUsd ?? MAX_NOTIONAL_USD));
+          const clampedTargetNotional = Math.min(clampedMaxNotional, Math.max(50, nextRisk.targetNotionalUsd ?? clampedMaxNotional));
+          nextRisk.maxNotionalUsd = clampedMaxNotional;
+          nextRisk.targetNotionalUsd = clampedTargetNotional;
           s.config.risk = nextRisk;
         }
       });
@@ -724,6 +965,8 @@ async function bootstrap() {
       mergedRisk.experimentalX250Enabled = false;
       mergedRisk.maxLeverageCap = Math.min(mergedRisk.maxLeverageCap, MAX_LEVERAGE);
       mergedRisk.defaultLeverage = Math.min(mergedRisk.defaultLeverage, mergedRisk.maxLeverageCap, MAX_LEVERAGE);
+      mergedRisk.maxNotionalUsd = Math.min(mergedRisk.maxNotionalUsd ?? MAX_NOTIONAL_USD, MAX_NOTIONAL_USD);
+      mergedRisk.targetNotionalUsd = Math.min(mergedRisk.targetNotionalUsd ?? mergedRisk.maxNotionalUsd, mergedRisk.maxNotionalUsd);
       const result = await runHistoricalBacktest({
         assets: parsed.data.assets,
         timeframe: parsed.data.timeframe,
@@ -828,6 +1071,476 @@ async function bootstrap() {
     res.json({ ok: true, records, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
   });
 
+  // ===== V1.2 Multi-User Embedded Smart Wallets (Strict Tenant Isolation) =====
+  app.get('/api/wallets/provider-status', (_req, res) => {
+    res.json({
+      provider: smartWallets.getProviderHealth(),
+      activeNetwork: networkCtrl.getActiveNetwork(),
+    });
+  });
+
+  app.get('/api/wallets/me', auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const requestedNet = typeof req.query.network === 'string' ? req.query.network.toUpperCase() : '';
+    const net =
+      requestedNet === 'PAPER' || requestedNet === 'DEVNET' || requestedNet === 'MAINNET'
+        ? requestedNet
+        : networkCtrl.getActiveNetwork();
+    res.json(smartWallets.getUserWalletDashboard(req.authUser!, net));
+  });
+
+  app.post('/api/wallets/create', rateLimit, auth.requireRole('READ_ONLY'), async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({ network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional() })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid wallet creation request' });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = await smartWallets.createWalletForUser(req.authUser!, targetNet);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    res.status(result.status).json({
+      ok: true,
+      wallet: result.wallet,
+      policy: result.policy,
+      dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
+    });
+  });
+
+  app.post('/api/wallets/sync-balances', rateLimit, auth.requireRole('READ_ONLY'), async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({ network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional() })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid sync request' });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = await smartWallets.syncWalletBalances(req.authUser!, targetNet);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      balances: result.balances,
+      dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
+    });
+  });
+
+  app.post('/api/wallets/deposits/verify', rateLimit, auth.requireRole('READ_ONLY'), async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+        txSignature: z.string().min(16).max(128),
+        asset: z.enum(['SOL', 'USDC', 'USDT', 'WBTC', 'WETH']),
+        mint: z.string().max(64).optional(),
+        decimals: z.number().int().min(0).max(18).optional(),
+        paperSimulatedAmount: z.number().positive().max(1_000_000).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid deposit verification request', details: parsed.error.flatten() });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = await smartWallets.verifyAndCreditDeposit(req.authUser!, {
+      network: targetNet,
+      txSignature: parsed.data.txSignature,
+      asset: parsed.data.asset,
+      mint: parsed.data.mint,
+      decimals: parsed.data.decimals,
+      paperSimulatedAmount: parsed.data.paperSimulatedAmount,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    res.status(result.status).json({
+      ok: true,
+      deposit: result.deposit,
+      dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
+    });
+  });
+
+  app.post('/api/wallets/collateral/validate', rateLimit, auth.requireRole('READ_ONLY'), async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+        asset: z.enum(['SOL', 'BTC', 'ETH']),
+        side: z.enum(['LONG', 'SHORT']),
+        requiredCollateralUsd: z.number().positive().max(100_000),
+        maxSlippageBps: z.number().int().min(1).max(20).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid collateral validation request', details: parsed.error.flatten() });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = await smartWallets.validateTradingCollateral(req.authUser!, {
+      network: targetNet,
+      asset: parsed.data.asset,
+      side: parsed.data.side,
+      requiredCollateralUsd: parsed.data.requiredCollateralUsd,
+      maxSlippageBps: parsed.data.maxSlippageBps,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, validation: result.result });
+  });
+
+  app.post('/api/wallets/sessions', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+        ttlMinutes: z.number().int().min(5).max(1440).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid delegated session request' });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = smartWallets.createDelegatedSession(req.authUser!, {
+      network: targetNet,
+      ttlMinutes: parsed.data.ttlMinutes,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(result.status).json({
+      ok: true,
+      session: result.session,
+      dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
+    });
+  });
+
+  app.post('/api/wallets/sessions/revoke', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+        walletId: z.string().max(64).optional(),
+        reason: z.string().max(180).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid revoke request' });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = smartWallets.revokeDelegatedSessions(req.authUser!, {
+      network: targetNet,
+      walletId: parsed.data.walletId,
+      reason: parsed.data.reason,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      revokedCount: result.revokedCount,
+      dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
+    });
+  });
+
+  app.patch('/api/wallets/settings', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+        minSolGasReserve: z.number().min(0.01).max(10).optional(),
+        autoReinvestProfits: z.boolean().optional(),
+        autopilotEnabled: z.boolean().optional(),
+        directionMode: z.enum(['LONG', 'SHORT', 'BOTH']).optional(),
+        targetNotionalUsd: z.number().min(50).max(MAX_NOTIONAL_USD).optional(),
+        maxLeverage: z.number().min(1).max(MAX_LEVERAGE).optional(),
+        dailyTxLimit: z.number().int().min(1).max(200).optional(),
+        dailyNotionalLimitUsd: z.number().min(100).max(250_000).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid wallet settings update', details: parsed.error.flatten() });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = smartWallets.updateWalletSettings(req.authUser!, {
+      ...parsed.data,
+      network: targetNet,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      wallet: result.wallet,
+      policy: result.policy,
+      dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
+    });
+  });
+
+  app.post('/api/wallets/withdrawals/preview', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+        recipientAddress: z.string().min(32).max(64),
+        asset: z.enum(['SOL', 'USDC', 'USDT', 'WBTC', 'WETH']),
+        amount: z.number().positive().max(10_000_000),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid withdrawal preview request', details: parsed.error.flatten() });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = smartWallets.previewWithdrawal(req.authUser!, {
+      network: targetNet,
+      recipientAddress: parsed.data.recipientAddress,
+      asset: parsed.data.asset,
+      amount: parsed.data.amount,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, preview: result.preview });
+  });
+
+  app.post('/api/wallets/withdrawals/execute', rateLimit, auth.requireRole('READ_ONLY'), async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+        recipientAddress: z.string().min(32).max(64),
+        asset: z.enum(['SOL', 'USDC', 'USDT', 'WBTC', 'WETH']),
+        amount: z.number().positive().max(10_000_000),
+        password: z.string().min(1).max(128),
+        confirmWithdrawal: z.boolean(),
+        idempotencyKey: z.string().min(8).max(128),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid withdrawal execution request', details: parsed.error.flatten() });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = await smartWallets.executeWithdrawal(req.authUser!, {
+      network: targetNet,
+      recipientAddress: parsed.data.recipientAddress,
+      asset: parsed.data.asset,
+      amount: parsed.data.amount,
+      password: parsed.data.password,
+      confirmWithdrawal: parsed.data.confirmWithdrawal,
+      idempotencyKey: parsed.data.idempotencyKey,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code, withdrawal: result.withdrawal });
+      return;
+    }
+    res.status(result.status).json({
+      ok: true,
+      withdrawal: result.withdrawal,
+      dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
+    });
+  });
+
+  app.post('/api/wallets/allocation', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+        allocatedTradingCapitalUsd: z.number().min(0).max(MAX_NOTIONAL_USD),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: `Provide allocatedTradingCapitalUsd between $0 and $${MAX_NOTIONAL_USD.toLocaleString()}.`,
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = smartWallets.updateCapitalAllocation(req.authUser!, {
+      network: targetNet,
+      allocatedTradingCapitalUsd: parsed.data.allocatedTradingCapitalUsd,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      allocatedTradingCapitalUsd: result.allocatedTradingCapitalUsd,
+      dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
+    });
+  });
+
+  app.post('/api/wallets/recovery', rateLimit, auth.requireRole('READ_ONLY'), async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+        password: z.string().min(1).max(128).optional(),
+        recoveryPassphrase: z.string().min(10).max(200).optional(),
+        reason: z.string().min(3).max(200).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid recovery request', details: parsed.error.flatten() });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = await smartWallets.initiateWalletRecovery(req.authUser!, {
+      network: targetNet,
+      password: parsed.data.password,
+      recoveryPassphrase: parsed.data.recoveryPassphrase,
+      reason: parsed.data.reason ?? 'User-initiated native Smart Wallet recovery.',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code, recovery: result.recovery });
+      return;
+    }
+    res.status(result.status).json({
+      ok: true,
+      recovery: result.recovery,
+      bundle: result.bundle ?? null,
+      dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
+    });
+  });
+
+  app.post('/api/wallets/recovery/backup', rateLimit, auth.requireRole('READ_ONLY'), async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+        password: z.string().min(1).max(128),
+        recoveryPassphrase: z.string().min(10).max(200),
+        reason: z.string().max(200).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Account password and recovery passphrase (10+ characters) are required.',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = await smartWallets.createWalletRecoveryBackup(req.authUser!, {
+      network: targetNet,
+      password: parsed.data.password,
+      recoveryPassphrase: parsed.data.recoveryPassphrase,
+      reason: parsed.data.reason,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    res.status(result.status).json({
+      ok: true,
+      bundle: result.bundle ?? null,
+      recovery: result.recovery,
+      dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
+    });
+  });
+
+  app.post('/api/wallets/recovery/restore', rateLimit, auth.requireRole('READ_ONLY'), async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+        password: z.string().min(1).max(128),
+        recoveryPassphrase: z.string().min(10).max(200),
+        bundle: z.object({
+          bundleFormat: z.literal('GODS_PERPS_NATIVE_WALLET_RECOVERY_V1'),
+          walletId: z.string().min(4),
+          userId: z.string().min(4),
+          network: z.enum(['PAPER', 'DEVNET', 'MAINNET']),
+          primaryPublicKey: z.string().min(32),
+          tradingAuthorityPublicKey: z.string().min(32),
+          algorithm: z.literal('AES-256-GCM'),
+          kdf: z.literal('SCRYPT'),
+          kdfParams: z.object({
+            N: z.number().int().positive(),
+            r: z.number().int().positive(),
+            p: z.number().int().positive(),
+            keyLen: z.number().int().positive(),
+          }),
+          saltB64: z.string().min(16),
+          nonceB64: z.string().min(12),
+          authTagB64: z.string().min(16),
+          ciphertextB64: z.string().min(16),
+          aadHash: z.string().min(32),
+          createdAt: z.number(),
+        }),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Valid recovery bundle, account password, and recovery passphrase are required.',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const result = await smartWallets.restoreWalletFromRecoveryBackup(req.authUser!, {
+      network: targetNet,
+      password: parsed.data.password,
+      recoveryPassphrase: parsed.data.recoveryPassphrase,
+      bundle: parsed.data.bundle,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    res.status(result.status).json({
+      ok: true,
+      recovery: result.recovery,
+      dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
+    });
+  });
+
+  app.post('/api/wallets/emergency-stop', rateLimit, auth.requireRole('READ_ONLY'), async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+        reason: z.string().max(180).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid emergency stop request' });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const resStop = smartWallets.emergencyStopUserWallet(
+      req.authUser!,
+      targetNet,
+      parsed.data.reason ?? 'User triggered Smart Wallet Emergency STOP ALL.'
+    );
+    // In PAPER mode, also trigger worker emergency close when actor has OPERATOR+ role
+    if (targetNet === 'PAPER' && req.authUser && ['OWNER', 'ADMIN', 'OPERATOR'].includes(req.authUser.role)) {
+      worker.emergencyCloseAll(`Smart Wallet STOP ALL (${req.authUser.username})`);
+    }
+    res.json({
+      ok: true,
+      revokedSessions: resStop.revokedSessions,
+      dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
+      state: buildDashboardPayload(req),
+    });
+  });
+
+  app.get('/api/wallets/:walletId', auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+    const walletId = String(req.params.walletId ?? '').trim();
+    const owned = smartWallets.getWalletForUserById(req.authUser!, walletId);
+    if (!owned.ok) {
+      res.status(owned.status).json({ error: owned.error });
+      return;
+    }
+    res.json({ ok: true, wallet: owned.wallet });
+  });
+
   // ===== Single-source-of-truth Docs =====
   app.get('/api/docs/:name', (req, res) => {
     const name = String(req.params.name);
@@ -891,6 +1604,8 @@ async function bootstrap() {
   const shutdown = async (signal: string) => {
     logStructured('info', 'graceful_shutdown_started', { signal });
     worker.stopLoop();
+    market.stopStream();
+    smartMoney.stopLoop();
     await db.close();
     server.close(() => {
       logStructured('info', 'graceful_shutdown_complete', { signal });
