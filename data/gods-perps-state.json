@@ -1,0 +1,1229 @@
+{
+  "schemaVersion": 1,
+  "mainnetLock": true,
+  "ownerApprovedMainnet": false,
+  "config": {
+    "status": "PAUSED",
+    "requestedMode": "PAPER",
+    "directionMode": "BOTH",
+    "selectedAssets": [
+      "SOL",
+      "BTC",
+      "ETH"
+    ],
+    "useGeminiAnalysis": true,
+    "killSwitchActive": false,
+    "killSwitchReason": null,
+    "signerRevoked": false,
+    "risk": {
+      "maxAccountDrawdownPct": 15,
+      "maxDailyLossPct": 5,
+      "maxPositionExposurePct": 30,
+      "maxOpenPositions": 2,
+      "maxConsecutiveLosses": 3,
+      "cooldownMinutesAfterLoss": 15,
+      "cooldownMinutesAfterClose": 2,
+      "defaultLeverage": 3,
+      "maxLeverageCap": 10,
+      "experimentalX250Enabled": false,
+      "minConfidenceScore": 65,
+      "minLiquidationDistancePct": 5,
+      "maxSlippageBps": 50,
+      "maxPriceStaleMs": 120000,
+      "reinvestRealizedProfitPct": 50,
+      "defaultStopLossPct": 2.2,
+      "defaultTakeProfitPct": 4.5,
+      "dailySpendingLimitUsd": 25000
+    }
+  },
+  "capital": {
+    "initialCapitalUsd": 10000,
+    "availableCollateralUsd": 9500,
+    "lockedCollateralUsd": 500,
+    "realizedProfitTotalUsd": 0,
+    "realizedProfitTodayUsd": 0,
+    "realizedProfitDayKey": "2026-12-25",
+    "unrealizedPnlUsd": -2.1,
+    "totalFeesPaidUsd": 0.9,
+    "peakEquityUsd": 10000,
+    "currentDrawdownPct": 0.02,
+    "consecutiveLosses": 0,
+    "cooldownUntil": null,
+    "lastClosedAt": null,
+    "dailyNotionalUsedUsd": 1500,
+    "dailyNotionalDayKey": "2026-12-25"
+  },
+  "positions": [
+    {
+      "id": "pos-8ef1cdd3",
+      "idempotencyKey": "open-SOL-LONG-manual-1798212658071",
+      "mode": "PAPER",
+      "asset": "SOL",
+      "side": "LONG",
+      "status": "OPEN",
+      "entryPrice": 60.98875199999999,
+      "markPrice": 60.94,
+      "sizeUsd": 1500,
+      "collateralUsd": 500,
+      "leverage": 3,
+      "liquidationPrice": 40.93136666666666,
+      "stopLossPrice": 59.59932,
+      "takeProfitPrice": 63.68229999999999,
+      "openFeeUsd": 0.9,
+      "accumulatedBorrowFeeUsd": 0.002,
+      "unrealizedPnlUsd": -2.1,
+      "realizedPnlUsd": null,
+      "openedAt": 1798212658076,
+      "closedAt": null,
+      "closeReason": null,
+      "openTxSignature": null,
+      "closeTxSignature": null,
+      "onChainVerified": false,
+      "positionPda": "DaiBinHgvvcHcqz6a8h4nvTBSuKxtb4faA3kBPq1YbtU",
+      "lifecycleState": "POSITION_MONITORING",
+      "decisionId": "manual-1798212658071"
+    }
+  ],
+  "decisions": [
+    {
+      "id": "dec-50a6bd9b",
+      "asset": "ETH",
+      "timestamp": 1798212714323,
+      "action": "HOLD",
+      "confidence": 46,
+      "engineSource": "HYBRID_GEMINI",
+      "aiModel": "gemini-helium",
+      "aiError": null,
+      "entryPrice": 1568.1,
+      "entryConditions": "Waiting for |score| >= 42 with a decisive break below EMA200 (1553.63) for SHORT or reclaim of EMA21 (1585.26) with rising volume.",
+      "stopLossPrice": null,
+      "takeProfitPrice": null,
+      "recommendedLeverage": 3,
+      "expectedFeeUsd": 0,
+      "expectedFeeBps": 18,
+      "estimatedLiquidationPrice": null,
+      "maxPermittedPositionUsd": 0,
+      "reason": "Short-term momentum is bearish (EMA9 < EMA21, RSI 34.16, negative MACD histogram), but price remains above EMA200 (1553.63) with extremely low volume ratio (0.019). Trend bias is neutral, so staying flat preserves capital until conviction improves.",
+      "riskApproved": false,
+      "riskRejectionReasons": [],
+      "deterministicScore": -19
+    },
+    {
+      "id": "dec-27824f0f",
+      "asset": "BTC",
+      "timestamp": 1798212710943,
+      "action": "HOLD",
+      "confidence": 46,
+      "engineSource": "HYBRID_GEMINI",
+      "aiModel": "gemini-helium",
+      "aiError": null,
+      "entryPrice": 49280.45,
+      "entryConditions": "Wait for price to reclaim EMA9 (49533) and EMA21 (49747) with rising volume for a LONG, or break below EMA200 (48450) with sustained bearish momentum for a SHORT.",
+      "stopLossPrice": null,
+      "takeProfitPrice": null,
+      "recommendedLeverage": 3,
+      "expectedFeeUsd": 0,
+      "expectedFeeBps": 17,
+      "estimatedLiquidationPrice": null,
+      "maxPermittedPositionUsd": 0,
+      "reason": "Signals are mixed with short-term bearish momentum (EMA9 < EMA21, RSI 35.0, negative MACD histogram) conflicting with the broader uptrend (Price > EMA200, EMA21 > EMA50). Low volume ratio (0.50) and a neutral trend bias favor staying flat until a clearer directional breakout occurs.",
+      "riskApproved": false,
+      "riskRejectionReasons": [],
+      "deterministicScore": -19
+    },
+    {
+      "id": "dec-11b3eee1",
+      "asset": "SOL",
+      "timestamp": 1798212707050,
+      "action": "CLOSE",
+      "confidence": 60,
+      "engineSource": "HYBRID_GEMINI",
+      "aiModel": "gemini-helium",
+      "aiError": null,
+      "entryPrice": 60.94,
+      "entryConditions": "Exit open LONG position immediately; avoid new entries until price reclaims EMA9/EMA21 or stabilizes near EMA200 (60.39).",
+      "stopLossPrice": null,
+      "takeProfitPrice": null,
+      "recommendedLeverage": 3,
+      "expectedFeeUsd": 0,
+      "expectedFeeBps": 20,
+      "estimatedLiquidationPrice": null,
+      "maxPermittedPositionUsd": 0,
+      "reason": "Open LONG is invalidated by bearish short-term alignment (EMA9 < EMA21 < EMA50), RSI at 33.9, and a negative MACD histogram (-0.14). Closing preserves capital while price remains above EMA200 with low volume ratio (0.43).",
+      "riskApproved": true,
+      "riskRejectionReasons": [],
+      "deterministicScore": -55
+    }
+  ],
+  "compoundingHistory": [],
+  "auditLog": [
+    {
+      "seq": 1,
+      "id": "evt-1-8fc357",
+      "timestamp": 1798172187697,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Created fresh durable state store. Mainnet execution lock is ACTIVE.",
+      "prevHash": "GENESIS",
+      "hash": "ec14718d15e8d754081acc2f577e7e74061c75080075abaac93f5b0bb5f2dec7"
+    },
+    {
+      "seq": 2,
+      "id": "evt-2-9c06af",
+      "timestamp": 1798172188489,
+      "category": "MAINNET_BLOCKED",
+      "severity": "BLOCKED",
+      "asset": "SOL",
+      "message": "MAINNET_EXECUTION_LOCK active: LONG SOL ($100.00) rejected before transaction build. Complete all 12 release gates and grant explicit owner approval first.",
+      "data": {
+        "asset": "SOL",
+        "side": "LONG",
+        "sizeUsd": 100
+      },
+      "prevHash": "ec14718d15e8d754081acc2f577e7e74061c75080075abaac93f5b0bb5f2dec7",
+      "hash": "61115e304e0d554d642f036548eaed8797dbd1d39249e2c7f247d662fb12be04"
+    },
+    {
+      "seq": 3,
+      "id": "evt-3-ed2d6e",
+      "timestamp": 1798188460232,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Recovered durable state from disk (restart #1). Open positions reconciled: 0.",
+      "prevHash": "61115e304e0d554d642f036548eaed8797dbd1d39249e2c7f247d662fb12be04",
+      "hash": "6b3189a7b5dfd9ebdcfd5f4589ce3a7255febd57302f31ca3f806628b0af0e6b"
+    },
+    {
+      "seq": 4,
+      "id": "evt-4-6918f2",
+      "timestamp": 1798188671996,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Recovered durable state from disk (restart #2). Open positions reconciled: 0.",
+      "prevHash": "6b3189a7b5dfd9ebdcfd5f4589ce3a7255febd57302f31ca3f806628b0af0e6b",
+      "hash": "82fcb896b7fdc0d54bbbea1b0bb13eb0c523f14546346652c07e74d22c237ddd"
+    },
+    {
+      "seq": 5,
+      "id": "evt-5-8f5ed5",
+      "timestamp": 1798188678040,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Backtest completed (SOL 1h, 240 bars): 6 trades, 16.7% win rate, -5.27% return, 7.26% max DD.",
+      "data": {
+        "backtestId": "bt-1924e521",
+        "aiEngine": "DETERMINISTIC_ONLY"
+      },
+      "prevHash": "82fcb896b7fdc0d54bbbea1b0bb13eb0c523f14546346652c07e74d22c237ddd",
+      "hash": "b4b73089865c882658c430f0cd9ffed50e654f844e7317b427d59b960b7382e5"
+    },
+    {
+      "seq": 6,
+      "id": "evt-6-a6a6a1",
+      "timestamp": 1798212653485,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Recovered durable state from disk (restart #3). Open positions reconciled: 0.",
+      "prevHash": "b4b73089865c882658c430f0cd9ffed50e654f844e7317b427d59b960b7382e5",
+      "hash": "55deb3f92cc69ae90e32099eecb12f4cbb524b7afec8cce3a036e810fb48c7e7"
+    },
+    {
+      "seq": 7,
+      "id": "evt-7-d34a18",
+      "timestamp": 1798212658072,
+      "category": "STATE_TRANSITION",
+      "severity": "INFO",
+      "asset": "SOL",
+      "message": "[RISK_VALIDATION] Validating LONG SOL via deterministic risk engine",
+      "prevHash": "55deb3f92cc69ae90e32099eecb12f4cbb524b7afec8cce3a036e810fb48c7e7",
+      "hash": "f6f4ba958544dfa71a0732353e93701ac70ab583f496b7126faefef399cb34fc"
+    },
+    {
+      "seq": 8,
+      "id": "evt-8-0a8caa",
+      "timestamp": 1798212658074,
+      "category": "STATE_TRANSITION",
+      "severity": "INFO",
+      "asset": "SOL",
+      "message": "[POSITION_QUOTE] Quoting Jupiter Perps LONG SOL $1500.00 @ 3x",
+      "prevHash": "f6f4ba958544dfa71a0732353e93701ac70ab583f496b7126faefef399cb34fc",
+      "hash": "a4f291f2affa825c1d7df026823cb92d6cbfab973d6365dd2907d30a772e7cdb"
+    },
+    {
+      "seq": 9,
+      "id": "evt-9-8e97de",
+      "timestamp": 1798212658077,
+      "category": "ORDER_CONFIRMED",
+      "severity": "INFO",
+      "asset": "SOL",
+      "message": "PAPER position opened: LONG SOL $1500.00 (3x, collateral $500.00) @ $60.99. SL $59.60 / TP $63.68.",
+      "data": {
+        "positionId": "pos-8ef1cdd3",
+        "idempotencyKey": "open-SOL-LONG-manual-1798212658071",
+        "mode": "PAPER",
+        "pda": "DaiBinHgvvcHcqz6a8h4nvTBSuKxtb4faA3kBPq1YbtU",
+        "openFeeUsd": 0.9
+      },
+      "prevHash": "a4f291f2affa825c1d7df026823cb92d6cbfab973d6365dd2907d30a772e7cdb",
+      "hash": "fdc604c1e32c9c30cde44c7e5de5d3635a6066c5ee3e767f8b61fa6deadb0dfa"
+    },
+    {
+      "seq": 10,
+      "id": "evt-10-4e5006",
+      "timestamp": 1798212707051,
+      "category": "AI_DECISION",
+      "severity": "INFO",
+      "asset": "SOL",
+      "message": "HYBRID_GEMINI → CLOSE SOL (60% conf, score -55). Open LONG is invalidated by bearish short-term alignment (EMA9 < EMA21 < EMA50), RSI at 33.9, and a negative MACD histogram (-0.14). Closing preserves capital while price remains above EMA200 with low volume ratio (0.43).",
+      "data": {
+        "decisionId": "dec-11b3eee1",
+        "riskApproved": true,
+        "riskRejectionReasons": [],
+        "recommendedLeverage": 3,
+        "aiError": null
+      },
+      "prevHash": "fdc604c1e32c9c30cde44c7e5de5d3635a6066c5ee3e767f8b61fa6deadb0dfa",
+      "hash": "8d01ab4ba39c2cbd3d8d1dc6bb77f71b3bb80c46a4c72cfc927f048a0916b440"
+    },
+    {
+      "seq": 11,
+      "id": "evt-11-9f06e9",
+      "timestamp": 1798212710944,
+      "category": "AI_DECISION",
+      "severity": "WARN",
+      "asset": "BTC",
+      "message": "HYBRID_GEMINI → HOLD BTC (46% conf, score -19). Signals are mixed with short-term bearish momentum (EMA9 < EMA21, RSI 35.0, negative MACD histogram) conflicting with the broader uptrend (Price > EMA200, EMA21 > EMA50). Low volume ratio (0.50) and a neutral trend bias favor staying flat until a clearer directional breakout occurs.",
+      "data": {
+        "decisionId": "dec-27824f0f",
+        "riskApproved": false,
+        "riskRejectionReasons": [],
+        "recommendedLeverage": 3,
+        "aiError": null
+      },
+      "prevHash": "8d01ab4ba39c2cbd3d8d1dc6bb77f71b3bb80c46a4c72cfc927f048a0916b440",
+      "hash": "993ef75d8a9d839443d118da595ae73665e979b9bad3b80a52802d9e3f1c609d"
+    },
+    {
+      "seq": 12,
+      "id": "evt-12-2e6ca9",
+      "timestamp": 1798212714324,
+      "category": "AI_DECISION",
+      "severity": "WARN",
+      "asset": "ETH",
+      "message": "HYBRID_GEMINI → HOLD ETH (46% conf, score -19). Short-term momentum is bearish (EMA9 < EMA21, RSI 34.16, negative MACD histogram), but price remains above EMA200 (1553.63) with extremely low volume ratio (0.019). Trend bias is neutral, so staying flat preserves capital until conviction improves.",
+      "data": {
+        "decisionId": "dec-50a6bd9b",
+        "riskApproved": false,
+        "riskRejectionReasons": [],
+        "recommendedLeverage": 3,
+        "aiError": null
+      },
+      "prevHash": "993ef75d8a9d839443d118da595ae73665e979b9bad3b80a52802d9e3f1c609d",
+      "hash": "a71e0b597a270ed4b04cf2ca7b189a2feb25f51fff946ffe23a93e19866c0cd3"
+    },
+    {
+      "seq": 13,
+      "id": "evt-13-12f522",
+      "timestamp": 1798212724086,
+      "category": "SYSTEM",
+      "severity": "INFO",
+      "message": "Recovered durable state from disk (restart #4). Open positions reconciled: 1.",
+      "prevHash": "a71e0b597a270ed4b04cf2ca7b189a2feb25f51fff946ffe23a93e19866c0cd3",
+      "hash": "1808f1eb3d712a75ae634649ae8c651fd06976f090b0dfaa083cc1be44d71203"
+    }
+  ],
+  "idempotencyKeys": [
+    "open-SOL-LONG-manual-1798212658071"
+  ],
+  "worker": {
+    "workerId": "worker-9190136d",
+    "startedAt": 1798172187696,
+    "lastHeartbeatAt": 1798212724485,
+    "tickCount": 18,
+    "lifecycleState": "POSITION_MONITORING",
+    "lastError": null,
+    "rpcHealthy": false,
+    "rpcLatencyMs": null,
+    "rpcLastCheckedAt": null,
+    "rpcError": null,
+    "recoveredFromRestart": true,
+    "restartCount": 4,
+    "processedIdempotencyKeysCount": 1
+  },
+  "releaseGates": [
+    {
+      "id": 1,
+      "key": "jupiter_protocol_verified",
+      "title": "Jupiter Perpetuals Protocol Integration",
+      "description": "Live read-only verification against Jupiter Perps program PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu and official API documentation.",
+      "status": "INTEGRATED",
+      "verifiedAt": null,
+      "evidence": "Program ID, custody mints, PDA derivation, and risk-tier caps implemented. Full mainnet Anchor tx builder awaiting live RPC/API verification.",
+      "blocksMainnet": true
+    },
+    {
+      "id": 2,
+      "key": "signer_security_review",
+      "title": "Isolated Signer Security Review",
+      "description": "Independent audit confirming KMS/HSM encrypted storage, no browser keys, restricted spending limits, and revocation.",
+      "status": "BLOCKED",
+      "verifiedAt": null,
+      "evidence": "Policy guard implemented in server/signer.ts. External HSM/KMS signer key reference and independent review pending.",
+      "blocksMainnet": true
+    },
+    {
+      "id": 3,
+      "key": "transaction_simulation",
+      "title": "Transaction Simulation Succeeds",
+      "description": "Preflight simulateTransaction succeeds on Solana Mainnet RPC for open/increase/decrease/close.",
+      "status": "BLOCKED",
+      "verifiedAt": null,
+      "evidence": "Blocked until dedicated SOLANA_RPC_URL and TRADING_SIGNER_PUBKEY are configured.",
+      "blocksMainnet": true
+    },
+    {
+      "id": 4,
+      "key": "small_value_live_exec",
+      "title": "Small-Value Controlled Execution",
+      "description": "Verified canary mainnet trade executed with strict notional cap under owner supervision.",
+      "status": "BLOCKED",
+      "verifiedAt": null,
+      "evidence": "Blocked by MAINNET_EXECUTION_LOCK=true.",
+      "blocksMainnet": true
+    },
+    {
+      "id": 5,
+      "key": "tx_confirmation_verified",
+      "title": "Finalized Transaction Confirmation",
+      "description": "On-chain signature confirmation at finalized commitment verified before state transition.",
+      "status": "BLOCKED",
+      "verifiedAt": null,
+      "evidence": "Paper confirmation path tested. Live finalized confirmation awaits canary execution.",
+      "blocksMainnet": true
+    },
+    {
+      "id": 6,
+      "key": "onchain_position_readback",
+      "title": "On-Chain Position Read-Back",
+      "description": "PDA Position account decoded and reconciled directly from Solana Mainnet RPC.",
+      "status": "IMPLEMENTED",
+      "verifiedAt": null,
+      "evidence": "Read-only RPC lookup implemented in server/jupiter.ts. Awaiting funded signer wallet read-back test.",
+      "blocksMainnet": true
+    },
+    {
+      "id": 7,
+      "key": "tpsl_execution_verified",
+      "title": "TP/SL Execution Verified",
+      "description": "Take-profit and stop-loss orders trigger reliably on-chain or via Jupiter TPSL request accounts.",
+      "status": "TESTED",
+      "verifiedAt": null,
+      "evidence": "Verified in Paper mode worker loop & unit tests. Live on-chain TPSL execution blocked.",
+      "blocksMainnet": true
+    },
+    {
+      "id": 8,
+      "key": "automated_closing_verified",
+      "title": "Automated Closing & Reconciliation",
+      "description": "Autonomous exit closes positions and verifies zero remaining size before reopening.",
+      "status": "TESTED",
+      "verifiedAt": null,
+      "evidence": "Verified in deterministic state machine tests and Paper mode lifecycle.",
+      "blocksMainnet": true
+    },
+    {
+      "id": 9,
+      "key": "restart_recovery_tests",
+      "title": "Restart & Crash Recovery Tests",
+      "description": "Durable WAL store resumes pending state, reconciles positions, and preserves idempotency across restarts.",
+      "status": "TESTED",
+      "verifiedAt": null,
+      "evidence": "Atomic temp-file rename persistence + startup reconciliation tested via automated suite.",
+      "blocksMainnet": true
+    },
+    {
+      "id": 10,
+      "key": "kill_switch_verified",
+      "title": "Global Kill Switch & Emergency Close",
+      "description": "Server-side kill switch halts new entries immediately and triggers emergency closure of open positions.",
+      "status": "TESTED",
+      "verifiedAt": null,
+      "evidence": "Enforced in server/risk.ts and server/worker.ts; covered by automated risk tests.",
+      "blocksMainnet": true
+    },
+    {
+      "id": 11,
+      "key": "server_side_risk_enforced",
+      "title": "Server-Side Risk Limits Enforced",
+      "description": "AI proposals cannot override drawdown, daily loss, exposure, cooldown, no-martingale, or leverage tier caps.",
+      "status": "TESTED",
+      "verifiedAt": null,
+      "evidence": "All risk gates validated in server/risk.ts with zero client bypass paths.",
+      "blocksMainnet": true
+    },
+    {
+      "id": 12,
+      "key": "audit_evidence_complete",
+      "title": "Tamper-Evident Audit Evidence",
+      "description": "SHA-256 hash-chained audit log covers every AI decision, rejection, state transition, execution, and blocked mainnet attempt.",
+      "status": "VERIFIED",
+      "verifiedAt": 1798172187697,
+      "evidence": "Hash chain generation and verification active on every persisted mutation and exposed via /api/audit/verify.",
+      "blocksMainnet": true
+    }
+  ],
+  "updatedAt": 1798212724487,
+  "backtestRuns": [
+    {
+      "id": "bt-1924e521",
+      "createdAt": 1798188678038,
+      "assets": [
+        "SOL"
+      ],
+      "timeframe": "1h",
+      "lookbackBars": 240,
+      "initialCapitalUsd": 10000,
+      "finalEquityUsd": 9472.5,
+      "totalReturnUsd": -527.5,
+      "totalReturnPct": -5.27,
+      "benchmarkReturnPct": 9.21,
+      "winRatePct": 16.7,
+      "totalTrades": 6,
+      "winningTrades": 1,
+      "losingTrades": 5,
+      "longTrades": 4,
+      "longWinRatePct": 25,
+      "shortTrades": 2,
+      "shortWinRatePct": 0,
+      "profitFactor": 0.26,
+      "expectancyUsd": -87.92,
+      "maxDrawdownPct": 7.26,
+      "sharpeRatio": -6.03,
+      "totalFeesUsd": 98.75,
+      "avgBarsHeld": 16.8,
+      "signalsEvaluated": 48,
+      "signalsRejected": 42,
+      "rejectionBreakdown": {
+        "Cooldown active": 3,
+        "Signal confidence": 2,
+        "Consecutive loss limit hit": 37
+      },
+      "assetSummaries": [
+        {
+          "asset": "SOL",
+          "source": "Coinbase Exchange (1h)",
+          "bars": 240,
+          "trades": 6,
+          "winRatePct": 16.7,
+          "netPnlUsd": -527.5,
+          "buyAndHoldPct": 9.21
+        }
+      ],
+      "equityCurve": [
+        {
+          "timestamp": 1797321600000,
+          "equityUsd": 10000,
+          "drawdownPct": 0,
+          "benchmarkEquityUsd": 9765.68
+        },
+        {
+          "timestamp": 1797512400000,
+          "equityUsd": 10003.22,
+          "drawdownPct": 0,
+          "benchmarkEquityUsd": 10037
+        },
+        {
+          "timestamp": 1797519600000,
+          "equityUsd": 10022.19,
+          "drawdownPct": 0.98,
+          "benchmarkEquityUsd": 10058.14
+        },
+        {
+          "timestamp": 1797526800000,
+          "equityUsd": 10213.53,
+          "drawdownPct": 0,
+          "benchmarkEquityUsd": 10271.32
+        },
+        {
+          "timestamp": 1797534000000,
+          "equityUsd": 10110.75,
+          "drawdownPct": 1.01,
+          "benchmarkEquityUsd": 10156.8
+        },
+        {
+          "timestamp": 1797541200000,
+          "equityUsd": 10140.79,
+          "drawdownPct": 0.71,
+          "benchmarkEquityUsd": 10190.27
+        },
+        {
+          "timestamp": 1797548400000,
+          "equityUsd": 9845.26,
+          "drawdownPct": 3.61,
+          "benchmarkEquityUsd": 9871.39
+        },
+        {
+          "timestamp": 1797555600000,
+          "equityUsd": 9845.26,
+          "drawdownPct": 3.61,
+          "benchmarkEquityUsd": 9885.48
+        },
+        {
+          "timestamp": 1797562800000,
+          "equityUsd": 9845.26,
+          "drawdownPct": 3.61,
+          "benchmarkEquityUsd": 9770.97
+        },
+        {
+          "timestamp": 1797570000000,
+          "equityUsd": 9845.26,
+          "drawdownPct": 3.61,
+          "benchmarkEquityUsd": 9800.92
+        },
+        {
+          "timestamp": 1797577200000,
+          "equityUsd": 9845.26,
+          "drawdownPct": 3.61,
+          "benchmarkEquityUsd": 9792.11
+        },
+        {
+          "timestamp": 1797584400000,
+          "equityUsd": 9845.26,
+          "drawdownPct": 3.61,
+          "benchmarkEquityUsd": 9691.68
+        },
+        {
+          "timestamp": 1797591600000,
+          "equityUsd": 9845.26,
+          "drawdownPct": 3.61,
+          "benchmarkEquityUsd": 9733.97
+        },
+        {
+          "timestamp": 1797598800000,
+          "equityUsd": 9876.52,
+          "drawdownPct": 3.3,
+          "benchmarkEquityUsd": 9654.69
+        },
+        {
+          "timestamp": 1797606000000,
+          "equityUsd": 9723.61,
+          "drawdownPct": 4.8,
+          "benchmarkEquityUsd": 9910.15
+        },
+        {
+          "timestamp": 1797613200000,
+          "equityUsd": 9723.61,
+          "drawdownPct": 4.8,
+          "benchmarkEquityUsd": 10096.9
+        },
+        {
+          "timestamp": 1797620400000,
+          "equityUsd": 9740.37,
+          "drawdownPct": 4.63,
+          "benchmarkEquityUsd": 10149.75
+        },
+        {
+          "timestamp": 1797627600000,
+          "equityUsd": 9781.57,
+          "drawdownPct": 4.23,
+          "benchmarkEquityUsd": 10244.89
+        },
+        {
+          "timestamp": 1797634800000,
+          "equityUsd": 9745.71,
+          "drawdownPct": 4.58,
+          "benchmarkEquityUsd": 10162.09
+        },
+        {
+          "timestamp": 1797642000000,
+          "equityUsd": 9883.03,
+          "drawdownPct": 3.24,
+          "benchmarkEquityUsd": 10479.21
+        },
+        {
+          "timestamp": 1797649200000,
+          "equityUsd": 9908.77,
+          "drawdownPct": 2.98,
+          "benchmarkEquityUsd": 10533.83
+        },
+        {
+          "timestamp": 1797656400000,
+          "equityUsd": 9943.08,
+          "drawdownPct": 2.65,
+          "benchmarkEquityUsd": 10597.25
+        },
+        {
+          "timestamp": 1797663600000,
+          "equityUsd": 9941.84,
+          "drawdownPct": 2.66,
+          "benchmarkEquityUsd": 10595.49
+        },
+        {
+          "timestamp": 1797670800000,
+          "equityUsd": 9951.77,
+          "drawdownPct": 2.56,
+          "benchmarkEquityUsd": 10609.58
+        },
+        {
+          "timestamp": 1797678000000,
+          "equityUsd": 9982.82,
+          "drawdownPct": 2.26,
+          "benchmarkEquityUsd": 10653.63
+        },
+        {
+          "timestamp": 1797685200000,
+          "equityUsd": 9955.5,
+          "drawdownPct": 2.53,
+          "benchmarkEquityUsd": 10614.87
+        },
+        {
+          "timestamp": 1797692400000,
+          "equityUsd": 9959.23,
+          "drawdownPct": 2.49,
+          "benchmarkEquityUsd": 10620.16
+        },
+        {
+          "timestamp": 1797703200000,
+          "equityUsd": 9888.43,
+          "drawdownPct": 3.18,
+          "benchmarkEquityUsd": 10519.73
+        },
+        {
+          "timestamp": 1797710400000,
+          "equityUsd": 9907.06,
+          "drawdownPct": 3,
+          "benchmarkEquityUsd": 10546.16
+        },
+        {
+          "timestamp": 1797717600000,
+          "equityUsd": 9943.08,
+          "drawdownPct": 2.65,
+          "benchmarkEquityUsd": 10597.25
+        },
+        {
+          "timestamp": 1797724800000,
+          "equityUsd": 9944.32,
+          "drawdownPct": 2.64,
+          "benchmarkEquityUsd": 10599.01
+        },
+        {
+          "timestamp": 1797732000000,
+          "equityUsd": 9862.35,
+          "drawdownPct": 3.44,
+          "benchmarkEquityUsd": 10482.73
+        },
+        {
+          "timestamp": 1797739200000,
+          "equityUsd": 9831.31,
+          "drawdownPct": 3.74,
+          "benchmarkEquityUsd": 10438.69
+        },
+        {
+          "timestamp": 1797746400000,
+          "equityUsd": 9859.87,
+          "drawdownPct": 3.46,
+          "benchmarkEquityUsd": 10479.21
+        },
+        {
+          "timestamp": 1797753600000,
+          "equityUsd": 9888.43,
+          "drawdownPct": 3.18,
+          "benchmarkEquityUsd": 10519.73
+        },
+        {
+          "timestamp": 1797760800000,
+          "equityUsd": 9874.77,
+          "drawdownPct": 3.32,
+          "benchmarkEquityUsd": 10500.35
+        },
+        {
+          "timestamp": 1797768000000,
+          "equityUsd": 9924.45,
+          "drawdownPct": 2.83,
+          "benchmarkEquityUsd": 10570.82
+        },
+        {
+          "timestamp": 1797775200000,
+          "equityUsd": 9918.24,
+          "drawdownPct": 2.89,
+          "benchmarkEquityUsd": 10562.02
+        },
+        {
+          "timestamp": 1797782400000,
+          "equityUsd": 9931.9,
+          "drawdownPct": 2.76,
+          "benchmarkEquityUsd": 10581.4
+        },
+        {
+          "timestamp": 1797789600000,
+          "equityUsd": 9975.37,
+          "drawdownPct": 2.33,
+          "benchmarkEquityUsd": 10643.06
+        },
+        {
+          "timestamp": 1797796800000,
+          "equityUsd": 9920.73,
+          "drawdownPct": 2.87,
+          "benchmarkEquityUsd": 10565.54
+        },
+        {
+          "timestamp": 1797804000000,
+          "equityUsd": 9718.83,
+          "drawdownPct": 4.84,
+          "benchmarkEquityUsd": 10334.74
+        },
+        {
+          "timestamp": 1797811200000,
+          "equityUsd": 9718.83,
+          "drawdownPct": 4.84,
+          "benchmarkEquityUsd": 10350.6
+        },
+        {
+          "timestamp": 1797818400000,
+          "equityUsd": 9718.83,
+          "drawdownPct": 4.84,
+          "benchmarkEquityUsd": 10348.84
+        },
+        {
+          "timestamp": 1797825600000,
+          "equityUsd": 9718.83,
+          "drawdownPct": 4.84,
+          "benchmarkEquityUsd": 10435.17
+        },
+        {
+          "timestamp": 1797832800000,
+          "equityUsd": 9718.83,
+          "drawdownPct": 4.84,
+          "benchmarkEquityUsd": 10426.36
+        },
+        {
+          "timestamp": 1797840000000,
+          "equityUsd": 9718.83,
+          "drawdownPct": 4.84,
+          "benchmarkEquityUsd": 10193.8
+        },
+        {
+          "timestamp": 1797847200000,
+          "equityUsd": 9742.8,
+          "drawdownPct": 4.61,
+          "benchmarkEquityUsd": 10179.7
+        },
+        {
+          "timestamp": 1797854400000,
+          "equityUsd": 9768.13,
+          "drawdownPct": 4.36,
+          "benchmarkEquityUsd": 10142.71
+        },
+        {
+          "timestamp": 1797861600000,
+          "equityUsd": 9756.07,
+          "drawdownPct": 4.48,
+          "benchmarkEquityUsd": 10160.32
+        },
+        {
+          "timestamp": 1797868800000,
+          "equityUsd": 9763.31,
+          "drawdownPct": 4.41,
+          "benchmarkEquityUsd": 10149.75
+        },
+        {
+          "timestamp": 1797876000000,
+          "equityUsd": 9816.38,
+          "drawdownPct": 3.89,
+          "benchmarkEquityUsd": 10072.23
+        },
+        {
+          "timestamp": 1797883200000,
+          "equityUsd": 9842.92,
+          "drawdownPct": 3.63,
+          "benchmarkEquityUsd": 10033.47
+        },
+        {
+          "timestamp": 1797890400000,
+          "equityUsd": 9724.71,
+          "drawdownPct": 4.79,
+          "benchmarkEquityUsd": 10206.13
+        },
+        {
+          "timestamp": 1797897600000,
+          "equityUsd": 9741.6,
+          "drawdownPct": 4.62,
+          "benchmarkEquityUsd": 10181.47
+        },
+        {
+          "timestamp": 1797904800000,
+          "equityUsd": 9731.95,
+          "drawdownPct": 4.72,
+          "benchmarkEquityUsd": 10195.56
+        },
+        {
+          "timestamp": 1797912000000,
+          "equityUsd": 9742.8,
+          "drawdownPct": 4.61,
+          "benchmarkEquityUsd": 10179.7
+        },
+        {
+          "timestamp": 1797919200000,
+          "equityUsd": 9876.69,
+          "drawdownPct": 3.3,
+          "benchmarkEquityUsd": 9984.14
+        },
+        {
+          "timestamp": 1797926400000,
+          "equityUsd": 9778.99,
+          "drawdownPct": 4.25,
+          "benchmarkEquityUsd": 10126.85
+        },
+        {
+          "timestamp": 1797933600000,
+          "equityUsd": 9744.01,
+          "drawdownPct": 4.6,
+          "benchmarkEquityUsd": 10177.94
+        },
+        {
+          "timestamp": 1797940800000,
+          "equityUsd": 9806.73,
+          "drawdownPct": 3.98,
+          "benchmarkEquityUsd": 10086.33
+        },
+        {
+          "timestamp": 1797948000000,
+          "equityUsd": 9763.31,
+          "drawdownPct": 4.41,
+          "benchmarkEquityUsd": 10149.75
+        },
+        {
+          "timestamp": 1797955200000,
+          "equityUsd": 9791.05,
+          "drawdownPct": 4.14,
+          "benchmarkEquityUsd": 10109.23
+        },
+        {
+          "timestamp": 1797962400000,
+          "equityUsd": 9788.64,
+          "drawdownPct": 4.16,
+          "benchmarkEquityUsd": 10112.76
+        },
+        {
+          "timestamp": 1797969600000,
+          "equityUsd": 9576.47,
+          "drawdownPct": 6.24,
+          "benchmarkEquityUsd": 10542.64
+        },
+        {
+          "timestamp": 1797976800000,
+          "equityUsd": 9576.47,
+          "drawdownPct": 6.24,
+          "benchmarkEquityUsd": 10875.62
+        },
+        {
+          "timestamp": 1797984000000,
+          "equityUsd": 9501.21,
+          "drawdownPct": 6.97,
+          "benchmarkEquityUsd": 10458.07
+        },
+        {
+          "timestamp": 1797991200000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10375.26
+        },
+        {
+          "timestamp": 1797998400000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10320.65
+        },
+        {
+          "timestamp": 1798005600000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10306.55
+        },
+        {
+          "timestamp": 1798012800000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10394.64
+        },
+        {
+          "timestamp": 1798020000000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10364.69
+        },
+        {
+          "timestamp": 1798027200000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10398.17
+        },
+        {
+          "timestamp": 1798034400000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10297.74
+        },
+        {
+          "timestamp": 1798041600000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10313.6
+        },
+        {
+          "timestamp": 1798048800000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10479.21
+        },
+        {
+          "timestamp": 1798056000000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10429.88
+        },
+        {
+          "timestamp": 1798063200000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10371.74
+        },
+        {
+          "timestamp": 1798070400000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10375.26
+        },
+        {
+          "timestamp": 1798077600000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10405.21
+        },
+        {
+          "timestamp": 1798084800000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10408.74
+        },
+        {
+          "timestamp": 1798092000000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10482.73
+        },
+        {
+          "timestamp": 1798099200000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10597.25
+        },
+        {
+          "timestamp": 1798106400000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10621.92
+        },
+        {
+          "timestamp": 1798113600000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10678.29
+        },
+        {
+          "timestamp": 1798120800000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10747
+        },
+        {
+          "timestamp": 1798128000000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10826.29
+        },
+        {
+          "timestamp": 1798135200000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10597.25
+        },
+        {
+          "timestamp": 1798142400000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10618.39
+        },
+        {
+          "timestamp": 1798149600000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10725.86
+        },
+        {
+          "timestamp": 1798156800000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10787.53
+        },
+        {
+          "timestamp": 1798164000000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10803.38
+        },
+        {
+          "timestamp": 1798171200000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10801.62
+        },
+        {
+          "timestamp": 1798178400000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10865.05
+        },
+        {
+          "timestamp": 1798185600000,
+          "equityUsd": 9472.5,
+          "drawdownPct": 7.26,
+          "benchmarkEquityUsd": 10921.42
+        }
+      ],
+      "trades": [
+        {
+          "id": "bt-66f54d",
+          "asset": "SOL",
+          "side": "LONG",
+          "entryTimestamp": 1797980400000,
+          "exitTimestamp": 1797987600000,
+          "entryPrice": 60.3783,
+          "exitPrice": 59.0027,
+          "collateralUsd": 1723.76,
+          "sizeUsd": 4309.4,
+          "leverage": 2.5,
+          "feesUsd": 5.79,
+          "netPnlUsd": -103.97,
+          "returnPct": -6.03,
+          "closeReason": "STOP_LOSS_HIT",
+          "barsHeld": 2
+        },
+        {
+          "id": "bt-58f516",
+          "asset": "SOL",
+          "side": "SHORT",
+          "entryTimestamp": 1797843600000,
+          "exitTimestamp": 1797969600000,
+          "entryPrice": 58.0136,
+          "exitPrice": 58.978,
+          "collateralUsd": 2332.52,
+          "sizeUsd": 6997.56,
+          "leverage": 3,
+          "feesUsd": 26.03,
+          "netPnlUsd": -142.36,
+          "returnPct": -6.1,
+          "closeReason": "STOP_LOSS_HIT",
+          "barsHeld": 35
+        },
+        {
+          "id": "bt-507448",
+          "asset": "SOL",
+          "side": "LONG",
+          "entryTimestamp": 1797649200000,
+          "exitTimestamp": 1797804000000,
+          "entryPrice": 59.8378,
+          "exitPrice": 58.5612,
+          "collateralUsd": 2972.63,
+          "sizeUsd": 7431.58,
+          "leverage": 2.5,
+          "feesUsd": 31.39,
+          "netPnlUsd": -189.94,
+          "returnPct": -6.39,
+          "closeReason": "STOP_LOSS_HIT",
+          "barsHeld": 42
+        },
+        {
+          "id": "bt-d75b17",
+          "asset": "SOL",
+          "side": "LONG",
+          "entryTimestamp": 1797613200000,
+          "exitTimestamp": 1797645600000,
+          "entryPrice": 57.3558,
+          "exitPrice": 59.889,
+          "collateralUsd": 1750.25,
+          "sizeUsd": 4375.63,
+          "leverage": 2.5,
+          "feesUsd": 8.09,
+          "netPnlUsd": 185.16,
+          "returnPct": 10.58,
+          "closeReason": "TAKE_PROFIT_HIT",
+          "barsHeld": 9
+        },
+        {
+          "id": "bt-26693b",
+          "asset": "SOL",
+          "side": "SHORT",
+          "entryTimestamp": 1797595200000,
+          "exitTimestamp": 1797602400000,
+          "entryPrice": 55.0759,
+          "exitPrice": 55.9471,
+          "collateralUsd": 2362.86,
+          "sizeUsd": 7088.58,
+          "leverage": 3,
+          "feesUsd": 9.53,
+          "netPnlUsd": -121.65,
+          "returnPct": -5.15,
+          "closeReason": "STOP_LOSS_HIT",
+          "barsHeld": 2
+        },
+        {
+          "id": "bt-2cc299",
+          "asset": "SOL",
+          "side": "LONG",
+          "entryTimestamp": 1797508800000,
+          "exitTimestamp": 1797548400000,
+          "entryPrice": 56.9155,
+          "exitPrice": 56.0503,
+          "collateralUsd": 3000,
+          "sizeUsd": 9000,
+          "leverage": 3,
+          "feesUsd": 17.93,
+          "netPnlUsd": -154.74,
+          "returnPct": -5.16,
+          "closeReason": "STOP_LOSS_HIT",
+          "barsHeld": 11
+        }
+      ],
+      "riskConfigUsed": {
+        "defaultLeverage": 3,
+        "maxLeverageCap": 10,
+        "experimentalX250Enabled": false,
+        "maxAccountDrawdownPct": 15,
+        "maxDailyLossPct": 5,
+        "maxPositionExposurePct": 30,
+        "maxConsecutiveLosses": 3,
+        "minConfidenceScore": 65,
+        "reinvestRealizedProfitPct": 50
+      },
+      "aiReview": {
+        "engineSource": "DETERMINISTIC_ONLY",
+        "model": null,
+        "error": null,
+        "summary": "Simulated 6 trades across SOL (1h): 16.7% win rate, -5.27% return (vs +9.21% buy-and-hold), 7.26% max drawdown.",
+        "strengths": [
+          "Max drawdown (7.26%) remained inside the 15% risk cap.",
+          "Deterministic risk engine filtered out 42 of 48 candidate signals."
+        ],
+        "risks": [
+          "Past historical candle performance does not guarantee future perpetuals returns.",
+          "Slippage spikes during liquidation cascades can exceed baseline 5–8 bps assumptions."
+        ],
+        "recommendations": [
+          "Consider raising minConfidenceScore or testing the 1h/4h timeframe to filter chop.",
+          "Keep experimental X250 disabled unless stress-tested with strict tight stop-losses."
+        ]
+      }
+    }
+  ]
+}

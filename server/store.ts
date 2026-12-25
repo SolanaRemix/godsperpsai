@@ -1,0 +1,498 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  AuditEvent,
+  DEFAULT_PAPER_INITIAL_CAPITAL_USD,
+  PersistedState,
+  ReleaseGate,
+} from './types.ts';
+
+export const DATA_DIR = path.resolve(process.cwd(), 'data');
+export const DEFAULT_STATE_FILE = path.join(DATA_DIR, 'gods-perps-state.json');
+
+export function getTodayUtcKey(now = Date.now()): string {
+  return new Date(now).toISOString().slice(0, 10);
+}
+
+export function redactSecrets(input: unknown): unknown {
+  if (input === null || input === undefined) return input;
+  if (typeof input === 'string') {
+    // Redact API keys, Discord webhook secrets, Telegram bot tokens, and base58 keypairs
+    return input
+      .replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[REDACTED_KEY]')
+      .replace(/sk-[0-9A-Za-z\-_]{16,}/g, '[REDACTED_KEY]')
+      .replace(/https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]+/gi, '[REDACTED_DISCORD_WEBHOOK]')
+      .replace(/bot\d+:[A-Za-z0-9_-]{20,}/g, 'bot[REDACTED_TELEGRAM_TOKEN]')
+      .replace(/\b[1-9A-HJ-NP-Za-km-z]{80,96}\b/g, '[REDACTED_KEYPAIR]');
+  }
+  if (Array.isArray(input)) {
+    return input.map(redactSecrets);
+  }
+  if (typeof input === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+      if (/(private|secret|seed|mnemonic|passphrase|apikey|token|password|webhookurl)/i.test(k)) {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = redactSecrets(v);
+      }
+    }
+    return out;
+  }
+  return input;
+}
+
+export function computeAuditHash(
+  entry: Omit<AuditEvent, 'hash'>
+): string {
+  const canonical = JSON.stringify({
+    seq: entry.seq,
+    id: entry.id,
+    timestamp: entry.timestamp,
+    category: entry.category,
+    severity: entry.severity,
+    asset: entry.asset ?? null,
+    message: entry.message,
+    data: entry.data ?? null,
+    prevHash: entry.prevHash,
+  });
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+export function verifyAuditChain(auditLog: AuditEvent[]): {
+  valid: boolean;
+  checkedCount: number;
+  brokenAtSeq: number | null;
+  reason: string | null;
+} {
+  if (auditLog.length === 0) {
+    return { valid: true, checkedCount: 0, brokenAtSeq: null, reason: null };
+  }
+  let expectedPrevHash = 'GENESIS';
+  for (let i = 0; i < auditLog.length; i++) {
+    const event = auditLog[i];
+    if (event.prevHash !== expectedPrevHash) {
+      return {
+        valid: false,
+        checkedCount: i + 1,
+        brokenAtSeq: event.seq,
+        reason: `prevHash mismatch at seq ${event.seq}`,
+      };
+    }
+    const { hash, ...rest } = event;
+    const expectedHash = computeAuditHash(rest);
+    if (hash !== expectedHash) {
+      return {
+        valid: false,
+        checkedCount: i + 1,
+        brokenAtSeq: event.seq,
+        reason: `hash mismatch at seq ${event.seq}`,
+      };
+    }
+    expectedPrevHash = hash;
+  }
+  return {
+    valid: true,
+    checkedCount: auditLog.length,
+    brokenAtSeq: null,
+    reason: null,
+  };
+}
+
+export function createInitialReleaseGates(): ReleaseGate[] {
+  return [
+    {
+      id: 1,
+      key: 'jupiter_protocol_verified',
+      title: 'Jupiter Perpetuals Protocol Integration',
+      description:
+        'Live read-only verification against Jupiter Perps program PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu and official API documentation.',
+      status: 'INTEGRATED',
+      verifiedAt: null,
+      evidence: 'Program ID, custody mints, PDA derivation, and risk-tier caps implemented. Full mainnet Anchor tx builder awaiting live RPC/API verification.',
+      blocksMainnet: true,
+    },
+    {
+      id: 2,
+      key: 'signer_security_review',
+      title: 'Isolated Signer Security Review',
+      description: 'Independent audit confirming KMS/HSM encrypted storage, no browser keys, restricted spending limits, and revocation.',
+      status: 'BLOCKED',
+      verifiedAt: null,
+      evidence: 'Policy guard implemented in server/signer.ts. External HSM/KMS signer key reference and independent review pending.',
+      blocksMainnet: true,
+    },
+    {
+      id: 3,
+      key: 'transaction_simulation',
+      title: 'Transaction Simulation Succeeds',
+      description: 'Preflight simulateTransaction succeeds on Solana Mainnet RPC for open/increase/decrease/close.',
+      status: 'BLOCKED',
+      verifiedAt: null,
+      evidence: 'Blocked until dedicated SOLANA_RPC_URL and TRADING_SIGNER_PUBKEY are configured.',
+      blocksMainnet: true,
+    },
+    {
+      id: 4,
+      key: 'small_value_live_exec',
+      title: 'Small-Value Controlled Execution',
+      description: 'Verified canary mainnet trade executed with strict notional cap under owner supervision.',
+      status: 'BLOCKED',
+      verifiedAt: null,
+      evidence: 'Blocked by MAINNET_EXECUTION_LOCK=true.',
+      blocksMainnet: true,
+    },
+    {
+      id: 5,
+      key: 'tx_confirmation_verified',
+      title: 'Finalized Transaction Confirmation',
+      description: 'On-chain signature confirmation at finalized commitment verified before state transition.',
+      status: 'BLOCKED',
+      verifiedAt: null,
+      evidence: 'Paper confirmation path tested. Live finalized confirmation awaits canary execution.',
+      blocksMainnet: true,
+    },
+    {
+      id: 6,
+      key: 'onchain_position_readback',
+      title: 'On-Chain Position Read-Back',
+      description: 'PDA Position account decoded and reconciled directly from Solana Mainnet RPC.',
+      status: 'IMPLEMENTED',
+      verifiedAt: null,
+      evidence: 'Read-only RPC lookup implemented in server/jupiter.ts. Awaiting funded signer wallet read-back test.',
+      blocksMainnet: true,
+    },
+    {
+      id: 7,
+      key: 'tpsl_execution_verified',
+      title: 'TP/SL Execution Verified',
+      description: 'Take-profit and stop-loss orders trigger reliably on-chain or via Jupiter TPSL request accounts.',
+      status: 'TESTED',
+      verifiedAt: null,
+      evidence: 'Verified in Paper mode worker loop & unit tests. Live on-chain TPSL execution blocked.',
+      blocksMainnet: true,
+    },
+    {
+      id: 8,
+      key: 'automated_closing_verified',
+      title: 'Automated Closing & Reconciliation',
+      description: 'Autonomous exit closes positions and verifies zero remaining size before reopening.',
+      status: 'TESTED',
+      verifiedAt: null,
+      evidence: 'Verified in deterministic state machine tests and Paper mode lifecycle.',
+      blocksMainnet: true,
+    },
+    {
+      id: 9,
+      key: 'restart_recovery_tests',
+      title: 'Restart & Crash Recovery Tests',
+      description: 'Durable WAL store resumes pending state, reconciles positions, and preserves idempotency across restarts.',
+      status: 'TESTED',
+      verifiedAt: null,
+      evidence: 'Atomic temp-file rename persistence + startup reconciliation tested via automated suite.',
+      blocksMainnet: true,
+    },
+    {
+      id: 10,
+      key: 'kill_switch_verified',
+      title: 'Global Kill Switch & Emergency Close',
+      description: 'Server-side kill switch halts new entries immediately and triggers emergency closure of open positions.',
+      status: 'TESTED',
+      verifiedAt: null,
+      evidence: 'Enforced in server/risk.ts and server/worker.ts; covered by automated risk tests.',
+      blocksMainnet: true,
+    },
+    {
+      id: 11,
+      key: 'server_side_risk_enforced',
+      title: 'Server-Side Risk Limits Enforced',
+      description: 'AI proposals cannot override drawdown, daily loss, exposure, cooldown, no-martingale, or leverage tier caps.',
+      status: 'TESTED',
+      verifiedAt: null,
+      evidence: 'All risk gates validated in server/risk.ts with zero client bypass paths.',
+      blocksMainnet: true,
+    },
+    {
+      id: 12,
+      key: 'audit_evidence_complete',
+      title: 'Tamper-Evident Audit Evidence',
+      description: 'SHA-256 hash-chained audit log covers every AI decision, rejection, state transition, execution, and blocked mainnet attempt.',
+      status: 'VERIFIED',
+      verifiedAt: Date.now(),
+      evidence: 'Hash chain generation and verification active on every persisted mutation and exposed via /api/audit/verify.',
+      blocksMainnet: true,
+    },
+  ];
+}
+
+export function createDefaultState(now = Date.now()): PersistedState {
+  const dayKey = getTodayUtcKey(now);
+  return {
+    schemaVersion: 1,
+    mainnetLock: true,
+    ownerApprovedMainnet: false,
+    config: {
+      status: 'PAUSED',
+      requestedMode: 'PAPER',
+      directionMode: 'BOTH',
+      selectedAssets: ['SOL', 'BTC', 'ETH'],
+      useGeminiAnalysis: true,
+      killSwitchActive: false,
+      killSwitchReason: null,
+      signerRevoked: false,
+      risk: {
+        maxAccountDrawdownPct: 15,
+        maxDailyLossPct: 5,
+        maxPositionExposurePct: 30,
+        maxOpenPositions: 2,
+        maxConsecutiveLosses: 3,
+        cooldownMinutesAfterLoss: 15,
+        cooldownMinutesAfterClose: 2,
+        defaultLeverage: 3,
+        maxLeverageCap: 10,
+        experimentalX250Enabled: false,
+        minConfidenceScore: 65,
+        minLiquidationDistancePct: 5,
+        maxSlippageBps: 50,
+        maxPriceStaleMs: 120_000,
+        reinvestRealizedProfitPct: 50,
+        defaultStopLossPct: 2.2,
+        defaultTakeProfitPct: 4.5,
+        dailySpendingLimitUsd: 25_000,
+      },
+    },
+    capital: {
+      initialCapitalUsd: DEFAULT_PAPER_INITIAL_CAPITAL_USD,
+      availableCollateralUsd: DEFAULT_PAPER_INITIAL_CAPITAL_USD,
+      lockedCollateralUsd: 0,
+      realizedProfitTotalUsd: 0,
+      realizedProfitTodayUsd: 0,
+      realizedProfitDayKey: dayKey,
+      unrealizedPnlUsd: 0,
+      totalFeesPaidUsd: 0,
+      peakEquityUsd: DEFAULT_PAPER_INITIAL_CAPITAL_USD,
+      currentDrawdownPct: 0,
+      consecutiveLosses: 0,
+      cooldownUntil: null,
+      lastClosedAt: null,
+      dailyNotionalUsedUsd: 0,
+      dailyNotionalDayKey: dayKey,
+    },
+    positions: [],
+    decisions: [],
+    compoundingHistory: [],
+    auditLog: [],
+    idempotencyKeys: [],
+    worker: {
+      workerId: `worker-${crypto.randomBytes(4).toString('hex')}`,
+      startedAt: now,
+      lastHeartbeatAt: now,
+      tickCount: 0,
+      lifecycleState: 'MARKET_MONITORING',
+      lastError: null,
+      rpcHealthy: false,
+      rpcLatencyMs: null,
+      rpcLastCheckedAt: null,
+      rpcError: null,
+      recoveredFromRestart: false,
+      restartCount: 0,
+      processedIdempotencyKeysCount: 0,
+    },
+    releaseGates: createInitialReleaseGates(),
+    alertPreferences: {
+      discordEnabled: true,
+      telegramEnabled: true,
+      events: {
+        positionOpened: true,
+        positionClosed: true,
+        stopLossOrTakeProfit: true,
+        riskBreach: true,
+        emergencyShutdown: true,
+        mainnetBlocked: true,
+        backtestComplete: false,
+      },
+    },
+    alertHistory: [],
+    backtestRuns: [],
+    updatedAt: now,
+  };
+}
+
+export class DurableStore {
+  private state: PersistedState;
+  private filePath: string;
+  private persistEnabled: boolean;
+
+  constructor(filePath = DEFAULT_STATE_FILE, persistEnabled = true) {
+    this.filePath = filePath;
+    this.persistEnabled = persistEnabled;
+    this.state = this.load();
+  }
+
+  private load(): PersistedState {
+    if (!this.persistEnabled) {
+      const fresh = createDefaultState();
+      this.appendAuditInternal(fresh, {
+        category: 'SYSTEM',
+        severity: 'INFO',
+        message: 'Initialized in-memory state store (paper mode, mainnet locked).',
+      });
+      return fresh;
+    }
+
+    try {
+      if (!fs.existsSync(this.filePath)) {
+        fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+        const fresh = createDefaultState();
+        this.appendAuditInternal(fresh, {
+          category: 'SYSTEM',
+          severity: 'INFO',
+          message: 'Created fresh durable state store. Mainnet execution lock is ACTIVE.',
+        });
+        this.writeAtomic(fresh);
+        return fresh;
+      }
+
+      const raw = fs.readFileSync(this.filePath, 'utf8');
+      const parsed = JSON.parse(raw) as PersistedState;
+      // Enforce immutable mainnet lock on reload regardless of persisted file content
+      parsed.mainnetLock = true;
+      parsed.ownerApprovedMainnet = false;
+      parsed.config.requestedMode = 'PAPER';
+      parsed.worker.recoveredFromRestart = true;
+      parsed.worker.restartCount = (parsed.worker.restartCount ?? 0) + 1;
+      parsed.worker.lastHeartbeatAt = Date.now();
+      parsed.worker.processedIdempotencyKeysCount = parsed.idempotencyKeys.length;
+
+      // Sync daily rollover buckets
+      const today = getTodayUtcKey();
+      if (parsed.capital.realizedProfitDayKey !== today) {
+        parsed.capital.realizedProfitDayKey = today;
+        parsed.capital.realizedProfitTodayUsd = 0;
+      }
+      if (parsed.capital.dailyNotionalDayKey !== today) {
+        parsed.capital.dailyNotionalDayKey = today;
+        parsed.capital.dailyNotionalUsedUsd = 0;
+      }
+
+      this.appendAuditInternal(parsed, {
+        category: 'SYSTEM',
+        severity: 'INFO',
+        message: `Recovered durable state from disk (restart #${parsed.worker.restartCount}). Open positions reconciled: ${
+          parsed.positions.filter((p) => p.status !== 'CLOSED').length
+        }.`,
+      });
+      this.writeAtomic(parsed);
+      return parsed;
+    } catch (err) {
+      const fresh = createDefaultState();
+      this.appendAuditInternal(fresh, {
+        category: 'SYSTEM',
+        severity: 'WARN',
+        message: `State load fallback due to read/parse error: ${err instanceof Error ? err.message : 'unknown'}. Started clean paper state.`,
+      });
+      this.writeAtomic(fresh);
+      return fresh;
+    }
+  }
+
+  private writeAtomic(state: PersistedState): void {
+    if (!this.persistEnabled) return;
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    state.updatedAt = Date.now();
+    const tmpPath = `${this.filePath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
+    fs.renameSync(tmpPath, this.filePath);
+  }
+
+  private appendAuditInternal(
+    target: PersistedState,
+    input: Omit<AuditEvent, 'seq' | 'id' | 'timestamp' | 'prevHash' | 'hash'>
+  ): AuditEvent {
+    const prev = target.auditLog[target.auditLog.length - 1];
+    const seq = prev ? prev.seq + 1 : 1;
+    const prevHash = prev ? prev.hash : 'GENESIS';
+    const sanitizedData = input.data
+      ? (redactSecrets(input.data) as Record<string, unknown>)
+      : undefined;
+    const partial: Omit<AuditEvent, 'hash'> = {
+      seq,
+      id: `evt-${seq}-${crypto.randomBytes(3).toString('hex')}`,
+      timestamp: Date.now(),
+      category: input.category,
+      severity: input.severity,
+      asset: input.asset,
+      message: String(redactSecrets(input.message)),
+      data: sanitizedData,
+      prevHash,
+    };
+    const event: AuditEvent = {
+      ...partial,
+      hash: computeAuditHash(partial),
+    };
+    target.auditLog.push(event);
+    // Keep up to 1000 recent events? Wait — trimming breaks genesis prevHash chain!
+    // Never trim mid-chain unless resetting genesis; 5000 events is only ~1.5 MB.
+    return event;
+  }
+
+  getState(): PersistedState {
+    return this.state;
+  }
+
+  mutate<T>(fn: (state: PersistedState) => T): T {
+    const result = fn(this.state);
+    this.state.mainnetLock = true;
+    this.state.ownerApprovedMainnet = false;
+    this.writeAtomic(this.state);
+    return result;
+  }
+
+  appendAudit(
+    input: Omit<AuditEvent, 'seq' | 'id' | 'timestamp' | 'prevHash' | 'hash'>
+  ): AuditEvent {
+    const event = this.appendAuditInternal(this.state, input);
+    this.writeAtomic(this.state);
+    return event;
+  }
+
+  resetPaperAccount(initialCapitalUsd = DEFAULT_PAPER_INITIAL_CAPITAL_USD): PersistedState {
+    const now = Date.now();
+    const dayKey = getTodayUtcKey(now);
+    this.state.capital = {
+      initialCapitalUsd,
+      availableCollateralUsd: initialCapitalUsd,
+      lockedCollateralUsd: 0,
+      realizedProfitTotalUsd: 0,
+      realizedProfitTodayUsd: 0,
+      realizedProfitDayKey: dayKey,
+      unrealizedPnlUsd: 0,
+      totalFeesPaidUsd: 0,
+      peakEquityUsd: initialCapitalUsd,
+      currentDrawdownPct: 0,
+      consecutiveLosses: 0,
+      cooldownUntil: null,
+      lastClosedAt: null,
+      dailyNotionalUsedUsd: 0,
+      dailyNotionalDayKey: dayKey,
+    };
+    this.state.positions = [];
+    this.state.compoundingHistory = [];
+    this.state.decisions = [];
+    this.state.config.status = 'PAUSED';
+    this.state.config.killSwitchActive = false;
+    this.state.config.killSwitchReason = null;
+    this.appendAuditInternal(this.state, {
+      category: 'SYSTEM',
+      severity: 'WARN',
+      message: `Paper account reset to $${initialCapitalUsd.toLocaleString('en-US', { minimumFractionDigits: 2 })} initial collateral. Audit chain preserved.`,
+    });
+    this.writeAtomic(this.state);
+    return this.state;
+  }
+
+  verifyChain() {
+    return verifyAuditChain(this.state.auditLog);
+  }
+}

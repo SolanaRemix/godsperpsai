@@ -1,0 +1,500 @@
+export type AssetSymbol = 'SOL' | 'BTC' | 'ETH';
+export type DirectionMode = 'LONG' | 'SHORT' | 'BOTH';
+export type TradeSide = 'LONG' | 'SHORT';
+export type DecisionAction = 'LONG' | 'SHORT' | 'HOLD' | 'CLOSE';
+export type ExecutionMode = 'PAPER' | 'MAINNET';
+export type AutopilotStatus = 'RUNNING' | 'PAUSED' | 'STOPPED';
+
+export type LifecycleState =
+  | 'MARKET_MONITORING'
+  | 'SIGNAL_VALIDATION'
+  | 'RISK_VALIDATION'
+  | 'POSITION_QUOTE'
+  | 'TRANSACTION_BUILD'
+  | 'SECURE_SIGNING'
+  | 'TRANSACTION_EXECUTION'
+  | 'CONFIRMATION'
+  | 'ON_CHAIN_POSITION_READBACK'
+  | 'POSITION_MONITORING'
+  | 'EXIT_EVALUATION'
+  | 'VERIFIED_POSITION_CLOSURE'
+  | 'COOLDOWN'
+  | 'NEW_MARKET_ANALYSIS'
+  | 'REOPEN_QUALIFIED';
+
+export type ImplementationStatus =
+  | 'PLANNED'
+  | 'IMPLEMENTED'
+  | 'INTEGRATED'
+  | 'TESTED'
+  | 'VERIFIED'
+  | 'BLOCKED';
+
+export interface Candle {
+  timestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface TechnicalIndicators {
+  ema9: number | null;
+  ema21: number | null;
+  ema50: number | null;
+  ema200: number | null;
+  rsi14: number | null;
+  macd: {
+    line: number | null;
+    signal: number | null;
+    histogram: number | null;
+  };
+  atr14: number | null;
+  atrPct: number | null;
+  volumeRatio20: number | null;
+  trendBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  volatilityRegime: 'LOW' | 'NORMAL' | 'ELEVATED' | 'EXTREME';
+  reversalWarning: boolean;
+}
+
+export interface MarketSnapshot {
+  asset: AssetSymbol;
+  price: number;
+  change24hPct: number;
+  high24h: number;
+  low24h: number;
+  volume24hUsd: number;
+  source: string;
+  fundingRateHourlyBps: number;
+  borrowRateHourlyBps: number;
+  liquidityTier: 'DEEP' | 'NORMAL' | 'THIN';
+  estimatedSlippageBps: number;
+  timestamp: number;
+  stale: boolean;
+  error: string | null;
+  indicators: TechnicalIndicators;
+  candles: Candle[];
+}
+
+export interface AIDecision {
+  id: string;
+  asset: AssetSymbol;
+  timestamp: number;
+  action: DecisionAction;
+  confidence: number; // 0..100
+  engineSource: 'HYBRID_GEMINI' | 'DETERMINISTIC_ONLY';
+  aiModel: string | null;
+  aiError: string | null;
+  entryPrice: number;
+  entryConditions: string;
+  stopLossPrice: number | null;
+  takeProfitPrice: number | null;
+  recommendedLeverage: number;
+  expectedFeeUsd: number;
+  expectedFeeBps: number;
+  estimatedLiquidationPrice: number | null;
+  maxPermittedPositionUsd: number;
+  reason: string;
+  riskApproved: boolean;
+  riskRejectionReasons: string[];
+  deterministicScore: number; // -100..+100
+}
+
+export interface JupiterQuote {
+  asset: AssetSymbol;
+  side: TradeSide;
+  collateralUsd: number;
+  sizeUsd: number;
+  leverage: number;
+  entryPrice: number;
+  markPrice: number;
+  priceImpactBps: number;
+  openFeeUsd: number;
+  closeFeeUsd: number;
+  borrowFeeHourlyUsd: number;
+  estimatedLiquidationPrice: number;
+  liquidationDistancePct: number;
+  maxAllowedLeverageForSize: number;
+  protocolProgramId: string;
+  custodyPubkey: string;
+  collateralCustodyPubkey: string;
+  timestamp: number;
+}
+
+export interface Position {
+  id: string;
+  idempotencyKey: string;
+  mode: ExecutionMode;
+  asset: AssetSymbol;
+  side: TradeSide;
+  status: 'OPEN' | 'CLOSING' | 'CLOSED';
+  entryPrice: number;
+  markPrice: number;
+  sizeUsd: number;
+  collateralUsd: number;
+  leverage: number;
+  liquidationPrice: number;
+  stopLossPrice: number;
+  takeProfitPrice: number;
+  openFeeUsd: number;
+  accumulatedBorrowFeeUsd: number;
+  unrealizedPnlUsd: number;
+  realizedPnlUsd: number | null;
+  openedAt: number;
+  closedAt: number | null;
+  closeReason: string | null;
+  openTxSignature: string | null;
+  closeTxSignature: string | null;
+  onChainVerified: boolean;
+  positionPda: string;
+  lifecycleState: LifecycleState;
+  decisionId: string;
+}
+
+export interface CompoundingEntry {
+  id: string;
+  timestamp: number;
+  positionId: string;
+  realizedPnlUsd: number;
+  reinvestPct: number;
+  reinvestedUsd: number;
+  reservedUsd: number;
+  capitalBeforeUsd: number;
+  capitalAfterUsd: number;
+  verifiedRealizedOnly: true;
+}
+
+export interface RiskConfig {
+  maxAccountDrawdownPct: number; // e.g., 15
+  maxDailyLossPct: number; // e.g., 5
+  maxPositionExposurePct: number; // e.g., 35 of equity per position (collateral)
+  maxOpenPositions: number; // e.g., 2
+  maxConsecutiveLosses: number; // e.g., 3
+  cooldownMinutesAfterLoss: number; // e.g., 15
+  cooldownMinutesAfterClose: number; // e.g., 3
+  defaultLeverage: number; // conservative default e.g., 3
+  maxLeverageCap: number; // user cap, default 10, max 250 only if experimentalX250Enabled=true
+  experimentalX250Enabled: boolean; // MUST default to false
+  minConfidenceScore: number; // e.g., 65
+  minLiquidationDistancePct: number; // e.g., 4
+  maxSlippageBps: number; // e.g., 50
+  maxPriceStaleMs: number; // e.g., 60_000
+  reinvestRealizedProfitPct: number; // e.g., 50 (only verified realized profits)
+  defaultStopLossPct: number; // e.g., 2.5 price move
+  defaultTakeProfitPct: number; // e.g., 5.0 price move
+  dailySpendingLimitUsd: number; // signer spend cap
+}
+
+export interface AutopilotConfig {
+  status: AutopilotStatus;
+  requestedMode: ExecutionMode;
+  directionMode: DirectionMode;
+  selectedAssets: AssetSymbol[];
+  useGeminiAnalysis: boolean;
+  killSwitchActive: boolean;
+  killSwitchReason: string | null;
+  signerRevoked: boolean;
+  risk: RiskConfig;
+}
+
+export interface CapitalState {
+  initialCapitalUsd: number;
+  availableCollateralUsd: number;
+  lockedCollateralUsd: number;
+  realizedProfitTotalUsd: number;
+  realizedProfitTodayUsd: number;
+  realizedProfitDayKey: string;
+  unrealizedPnlUsd: number;
+  totalFeesPaidUsd: number;
+  peakEquityUsd: number;
+  currentDrawdownPct: number;
+  consecutiveLosses: number;
+  cooldownUntil: number | null;
+  lastClosedAt: number | null;
+  dailyNotionalUsedUsd: number;
+  dailyNotionalDayKey: string;
+}
+
+export type AuditSeverity = 'INFO' | 'WARN' | 'RISK' | 'CRITICAL' | 'BLOCKED';
+
+export interface AuditEvent {
+  seq: number;
+  id: string;
+  timestamp: number;
+  category:
+    | 'AI_DECISION'
+    | 'TRADE_REJECTED'
+    | 'STATE_TRANSITION'
+    | 'ORDER_SUBMITTED'
+    | 'ORDER_CONFIRMED'
+    | 'POSITION_CLOSED'
+    | 'RISK_INTERVENTION'
+    | 'MAINNET_BLOCKED'
+    | 'SYSTEM'
+    | 'SECURITY';
+  severity: AuditSeverity;
+  asset?: AssetSymbol;
+  message: string;
+  data?: Record<string, unknown>;
+  prevHash: string;
+  hash: string;
+}
+
+export interface ReleaseGate {
+  id: number;
+  key: string;
+  title: string;
+  description: string;
+  status: ImplementationStatus;
+  verifiedAt: number | null;
+  evidence: string;
+  blocksMainnet: true;
+}
+
+export interface WorkerHealth {
+  workerId: string;
+  startedAt: number;
+  lastHeartbeatAt: number;
+  tickCount: number;
+  lifecycleState: LifecycleState;
+  lastError: string | null;
+  rpcHealthy: boolean;
+  rpcLatencyMs: number | null;
+  rpcLastCheckedAt: number | null;
+  rpcError: string | null;
+  recoveredFromRestart: boolean;
+  restartCount: number;
+  processedIdempotencyKeysCount: number;
+}
+
+export type AlertChannelType = 'DISCORD' | 'TELEGRAM';
+
+export type AlertEventKey =
+  | 'positionOpened'
+  | 'positionClosed'
+  | 'stopLossOrTakeProfit'
+  | 'riskBreach'
+  | 'emergencyShutdown'
+  | 'mainnetBlocked'
+  | 'backtestComplete';
+
+export interface AlertPreferences {
+  discordEnabled: boolean;
+  telegramEnabled: boolean;
+  events: Record<AlertEventKey, boolean>;
+}
+
+export interface AlertDeliveryRecord {
+  id: string;
+  timestamp: number;
+  channel: AlertChannelType;
+  eventKey: AlertEventKey | 'test';
+  severity: AuditSeverity;
+  title: string;
+  status: 'SENT' | 'FAILED' | 'SKIPPED';
+  httpStatus: number | null;
+  latencyMs: number | null;
+  error: string | null;
+}
+
+export interface AlertStatusPublic {
+  preferences: AlertPreferences;
+  discordConfigured: boolean;
+  discordSource: 'ENV' | 'MEMORY' | 'NONE';
+  discordMasked: string | null;
+  telegramConfigured: boolean;
+  telegramSource: 'ENV' | 'MEMORY' | 'NONE';
+  telegramBotMasked: string | null;
+  telegramChatMasked: string | null;
+  history: AlertDeliveryRecord[];
+}
+
+export type BacktestTimeframe = '15m' | '1h' | '4h';
+
+export interface BacktestTrade {
+  id: string;
+  asset: AssetSymbol;
+  side: TradeSide;
+  entryTimestamp: number;
+  exitTimestamp: number;
+  entryPrice: number;
+  exitPrice: number;
+  collateralUsd: number;
+  sizeUsd: number;
+  leverage: number;
+  feesUsd: number;
+  netPnlUsd: number;
+  returnPct: number;
+  closeReason: 'TAKE_PROFIT_HIT' | 'STOP_LOSS_HIT' | 'LIQUIDATION_TRIGGERED' | 'TREND_REVERSAL_EXIT' | 'END_OF_DATA';
+  barsHeld: number;
+}
+
+export interface BacktestEquityPoint {
+  timestamp: number;
+  equityUsd: number;
+  drawdownPct: number;
+  benchmarkEquityUsd: number;
+}
+
+export interface BacktestAssetSummary {
+  asset: AssetSymbol;
+  source: string;
+  bars: number;
+  trades: number;
+  winRatePct: number;
+  netPnlUsd: number;
+  buyAndHoldPct: number;
+}
+
+export interface BacktestAIReview {
+  engineSource: 'HYBRID_GEMINI' | 'DETERMINISTIC_ONLY';
+  model: string | null;
+  error: string | null;
+  summary: string;
+  strengths: string[];
+  risks: string[];
+  recommendations: string[];
+}
+
+export interface BacktestRunResult {
+  id: string;
+  createdAt: number;
+  assets: AssetSymbol[];
+  timeframe: BacktestTimeframe;
+  lookbackBars: number;
+  initialCapitalUsd: number;
+  finalEquityUsd: number;
+  totalReturnUsd: number;
+  totalReturnPct: number;
+  benchmarkReturnPct: number;
+  winRatePct: number;
+  totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  longTrades: number;
+  longWinRatePct: number;
+  shortTrades: number;
+  shortWinRatePct: number;
+  profitFactor: number | null;
+  expectancyUsd: number;
+  maxDrawdownPct: number;
+  sharpeRatio: number | null;
+  totalFeesUsd: number;
+  avgBarsHeld: number;
+  signalsEvaluated: number;
+  signalsRejected: number;
+  rejectionBreakdown: Record<string, number>;
+  assetSummaries: BacktestAssetSummary[];
+  equityCurve: BacktestEquityPoint[];
+  trades: BacktestTrade[];
+  riskConfigUsed: Pick<
+    RiskConfig,
+    | 'defaultLeverage'
+    | 'maxLeverageCap'
+    | 'experimentalX250Enabled'
+    | 'maxAccountDrawdownPct'
+    | 'maxDailyLossPct'
+    | 'maxPositionExposurePct'
+    | 'maxConsecutiveLosses'
+    | 'minConfidenceScore'
+    | 'reinvestRealizedProfitPct'
+  >;
+  aiReview: BacktestAIReview;
+}
+
+export interface PersistedState {
+  schemaVersion: number;
+  mainnetLock: true; // Compile-time and runtime immutable lock until owner release gate sign-off
+  ownerApprovedMainnet: false;
+  config: AutopilotConfig;
+  capital: CapitalState;
+  positions: Position[];
+  decisions: AIDecision[];
+  compoundingHistory: CompoundingEntry[];
+  auditLog: AuditEvent[];
+  idempotencyKeys: string[];
+  worker: WorkerHealth;
+  releaseGates: ReleaseGate[];
+  alertPreferences?: AlertPreferences;
+  alertHistory?: AlertDeliveryRecord[];
+  backtestRuns?: BacktestRunResult[];
+  updatedAt: number;
+}
+
+export interface RiskEvaluationResult {
+  approved: boolean;
+  reasons: string[];
+  effectiveLeverage: number;
+  collateralUsd: number;
+  positionSizeUsd: number;
+  liquidationPrice: number | null;
+  liquidationDistancePct: number | null;
+  stopLossPrice: number | null;
+  takeProfitPrice: number | null;
+}
+
+export const JUPITER_PERPS_PROGRAM_ID = 'PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu';
+
+// Core JLP pool custody mints & documented Solana Mainnet addresses
+export const JUPITER_CUSTODY_INFO: Record<
+  AssetSymbol | 'USDC',
+  {
+    symbol: string;
+    mint: string;
+    decimals: number;
+    maxUiLeverage: number;
+    maxSizeTierTable: Array<{ maxSizeUsd: number; maxLeverage: number }>;
+  }
+> = {
+  SOL: {
+    symbol: 'SOL',
+    mint: 'So11111111111111111111111111111111111111112',
+    decimals: 9,
+    maxUiLeverage: 250,
+    // Risk-tier inverse leverage cap mirroring Jupiter Perps documentation
+    maxSizeTierTable: [
+      { maxSizeUsd: 25_000, maxLeverage: 250 },
+      { maxSizeUsd: 100_000, maxLeverage: 100 },
+      { maxSizeUsd: 500_000, maxLeverage: 50 },
+      { maxSizeUsd: 2_000_000, maxLeverage: 25 },
+      { maxSizeUsd: Number.POSITIVE_INFINITY, maxLeverage: 10 },
+    ],
+  },
+  BTC: {
+    symbol: 'wBTC',
+    mint: '3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh',
+    decimals: 8,
+    maxUiLeverage: 250,
+    maxSizeTierTable: [
+      { maxSizeUsd: 50_000, maxLeverage: 250 },
+      { maxSizeUsd: 250_000, maxLeverage: 100 },
+      { maxSizeUsd: 1_000_000, maxLeverage: 50 },
+      { maxSizeUsd: 4_000_000, maxLeverage: 25 },
+      { maxSizeUsd: Number.POSITIVE_INFINITY, maxLeverage: 10 },
+    ],
+  },
+  ETH: {
+    symbol: 'wETH',
+    mint: '7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs',
+    decimals: 8,
+    maxUiLeverage: 250,
+    maxSizeTierTable: [
+      { maxSizeUsd: 35_000, maxLeverage: 250 },
+      { maxSizeUsd: 150_000, maxLeverage: 100 },
+      { maxSizeUsd: 750_000, maxLeverage: 50 },
+      { maxSizeUsd: 3_000_000, maxLeverage: 25 },
+      { maxSizeUsd: Number.POSITIVE_INFINITY, maxLeverage: 10 },
+    ],
+  },
+  USDC: {
+    symbol: 'USDC',
+    mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+    decimals: 6,
+    maxUiLeverage: 1,
+    maxSizeTierTable: [{ maxSizeUsd: Number.POSITIVE_INFINITY, maxLeverage: 1 }],
+  },
+};
+
+export const JLP_POOL_PUBKEY_SEED = 'pool';
+export const DEFAULT_PAPER_INITIAL_CAPITAL_USD = 10_000;

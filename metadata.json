@@ -1,0 +1,6 @@
+{
+  "name": "GODS PERPS AI",
+  "description": "Autonomous Jupiter Perpetuals trading engine with hybrid AI market analysis, deterministic risk controls, isolated signer architecture, and strict mainnet release gates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
