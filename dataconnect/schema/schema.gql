@@ -18,6 +18,7 @@ type User @table(name: "users", key: "id") {
 type UserWallet @table(name: "user_wallets", key: "id") {
   id: String!
   userId: String! @col(name: "user_id")
+  user: User! @ref(fields: "userId", references: "id")
   network: String!
   publicKey: String! @col(name: "public_key")
   status: String!
@@ -28,6 +29,7 @@ type UserWallet @table(name: "user_wallets", key: "id") {
 type AutomationSession @table(name: "automation_sessions", key: "id") {
   id: String!
   userId: String! @col(name: "user_id")
+  user: User! @ref(fields: "userId", references: "id")
   username: String!
   network: String!
   durationHours: Int! @col(name: "duration_hours")
@@ -46,6 +48,7 @@ type LedgerJournalEntry @table(name: "ledger_journal_entries", key: "id") {
   id: String!
   idempotencyKey: String! @col(name: "idempotency_key")
   userId: String! @col(name: "user_id")
+  user: User! @ref(fields: "userId", references: "id")
   network: String!
   entryType: String! @col(name: "entry_type")
   referenceId: String @col(name: "reference_id")
@@ -59,6 +62,7 @@ type LedgerJournalEntry @table(name: "ledger_journal_entries", key: "id") {
 type FinancialReconciliation @table(name: "financial_reconciliations", key: "id") {
   id: String!
   userId: String! @col(name: "user_id")
+  user: User! @ref(fields: "userId", references: "id")
   network: String!
   ledgerBalanceUsd: Float! @col(name: "ledger_balance_usd")
   walletBalanceUsd: Float! @col(name: "wallet_balance_usd")

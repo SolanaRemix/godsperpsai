@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { adminAuth } from '../src/lib/firebase-admin.ts';
+import { adminAppCheck, adminAuth } from '../src/lib/firebase-admin.ts';
 import { logStructured } from './env.ts';
 import { getDetectedGcpRuntimeSync } from './gcpKms.ts';
 import { UserRole } from './types.ts';
@@ -241,17 +241,28 @@ export async function verifyFirebaseIdToken(
   }
 }
 
-/**
- * Validates presence and structural integrity of a Firebase App Check JWT header
- * when FIREBASE_APP_CHECK_ENFORCED=true.
- */
-export function validateAppCheckHeader(headerValue: string | undefined): {
+export interface AppCheckVerificationResult {
   enforced: boolean;
   ok: boolean;
+  appId?: string;
   reason?: string;
-} {
-  const enforced = isFirebaseAppCheckEnforced();
+}
+
+export type AppCheckVerifierFn = (token: string) => Promise<{ appId: string }>;
+
+/**
+ * Cryptographically verifies a Firebase App Check JWT header using the official
+ * Firebase Admin SDK (`adminAppCheck.verifyToken`) whenever
+ * FIREBASE_APP_CHECK_ENFORCED=true (or when `forceEnforce` is explicitly set).
+ * Fails closed on missing, malformed, forged, unsigned, expired, or wrong-project tokens.
+ */
+export async function verifyAppCheckToken(
+  headerValue: string | undefined,
+  options?: { forceEnforce?: boolean; verifier?: AppCheckVerifierFn }
+): Promise<AppCheckVerificationResult> {
+  const enforced = options?.forceEnforce ?? isFirebaseAppCheckEnforced();
   if (!enforced) return { enforced: false, ok: true };
+
   const token = (headerValue ?? '').trim();
   if (!token) {
     return {
@@ -261,29 +272,38 @@ export function validateAppCheckHeader(headerValue: string | undefined): {
     };
   }
   const parts = token.split('.');
-  if (parts.length !== 3) {
+  if (parts.length !== 3 || parts.some((p) => !p)) {
     return {
       enforced: true,
       ok: false,
       reason: 'Malformed X-Firebase-AppCheck token.',
     };
   }
-  const payload = decodeBase64UrlJson<Record<string, unknown>>(parts[1]);
-  const projectId = getFirebaseProjectId();
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (
-    !payload ||
-    typeof payload.exp !== 'number' ||
-    payload.exp <= nowSec ||
-    (projectId &&
-      Array.isArray(payload.aud) &&
-      !payload.aud.some((a) => String(a).includes(projectId)))
-  ) {
+
+  try {
+    const verifier: AppCheckVerifierFn =
+      options?.verifier ?? (async (t: string) => adminAppCheck.verifyToken(t));
+    const verified = await verifier(token);
+    if (!verified || typeof verified.appId !== 'string' || !verified.appId.trim()) {
+      return {
+        enforced: true,
+        ok: false,
+        reason: 'Firebase App Check verification returned an empty appId.',
+      };
+    }
+    return {
+      enforced: true,
+      ok: true,
+      appId: verified.appId,
+    };
+  } catch (err) {
+    logStructured('warn', 'firebase_app_check_verify_failed', {
+      message: err instanceof Error ? err.message : 'invalid_token',
+    });
     return {
       enforced: true,
       ok: false,
-      reason: 'Expired or invalid X-Firebase-AppCheck attestation token.',
+      reason: 'Invalid, forged, or expired X-Firebase-AppCheck attestation token.',
     };
   }
-  return { enforced: true, ok: true };
 }

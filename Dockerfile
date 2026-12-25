@@ -1,5 +1,5 @@
-# GODS PERPS AI V1.5 — Bun-Compatible Reproducible Multi-Stage Cloud Run Dockerfile
-FROM oven/bun:1.2-alpine AS builder
+# GODS PERPS AI V1.5.1 — Bun-Compatible Reproducible Multi-Stage Cloud Run Dockerfile
+FROM oven/bun:1.4-alpine AS builder
 WORKDIR /app
 
 COPY package.json bun.lock ./
@@ -8,7 +8,7 @@ RUN bun install --frozen-lockfile
 COPY . .
 RUN bun run build
 
-FROM oven/bun:1.2-alpine AS runner
+FROM oven/bun:1.4-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=8080
@@ -22,6 +22,8 @@ RUN bun install --frozen-lockfile --production
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server ./server
 COPY --from=builder /app/server.ts ./server.ts
+COPY --from=builder /app/src ./src
+COPY --from=builder /app/firebase-applet-config.json ./firebase-applet-config.json
 COPY --from=builder /app/migrations ./migrations
 COPY --from=builder /app/scripts ./scripts
 COPY --from=builder /app/*.md ./

@@ -16,8 +16,10 @@ query GetMyProfile @auth(level: USER) {
   }
 }
 
-query ListMyWallets($userId: String!, $network: String!) @auth(level: USER) {
-  userWallets(where: { userId: { eq: $userId }, network: { eq: $network } }) {
+query ListMyWallets($network: String!) @auth(level: USER) {
+  userWallets(
+    where: { user: { firebaseUid: { eq_expr: "auth.uid" } }, network: { eq: $network } }
+  ) {
     id
     userId
     network
@@ -28,9 +30,9 @@ query ListMyWallets($userId: String!, $network: String!) @auth(level: USER) {
   }
 }
 
-query ListMyAutomationSessions($userId: String!, $network: String!) @auth(level: USER) {
+query ListMyAutomationSessions($network: String!) @auth(level: USER) {
   automationSessions(
-    where: { userId: { eq: $userId }, network: { eq: $network } }
+    where: { user: { firebaseUid: { eq_expr: "auth.uid" } }, network: { eq: $network } }
     orderBy: [{ startedAt: DESC }]
     limit: 20
   ) {
@@ -49,9 +51,9 @@ query ListMyAutomationSessions($userId: String!, $network: String!) @auth(level:
   }
 }
 
-query ListMyLedgerEntries($userId: String!, $network: String!) @auth(level: USER) {
+query ListMyLedgerEntries($network: String!) @auth(level: USER) {
   ledgerJournalEntries(
-    where: { userId: { eq: $userId }, network: { eq: $network } }
+    where: { user: { firebaseUid: { eq_expr: "auth.uid" } }, network: { eq: $network } }
     orderBy: [{ createdAt: DESC }]
     limit: 50
   ) {
@@ -63,5 +65,22 @@ query ListMyLedgerEntries($userId: String!, $network: String!) @auth(level: USER
     totalCreditUsd
     balancedVerified
     createdAt
+  }
+}
+
+query ListMyReconciliations($network: String!) @auth(level: USER) {
+  financialReconciliations(
+    where: { user: { firebaseUid: { eq_expr: "auth.uid" } }, network: { eq: $network } }
+    orderBy: [{ reconciledAt: DESC }]
+    limit: 20
+  ) {
+    id
+    network
+    ledgerBalanceUsd
+    walletBalanceUsd
+    discrepancyUsd
+    doubleEntryBalanced
+    status
+    reconciledAt
   }
 }

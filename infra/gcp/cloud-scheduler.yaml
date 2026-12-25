@@ -1,37 +1,45 @@
-# GODS PERPS AI V1.5 — Google Cloud Scheduler Durable Worker Triggers
+# GODS PERPS AI V1.5.1 — Google Cloud Scheduler Durable Worker Triggers Template
+# Render with your deployed values before applying:
+#   __CLOUD_RUN_URL__      e.g. https://gods-perps-api-<service-hash>.a.run.app
+#   __GCP_REGION__         e.g. us-west1
+#   __SCHEDULER_SA_EMAIL__ dedicated Cloud Scheduler invoker service account
 # Never relies on a long-lived browser HTTP connection for 1h/4h/8h/24h automation sessions.
-# Each trigger authenticates via Secret Manager header or OIDC service account and acquires
-# a PostgreSQL distributed lock (`worker_execution_locks`) so duplicate runs never double-execute.
+# Each trigger authenticates via Google Cloud OIDC token (and/or Secret Manager X-Worker-Secret
+# injected at deploy time) and acquires a PostgreSQL distributed lock (`worker_execution_locks`)
+# so duplicate runs never double-execute.
 jobs:
   - name: gods-perps-market-tick
-    region: us-central1
+    region: __GCP_REGION__
     schedule: "* * * * *"
     timeZone: "Etc/UTC"
     description: "Refreshes live Solana perpetuals market data and Smart Money observations."
     httpTarget:
-      uri: "https://gods-perps-api-YOUR_HASH-uc.a.run.app/api/internal/workers/market-tick"
+      uri: "__CLOUD_RUN_URL__/api/internal/workers/market-tick"
       httpMethod: POST
-      headers:
-        X-Worker-Secret: "${SECRET_WORKER_DISPATCH_SECRET}"
+      oidcToken:
+        serviceAccountEmail: "__SCHEDULER_SA_EMAIL__"
+        audience: "__CLOUD_RUN_URL__"
 
   - name: gods-perps-execution-tick
-    region: us-central1
+    region: __GCP_REGION__
     schedule: "* * * * *"
     timeZone: "Etc/UTC"
     description: "Evaluates dynamic AI signals, enforces 1h/4h/8h/24h session expiration, and executes risk-approved orders."
     httpTarget:
-      uri: "https://gods-perps-api-YOUR_HASH-uc.a.run.app/api/internal/workers/execution-tick"
+      uri: "__CLOUD_RUN_URL__/api/internal/workers/execution-tick"
       httpMethod: POST
-      headers:
-        X-Worker-Secret: "${SECRET_WORKER_DISPATCH_SECRET}"
+      oidcToken:
+        serviceAccountEmail: "__SCHEDULER_SA_EMAIL__"
+        audience: "__CLOUD_RUN_URL__"
 
   - name: gods-perps-reconcile-tick
-    region: us-central1
+    region: __GCP_REGION__
     schedule: "*/5 * * * *"
     timeZone: "Etc/UTC"
     description: "Reconciles double-entry PostgreSQL ledger balances against wallet state and position read-back."
     httpTarget:
-      uri: "https://gods-perps-api-YOUR_HASH-uc.a.run.app/api/internal/workers/reconcile-tick"
+      uri: "__CLOUD_RUN_URL__/api/internal/workers/reconcile-tick"
       httpMethod: POST
-      headers:
-        X-Worker-Secret: "${SECRET_WORKER_DISPATCH_SECRET}"
+      oidcToken:
+        serviceAccountEmail: "__SCHEDULER_SA_EMAIL__"
+        audience: "__CLOUD_RUN_URL__"

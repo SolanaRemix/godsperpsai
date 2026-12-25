@@ -1,4 +1,4 @@
-name: GODS PERPS AI V1.5 CI
+name: GODS PERPS AI V1.5.1 CI
 
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.4.5"
 
       - name: Cache Bun packages
         uses: actions/cache@v4
@@ -72,4 +72,5 @@ jobs:
           sleep 4
           curl -fsS http://127.0.0.1:8080/api/health | grep -q '"mainnetLock":true'
           curl -fsS http://127.0.0.1:8080/api/ready | grep -q '"ready":true'
+          curl -fsS http://127.0.0.1:8080/api/gcp/status | grep -q '"mainnetLock":true'
           docker rm -f gods-ci-test

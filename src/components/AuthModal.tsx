@@ -115,40 +115,6 @@ export function AuthModal({
     }
   }
 
-  async function handleGoogleSignIn() {
-    setError(null);
-    setInfoMsg(null);
-    setBusy(true);
-    try {
-      const cred = await signInWithGoogle();
-      const idToken = await cred.user.getIdToken();
-      setAuthToken(idToken);
-      const res = await fetch('/api/auth/firebase-sync', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        user?: AuthUserPublic;
-        error?: string;
-      };
-      if (!res.ok || !data.user) {
-        setAuthToken(null);
-        throw new Error(data.error || 'Firebase sign-in sync failed.');
-      }
-      await onAuthenticated();
-      onNotify(`Signed in with Google as ${data.user.username} (${data.user.role}).`, 'info');
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google Sign-In failed.');
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function handleClaimOwner(e: React.FormEvent) {
     e.preventDefault();
     setError(null);

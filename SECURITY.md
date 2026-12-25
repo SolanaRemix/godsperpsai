@@ -23,3 +23,10 @@ GODS PERPS AI's native self-hosted Solana Smart Wallet encrypts user keypairs at
 2. **Zero Static Cloud Keys**: Cloud Run uses Workload Identity metadata tokens for Cloud KMS & Secret Manager; GitHub Actions uses keyless Workload Identity Federation (`id-token: write`).
 3. **Custody Honesty**: Native AES-256-GCM / KMS wallets explicitly disclose `SERVER_ENCRYPTED_CUSTODIAL_VAULT` (`pureSelfCustody: false`) and isolate automated trading keys from withdrawal permissions.
 4. **Mainnet Lock**: `MAINNET_EXECUTION_LOCK=true` remains enforced across runtime, Dockerfile, Cloud Run YAML, and CI/CD pipelines.
+
+---
+
+## V1.5.1 Security Hardening
+1. **Cryptographic App Check Verification**: `verifyAppCheckToken()` verifies tokens through `firebase-admin/app-check` (`adminAppCheck.verifyToken`) instead of structural header decoding, failing closed on missing, malformed, unsigned, forged, or expired tokens when `FIREBASE_APP_CHECK_ENFORCED=true`.
+2. **Tenant-Locked SQL Connect**: All read-only queries in `dataconnect/connector/queries.gql` remove client-supplied `$userId` parameters and bind strictly to the authenticated caller via `user: { firebaseUid: { eq_expr: "auth.uid" } }`.
+3. **Cloud KMS Envelope Helpers**: `server/walletVault.ts` wraps per-wallet AES-256-GCM DEKs via Cloud KMS with strict AAD binding (`version`, `userId`, `walletId`, `network`, `keyRole`, `publicKey`) and fails closed when KMS is unreachable or metadata mismatches.

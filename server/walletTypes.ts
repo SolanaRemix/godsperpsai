@@ -223,6 +223,9 @@ export interface EncryptedWalletKeyRecord {
   authTagB64: string;
   ciphertextB64: string;
   aadHash: string;
+  envelopeMode?: 'LOCAL_HKDF' | 'GCP_KMS_ENVELOPE';
+  kmsKeyVersion?: string | null;
+  wrappedDekB64?: string | null;
   createdAt: number;
   rotatedAt: number | null;
 }

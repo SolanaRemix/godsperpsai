@@ -44,7 +44,6 @@ import { createWalletProviderFromEnv } from './server/walletProvider.ts';
 import { SmartWalletService } from './server/walletService.ts';
 import { AutopilotWorker } from './server/worker.ts';
 import { upsertFirebaseUserDrizzle } from './src/db/users.ts';
-import { upsertFirebaseUserDrizzle } from './src/db/users.ts';
 
 const isProd = process.env.NODE_ENV === 'production';
 

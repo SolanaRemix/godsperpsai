@@ -3,7 +3,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { getSessionSecret } from './env.ts';
 import {
   getFirebaseAuthStatus,
-  validateAppCheckHeader,
+  verifyAppCheckToken,
   VerifiedFirebaseToken,
   verifyFirebaseIdToken,
 } from './firebaseAuth.ts';
@@ -1026,9 +1026,9 @@ export class AuthService {
   }
 
   attachAuthUser = async (req: AuthedRequest, res: Response, next: NextFunction) => {
-    // Optional Firebase App Check enforcement on protected API mutations
+    // Optional cryptographic Firebase App Check enforcement on protected API mutations
     if (req.path.startsWith('/api/') && req.method !== 'GET' && !req.path.startsWith('/api/internal/')) {
-      const appCheck = validateAppCheckHeader(
+      const appCheck = await verifyAppCheckToken(
         typeof req.headers['x-firebase-appcheck'] === 'string'
           ? req.headers['x-firebase-appcheck']
           : undefined

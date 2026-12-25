@@ -5,6 +5,7 @@ import {
   Transaction,
   VersionedTransaction,
 } from '@solana/web3.js';
+import { gcpKmsDecrypt, gcpKmsEncrypt, getCloudKmsKeyResourceName } from './gcpKms.ts';
 import { NetworkMode } from './types.ts';
 import {
   AuthenticatedRecoveryBundle,
@@ -740,5 +741,203 @@ export async function restoreVaultKeysFromRecoveryBackup(params: {
     zeroBuffer(plaintext);
     zeroBuffer(primarySec);
     zeroBuffer(tradingSec);
+  }
+}
+
+export interface KmsEnvelopeTransport {
+  encrypt(
+    plaintext: Buffer,
+    aad?: Buffer
+  ): Promise<{ ok: boolean; ciphertextBase64?: string; keyVersion?: string; error?: string }>;
+  decrypt(
+    ciphertextBase64: string,
+    aad?: Buffer
+  ): Promise<{ ok: boolean; plaintext?: Buffer; error?: string }>;
+}
+
+const defaultGcpKmsTransport: KmsEnvelopeTransport = {
+  encrypt: gcpKmsEncrypt,
+  decrypt: gcpKmsDecrypt,
+};
+
+/**
+ * Generates a fresh 32-byte Data Encryption Key (DEK), wraps it via Google Cloud KMS
+ * using strict vault AAD binding (version, userId, walletId, network, keyRole, publicKey),
+ * and encrypts the 64-byte Solana secret key using AES-256-GCM.
+ * Fails closed when Cloud KMS is unavailable or returns an error.
+ */
+export async function encryptSecretKeyWithCloudKmsEnvelope(params: {
+  secretKey: Uint8Array;
+  publicKey: string;
+  userId: string;
+  walletId: string;
+  network: NetworkMode;
+  keyRole: WalletKeyRole;
+  version?: number;
+  id?: string;
+  transport?: KmsEnvelopeTransport;
+}): Promise<EncryptedWalletKeyRecord> {
+  if (params.secretKey.length !== SOLANA_SECRET_KEY_BYTES) {
+    throw new Error('KMS_ENVELOPE_FAILED: Invalid Solana secret key byte length.');
+  }
+  new PublicKey(params.publicKey);
+  const version = params.version ?? getWalletEncryptionVersion();
+  const salt = crypto.randomBytes(SALT_BYTES);
+  const nonce = crypto.randomBytes(NONCE_BYTES);
+  const dek = crypto.randomBytes(MASTER_KEY_BYTES);
+  const aad = buildVaultAad({
+    version,
+    userId: params.userId,
+    walletId: params.walletId,
+    network: params.network,
+    keyRole: params.keyRole,
+    publicKey: params.publicKey,
+  });
+
+  const transport = params.transport ?? defaultGcpKmsTransport;
+  try {
+    const wrapped = await transport.encrypt(dek, aad);
+    if (!wrapped.ok || !wrapped.ciphertextBase64) {
+      throw new Error(
+        `KMS_ENVELOPE_FAILED: ${wrapped.error ?? 'Cloud KMS failed to wrap DEK.'}`
+      );
+    }
+
+    const cipher = crypto.createCipheriv('aes-256-gcm', dek, nonce, {
+      authTagLength: AUTH_TAG_BYTES,
+    });
+    cipher.setAAD(aad);
+    const ciphertext = Buffer.concat([
+      cipher.update(Buffer.from(params.secretKey)),
+      cipher.final(),
+    ]);
+    const authTag = cipher.getAuthTag();
+    const aadHash = crypto.createHash('sha256').update(aad).digest('hex');
+
+    return {
+      id: params.id ?? `wkey-kms-${crypto.randomBytes(6).toString('hex')}`,
+      walletId: params.walletId,
+      userId: params.userId,
+      network: params.network,
+      keyRole: params.keyRole,
+      publicKey: params.publicKey,
+      algorithm: 'AES-256-GCM',
+      kdf: 'HKDF-SHA256',
+      version,
+      keyId: getCloudKmsKeyResourceName() || wrapped.keyVersion || 'gcp-kms-envelope',
+      saltB64: salt.toString('base64'),
+      nonceB64: nonce.toString('base64'),
+      authTagB64: authTag.toString('base64'),
+      ciphertextB64: ciphertext.toString('base64'),
+      aadHash,
+      envelopeMode: 'GCP_KMS_ENVELOPE',
+      kmsKeyVersion: wrapped.keyVersion ?? null,
+      wrappedDekB64: wrapped.ciphertextBase64,
+      createdAt: Date.now(),
+      rotatedAt: null,
+    };
+  } finally {
+    zeroBuffer(dek);
+  }
+}
+
+/**
+ * Unwraps a Cloud KMS envelope-encrypted vault record, verifies strict AAD ownership,
+ * decrypts the 64-byte Solana secret key, validates public key correspondence, and
+ * unconditionally zeroes the transient DEK in a finally block.
+ */
+export async function decryptCloudKmsEnvelopeRecordToSecretKey(params: {
+  record: EncryptedWalletKeyRecord;
+  expectedUserId?: string;
+  expectedWalletId?: string;
+  expectedNetwork?: NetworkMode;
+  expectedKeyRole?: WalletKeyRole;
+  transport?: KmsEnvelopeTransport;
+}): Promise<Uint8Array> {
+  const { record } = params;
+  if (record.envelopeMode !== 'GCP_KMS_ENVELOPE' || !record.wrappedDekB64) {
+    throw new Error('KMS_ENVELOPE_FAILED: Record is not a Cloud KMS envelope record.');
+  }
+  if (params.expectedUserId && record.userId !== params.expectedUserId) {
+    throw new Error('KMS_ENVELOPE_FAILED: User ownership mismatch.');
+  }
+  if (params.expectedWalletId && record.walletId !== params.expectedWalletId) {
+    throw new Error('KMS_ENVELOPE_FAILED: Wallet ID mismatch.');
+  }
+  if (params.expectedNetwork && record.network !== params.expectedNetwork) {
+    throw new Error('KMS_ENVELOPE_FAILED: Network isolation mismatch.');
+  }
+  if (params.expectedKeyRole && record.keyRole !== params.expectedKeyRole) {
+    throw new Error('KMS_ENVELOPE_FAILED: Key role isolation mismatch.');
+  }
+
+  const nonce = Buffer.from(record.nonceB64, 'base64');
+  const authTag = Buffer.from(record.authTagB64, 'base64');
+  const ciphertext = Buffer.from(record.ciphertextB64, 'base64');
+  if (nonce.length !== NONCE_BYTES || authTag.length !== AUTH_TAG_BYTES) {
+    throw new Error('KMS_ENVELOPE_FAILED: Malformed nonce or authTag length.');
+  }
+
+  const aad = buildVaultAad({
+    version: record.version,
+    userId: record.userId,
+    walletId: record.walletId,
+    network: record.network,
+    keyRole: record.keyRole,
+    publicKey: record.publicKey,
+  });
+  const computedAadHash = crypto.createHash('sha256').update(aad).digest('hex');
+  if (record.aadHash && computedAadHash !== record.aadHash) {
+    throw new Error('KMS_ENVELOPE_FAILED: Authenticated metadata integrity (AAD) mismatch.');
+  }
+
+  const transport = params.transport ?? defaultGcpKmsTransport;
+  const unwrapped = await transport.decrypt(record.wrappedDekB64, aad);
+  if (!unwrapped.ok || !unwrapped.plaintext || unwrapped.plaintext.length !== MASTER_KEY_BYTES) {
+    if (unwrapped.plaintext) zeroBuffer(unwrapped.plaintext);
+    throw new Error(
+      `KMS_ENVELOPE_FAILED: ${unwrapped.error ?? 'Cloud KMS failed to unwrap DEK.'}`
+    );
+  }
+
+  const dek = unwrapped.plaintext;
+  let plaintext: Buffer | null = null;
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', dek, nonce, {
+      authTagLength: AUTH_TAG_BYTES,
+    });
+    decipher.setAAD(aad);
+    decipher.setAuthTag(authTag);
+    plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } catch {
+    if (plaintext) zeroBuffer(plaintext);
+    throw new Error('KMS_ENVELOPE_FAILED: Ciphertext authentication tag verification failed.');
+  } finally {
+    zeroBuffer(dek);
+  }
+
+  if (plaintext.length !== SOLANA_SECRET_KEY_BYTES) {
+    zeroBuffer(plaintext);
+    throw new Error('KMS_ENVELOPE_FAILED: Decrypted key material has invalid byte length.');
+  }
+
+  const secretCopy = new Uint8Array(plaintext);
+  zeroBuffer(plaintext);
+  try {
+    const kp = await Keypair.fromSecretKey(secretCopy);
+    const derivedPub = kp.publicKey.toBase58();
+    try {
+      kp.secretKey.fill(0);
+    } catch {
+      // ignore if frozen
+    }
+    if (derivedPub !== record.publicKey) {
+      zeroBuffer(secretCopy);
+      throw new Error('KMS_ENVELOPE_FAILED: Decrypted public key does not match record.');
+    }
+    return secretCopy;
+  } catch (err) {
+    zeroBuffer(secretCopy);
+    throw err;
   }
 }

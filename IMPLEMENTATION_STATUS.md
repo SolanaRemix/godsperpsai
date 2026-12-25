@@ -29,3 +29,19 @@
 - **Dynamic Profitability Math (`server/profitability.ts`)**: `VERIFIED` — Exact 6-cost Net PnL model, Expected Value (EV) gate, Market Regime detector, Strategy Degradation monitor, and strictly chronological zero-lookahead Walk-Forward out-of-sample validation.
 - **Wallet Custody Disclosure (`server/walletService.ts`, `server/walletTypes.ts`)**: `VERIFIED` — Explicit `custodyDisclosure` object disclosing `SERVER_ENCRYPTED_CUSTODIAL_VAULT` (`pureSelfCustody: false`) while enforcing strict isolation between delegated trading keys and withdrawal authority.
 - **CI/CD Workload Identity Federation (`.github/workflows/ci.yml`, `.github/workflows/deploy-gcp.yml`)**: `IMPLEMENTED` — Keyless WIF auth, separate `development`/`staging`/`production` environments, non-destructive SQL migration check, Docker health check, and `MAINNET_EXECUTION_LOCK=true` enforced on every deploy.
+
+---
+
+## V1.5.1 Complete Repository Repair & Production Integration (2026-12-25)
+
+| Area | Status | Notes |
+|---|---|---|
+| Duplicate declaration CI fixes (`server.ts`, `AuthModal.tsx`) | **VERIFIED** | Removed duplicate `upsertFirebaseUserDrizzle` import and duplicate `handleGoogleSignIn` declaration |
+| Cryptographic Firebase App Check (`firebase-admin.ts`, `firebaseAuth.ts`, `auth.ts`) | **VERIFIED** | Replaced structural-only JWT parsing with async `adminAppCheck.verifyToken()` enforcement failing closed when `FIREBASE_APP_CHECK_ENFORCED=true` |
+| SQL Connect multi-tenant authorization (`dataconnect/`) | **VERIFIED** | Removed client-supplied `$userId` arguments; added `@ref` `user` relations and strict `user: { firebaseUid: { eq_expr: "auth.uid" } }` filtering + `ListMyReconciliations` |
+| Cloud SQL PostgreSQL (live) | **PROVISIONED & CONNECTED** | Instance `ai-studio-fb7fe249` (`flowing-camera-sskhn`, `us-west1`), Drizzle schema applied, `39/39` tables verified, 5 RBAC roles + `PAPER` risk row seeded |
+| Firebase Auth (live) | **PROVISIONED & CONNECTED** | Project `flowing-camera-sskhn`, app ID configured in `firebase-applet-config.json`, `adminAuth.verifyIdToken()` active |
+| Cloud KMS envelope encryption (`server/walletVault.ts`, `server/walletTypes.ts`) | **INTEGRATED (UNIT-VERIFIED)** | Added `encryptSecretKeyWithCloudKmsEnvelope` / `decryptCloudKmsEnvelopeRecordToSecretKey` with strict vault AAD binding; live KMS calls require owner-provisioned `GCP_KMS_KEY_RESOURCE` |
+| `Dockerfile`, `package.json`, CI/CD, & GCP templates | **REPAIRED** | `Dockerfile` copies `src/` and `firebase-applet-config.json`, pinned Bun `1.4.5` across workflows, `package.json` updated to `gods-perps-ai@1.5.1`, OIDC Scheduler & parameterized Cloud Run templates |
+| Risk engine, signer allowlist & worker regressions | **VERIFIED** | `tests/engine.test.ts` extended for App Check forgery, SQL Connect scoping, KMS envelope AAD, kill switch, drawdown halt, loss cooldown, duplicate idempotency, and worker restart recovery |
+| Live Mainnet Jupiter execution | **LOCKED BY POLICY** | `MAINNET_EXECUTION_LOCK=true` enforced everywhere until owner provisions KMS, completes independent audit, Devnet verification, and canary checklist |

@@ -2,11 +2,11 @@
 
 ## 1. Architecture Overview
 - **Frontend**: Firebase Hosting (`firebase.json`) serving the Vite/React production bundle (`dist/`) over HTTPS with SPA fallback and `/api/**` rewrite to Cloud Run (`gods-perps-api`).
-- **Backend**: Google Cloud Run (`infra/gcp/cloudrun-service.yaml`, `Dockerfile` built on `oven/bun:1.2-alpine` with `bun install --frozen-lockfile`).
-- **Authoritative Financial Database**: Google Cloud SQL for PostgreSQL (`migrations/001_init.sql` through `migrations/007_v1_5_gcp_firebase_production.sql`, 39 tables, double-entry ledger, Row-Level Security).
-- **Typed Read Views**: Firebase SQL Connect (`dataconnect/dataconnect.yaml`, `dataconnect/schema/schema.gql`, `dataconnect/connector/queries.gql`) — strictly read-only `@auth(level: USER)`.
-- **Durable Scheduling**: Google Cloud Scheduler (`infra/gcp/cloud-scheduler.yaml`) invoking `/api/internal/workers/{market-tick|execution-tick|reconcile-tick}` protected by `WORKER_DISPATCH_SECRET` and PostgreSQL distributed locks (`worker_execution_locks`).
-- **Secrets & Keys**: Google Secret Manager + Google Cloud KMS (`server/gcpKms.ts`) accessed via Cloud Run Workload Identity (zero service-account JSON keys).
+- **Backend**: Google Cloud Run (`infra/gcp/cloudrun-service.yaml`, `Dockerfile` built on `oven/bun:1.4-alpine` with `bun install --frozen-lockfile`, copying `src/` and `firebase-applet-config.json`).
+- **Authoritative Financial Database**: Google Cloud SQL for PostgreSQL (`ai-studio-fb7fe249` in `us-west1`, `migrations/001_init.sql` through `migrations/007_v1_5_gcp_firebase_production.sql`, 39 tables, double-entry ledger, Row-Level Security).
+- **Typed Read Views**: Firebase SQL Connect (`dataconnect/dataconnect.yaml`, `dataconnect/schema/schema.gql`, `dataconnect/connector/queries.gql`) — strictly read-only `@auth(level: USER)` scoped to `auth.uid` (zero client `$userId` arguments).
+- **Durable Scheduling**: Google Cloud Scheduler (`infra/gcp/cloud-scheduler.yaml`) invoking `/api/internal/workers/{market-tick|execution-tick|reconcile-tick}` authenticated via OIDC service account tokens and guarded by PostgreSQL distributed locks (`worker_execution_locks`).
+- **Secrets & Keys**: Google Secret Manager + Google Cloud KMS (`server/gcpKms.ts`, `server/walletVault.ts`) accessed via Cloud Run Workload Identity (zero service-account JSON keys).
 
 ## 2. Estimated Monthly Infrastructure Costs (Owner Approval Required Before Provisioning)
 | Service | Starter / Low-Traffic Tier | Free-Tier Eligible | Est. Monthly (USD) |

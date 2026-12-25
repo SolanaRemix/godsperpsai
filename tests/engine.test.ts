@@ -13,12 +13,16 @@ import {
 import {
   buildVerifiedBackupSnapshot,
   EXPECTED_PG_TABLES,
+  isTransientIdleDisconnect,
   parseDatabaseUrlConfig,
   validateDoubleEntryLines,
   verifyBackupSnapshotChecksum,
 } from '../server/db.ts';
 import { validateEnvironment } from '../server/env.ts';
-import { verifyFirebaseIdTokenWithCerts } from '../server/firebaseAuth.ts';
+import {
+  verifyAppCheckToken,
+  verifyFirebaseIdTokenWithCerts,
+} from '../server/firebaseAuth.ts';
 import {
   estimateGcpInfrastructureCosts,
   getGcpInfrastructureStatus,
@@ -33,10 +37,26 @@ import {
   evaluateExpectedValueGate,
   runWalkForwardValidation,
 } from '../server/profitability.ts';
+import { evaluateTradeRisk } from '../server/risk.ts';
+import { validateTransactionProgramAllowlist } from '../server/signer.ts';
 import { DurableStore } from '../server/store.ts';
-import { Candle, DEFAULT_OWNER_EMAIL, MarketSnapshot } from '../server/types.ts';
+import {
+  Candle,
+  DEFAULT_OWNER_EMAIL,
+  JUPITER_PERPS_PROGRAM_ID,
+  MarketSnapshot,
+  MAX_LEVERAGE,
+  MAX_NOTIONAL_USD,
+} from '../server/types.ts';
 import { PaperSimulatedWalletProvider } from '../server/walletProvider.ts';
 import { SmartWalletService } from '../server/walletService.ts';
+import {
+  decryptCloudKmsEnvelopeRecordToSecretKey,
+  encryptSecretKeyWithCloudKmsEnvelope,
+  generateNativeSolanaKeypair,
+  KmsEnvelopeTransport,
+  zeroBuffer,
+} from '../server/walletVault.ts';
 import { AutopilotWorker } from '../server/worker.ts';
 
 function makeFreshMarket(price: number): MarketSnapshot {
@@ -659,5 +679,299 @@ describe('GODS PERPS AI V1.5 — Google Cloud, Firebase Auth, Double-Entry Ledge
     assert.ok(gcp.services.length >= 6);
     assert.ok(gcp.services.some((s) => s.id === 'cloud-sql' && s.status === 'NEEDS_APPROVAL'));
     assert.ok(gcp.services.some((s) => s.id === 'external-wallet-saas' && s.category === 'NOT_REQUIRED'));
+  });
+});
+
+describe('GODS PERPS AI V1.5.1 Complete Repair & Security Regressions', () => {
+  it('cryptographically enforces Firebase App Check and rejects missing, malformed, or forged tokens', async () => {
+    const missing = await verifyAppCheckToken(undefined, { forceEnforce: true });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.enforced, true);
+
+    const malformed = await verifyAppCheckToken('not-a-jwt', { forceEnforce: true });
+    assert.equal(malformed.ok, false);
+
+    const emptySeg = await verifyAppCheckToken('a..c', { forceEnforce: true });
+    assert.equal(emptySeg.ok, false);
+
+    // Unsigned/forged JWT whose verifier throws must fail closed
+    const forgedJwt = `${Buffer.from('{"alg":"none"}').toString('base64url')}.${Buffer.from('{"exp":9999999999}').toString('base64url')}.forged`;
+    const rejected = await verifyAppCheckToken(forgedJwt, {
+      forceEnforce: true,
+      verifier: async () => {
+        throw new Error('Invalid App Check signature');
+      },
+    });
+    assert.equal(rejected.ok, false);
+
+    // Verifier returning valid appId passes
+    const accepted = await verifyAppCheckToken('hdr.payload.sig', {
+      forceEnforce: true,
+      verifier: async () => ({ appId: '1:1028784174656:web:ffac66e47ed059dc0a51a5' }),
+    });
+    assert.equal(accepted.ok, true);
+    assert.equal(accepted.appId, '1:1028784174656:web:ffac66e47ed059dc0a51a5');
+  });
+
+  it('enforces auth.uid multi-tenant scoping in SQL Connect queries with zero client $userId params', () => {
+    const queries = fs.readFileSync(
+      path.resolve(process.cwd(), 'dataconnect/connector/queries.gql'),
+      'utf8'
+    );
+    const schema = fs.readFileSync(
+      path.resolve(process.cwd(), 'dataconnect/schema/schema.gql'),
+      'utf8'
+    );
+    assert.ok(!/\$userId\b/.test(queries), 'queries.gql must not accept client-controlled $userId');
+    assert.ok(queries.includes('user: { firebaseUid: { eq_expr: "auth.uid" } }'));
+    assert.ok(queries.includes('query ListMyReconciliations'));
+    assert.ok(!/\bmutation\b/i.test(queries), 'SQL Connect connector must remain strictly read-only');
+    assert.ok(schema.includes('user: User! @ref(fields: "userId", references: "id")'));
+  });
+
+  it('round-trips Cloud KMS envelope encryption and enforces strict AAD isolation + fail-closed errors', async () => {
+    const wrapKey = crypto.randomBytes(32);
+    const mockKms: KmsEnvelopeTransport = {
+      async encrypt(plaintext, aad) {
+        const iv = crypto.randomBytes(12);
+        const cipher = crypto.createCipheriv('aes-256-gcm', wrapKey, iv);
+        if (aad) cipher.setAAD(aad);
+        const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+        const tag = cipher.getAuthTag();
+        return {
+          ok: true,
+          ciphertextBase64: Buffer.concat([iv, tag, ct]).toString('base64'),
+          keyVersion: 'projects/test/locations/us-west1/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1',
+        };
+      },
+      async decrypt(ciphertextBase64, aad) {
+        try {
+          const buf = Buffer.from(ciphertextBase64, 'base64');
+          const iv = buf.subarray(0, 12);
+          const tag = buf.subarray(12, 28);
+          const ct = buf.subarray(28);
+          const decipher = crypto.createDecipheriv('aes-256-gcm', wrapKey, iv);
+          if (aad) decipher.setAAD(aad);
+          decipher.setAuthTag(tag);
+          return { ok: true, plaintext: Buffer.concat([decipher.update(ct), decipher.final()]) };
+        } catch {
+          return { ok: false, error: 'KMS AAD or tag mismatch' };
+        }
+      },
+    };
+
+    const kp = await generateNativeSolanaKeypair();
+    const record = await encryptSecretKeyWithCloudKmsEnvelope({
+      secretKey: kp.secretKey,
+      publicKey: kp.publicKey,
+      userId: 'user-a',
+      walletId: 'wal-dev-1',
+      network: 'DEVNET',
+      keyRole: 'TRADING_AUTHORITY',
+      transport: mockKms,
+    });
+    assert.equal(record.envelopeMode, 'GCP_KMS_ENVELOPE');
+    assert.ok(record.wrappedDekB64);
+
+    // Valid decryption succeeds and matches original secret key
+    const dec = await decryptCloudKmsEnvelopeRecordToSecretKey({
+      record,
+      expectedUserId: 'user-a',
+      expectedWalletId: 'wal-dev-1',
+      expectedNetwork: 'DEVNET',
+      expectedKeyRole: 'TRADING_AUTHORITY',
+      transport: mockKms,
+    });
+    assert.ok(Buffer.from(dec).equals(Buffer.from(kp.secretKey)));
+    zeroBuffer(dec);
+    zeroBuffer(kp.secretKey);
+
+    // Cross-user and cross-network tampering rejected
+    await assert.rejects(
+      decryptCloudKmsEnvelopeRecordToSecretKey({
+        record,
+        expectedUserId: 'user-b',
+        transport: mockKms,
+      }),
+      /User ownership mismatch/
+    );
+    await assert.rejects(
+      decryptCloudKmsEnvelopeRecordToSecretKey({
+        record,
+        expectedNetwork: 'MAINNET',
+        transport: mockKms,
+      }),
+      /Network isolation mismatch/
+    );
+
+    // Failing KMS transport fails closed
+    const failingKms: KmsEnvelopeTransport = {
+      encrypt: async () => ({ ok: false, error: 'KMS unreachable' }),
+      decrypt: async () => ({ ok: false, error: 'KMS unreachable' }),
+    };
+    await assert.rejects(
+      decryptCloudKmsEnvelopeRecordToSecretKey({ record, transport: failingKms }),
+      /KMS unreachable/
+    );
+  });
+
+  it('verifies Dockerfile, package.json, CI/CD, and duplicate-declaration regressions are repaired', () => {
+    const dockerfile = fs.readFileSync(path.resolve(process.cwd(), 'Dockerfile'), 'utf8');
+    assert.ok(dockerfile.includes('COPY --from=builder /app/src ./src'));
+    assert.ok(
+      dockerfile.includes('COPY --from=builder /app/firebase-applet-config.json ./firebase-applet-config.json')
+    );
+    assert.ok(dockerfile.includes('ENV MAINNET_EXECUTION_LOCK=true'));
+
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as {
+      name: string;
+      version: string;
+    };
+    assert.equal(pkg.name, 'gods-perps-ai');
+    assert.equal(pkg.version, '1.5.1');
+
+    const ci = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/ci.yml'), 'utf8');
+    const release = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/release.yml'), 'utf8');
+    assert.ok(!/bun-version:\s*latest/i.test(ci));
+    assert.ok(!/bun-version:\s*latest/i.test(release));
+
+    const sched = fs.readFileSync(path.resolve(process.cwd(), 'infra/gcp/cloud-scheduler.yaml'), 'utf8');
+    assert.ok(!sched.includes('YOUR_HASH'));
+    assert.ok(sched.includes('oidcToken:'));
+
+    const cloudRun = fs.readFileSync(path.resolve(process.cwd(), 'infra/gcp/cloudrun-service.yaml'), 'utf8');
+    assert.ok(cloudRun.includes('run.googleapis.com/cloudsql-instances:'));
+    assert.ok(cloudRun.includes('value: "true"'));
+
+    const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+    const upsertMatches = serverSrc.match(/import\s+\{\s*upsertFirebaseUserDrizzle\s*\}/g) ?? [];
+    assert.equal(upsertMatches.length, 1);
+
+    const authModalSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/AuthModal.tsx'),
+      'utf8'
+    );
+    const gsiMatches = authModalSrc.match(/async function handleGoogleSignIn\(\)/g) ?? [];
+    assert.equal(gsiMatches.length, 1);
+  });
+
+  it('enforces signer program allowlist, risk engine hard halts, and worker restart recovery', async () => {
+    // Signer program allowlist
+    assert.equal(validateTransactionProgramAllowlist([]).valid, false);
+    assert.equal(
+      validateTransactionProgramAllowlist(['11111111111111111111111111111111']).valid,
+      false
+    );
+    assert.equal(
+      validateTransactionProgramAllowlist([
+        JUPITER_PERPS_PROGRAM_ID,
+        'AttackerProgram11111111111111111111111111',
+      ]).valid,
+      false
+    );
+    assert.equal(
+      validateTransactionProgramAllowlist([
+        JUPITER_PERPS_PROGRAM_ID,
+        'ComputeBudget111111111111111111111111111111',
+        '11111111111111111111111111111111',
+      ]).valid,
+      true
+    );
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gods-v151-'));
+    const stateFile = path.join(tmpDir, 'state.json');
+    const store = new DurableStore(stateFile, true);
+    const state = store.getState();
+
+    // Verify risk caps remain conservative
+    assert.equal(MAX_LEVERAGE, 5);
+    assert.equal(MAX_NOTIONAL_USD, 10_000);
+    assert.equal(state.config.risk.experimentalX250Enabled, false);
+
+    const market = makeFreshMarket(150);
+    const decision = {
+      asset: 'SOL' as const,
+      action: 'LONG' as const,
+      confidence: 82,
+      recommendedLeverage: 2,
+      stopLossPrice: 147,
+      takeProfitPrice: 158,
+    };
+
+    // Kill switch instantly blocks
+    const ksRes = evaluateTradeRisk({
+      decision,
+      market,
+      config: { ...state.config, killSwitchActive: true },
+      capital: state.capital,
+      openPositions: [],
+    });
+    assert.equal(ksRes.approved, false);
+
+    // Drawdown breach halts trading
+    const ddRes = evaluateTradeRisk({
+      decision,
+      market,
+      config: state.config,
+      capital: {
+        ...state.capital,
+        initialCapitalUsd: 1000,
+        availableCollateralUsd: 800,
+        lockedCollateralUsd: 0,
+        unrealizedPnlUsd: 0,
+        peakEquityUsd: 1000,
+      },
+      openPositions: [],
+    });
+    assert.equal(ddRes.approved, false);
+
+    // Consecutive loss cooldown halts trading
+    const cdRes = evaluateTradeRisk({
+      decision,
+      market,
+      config: state.config,
+      capital: {
+        ...state.capital,
+        consecutiveLosses: state.config.risk.maxConsecutiveLosses,
+        cooldownUntil: Date.now() + 60_000,
+      },
+      openPositions: [],
+    });
+    assert.equal(cdRes.approved, false);
+
+    // Duplicate idempotency key blocked
+    const dupRes = evaluateTradeRisk({
+      decision,
+      market,
+      config: state.config,
+      capital: state.capital,
+      openPositions: [],
+      idempotencyKey: 'idem-1',
+      seenIdempotencyKeys: new Set(['idem-1']),
+    });
+    assert.equal(dupRes.approved, false);
+
+    // Worker restart recovery & heartbeat continuity
+    const worker = new AutopilotWorker(store, new LiveMarketFeed(), new JupiterPerpsAdapter());
+    await worker.runTick({ analyzeAi: false });
+    assert.ok(store.getState().worker.lastHeartbeatAt > 0);
+    worker.stopLoop();
+
+    // Reloading state from disk preserves heartbeat & audit integrity
+    const reloaded = new DurableStore(stateFile, true);
+    assert.ok(reloaded.getState().worker.lastHeartbeatAt > 0);
+    assert.equal(reloaded.getState().worker.recoveredFromRestart, true);
+    assert.equal(reloaded.verifyChain().valid, true);
+
+    // Transient Cloud SQL idle disconnects are classified separately from real SQL errors
+    assert.equal(
+      isTransientIdleDisconnect(new Error('Connection terminated unexpectedly')),
+      true
+    );
+    assert.equal(isTransientIdleDisconnect({ code: '57P01', message: 'shutdown' }), true);
+    assert.equal(
+      isTransientIdleDisconnect(new Error('relation "missing_table" does not exist')),
+      false
+    );
   });
 });

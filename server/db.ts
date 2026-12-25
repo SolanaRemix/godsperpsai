@@ -214,6 +214,32 @@ export function verifyBackupSnapshotChecksum(artifact: BackupSnapshotArtifact): 
 
 const { Pool } = pg;
 
+const TRANSIENT_PG_CODES = new Set([
+  '57P01', // admin_shutdown
+  '57P02', // crash_shutdown
+  '57P03', // cannot_connect_now
+  '08003', // connection_does_not_exist
+  '08006', // connection_failure
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+]);
+
+/**
+ * Identifies benign idle-socket terminations caused by Cloud SQL scale-to-zero
+ * or proxy connection recycling so pools reconnect cleanly without false fatal alerts.
+ */
+export function isTransientIdleDisconnect(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { message?: unknown; code?: unknown };
+  const code = typeof e.code === 'string' ? e.code : '';
+  if (code && TRANSIENT_PG_CODES.has(code)) return true;
+  const msg = typeof e.message === 'string' ? e.message : '';
+  return /connection terminated unexpectedly|server closed the connection unexpectedly|terminating connection due to administrator command|connection reset by peer|socket hang up/i.test(
+    msg
+  );
+}
+
 export function parseDatabaseUrlConfig(rawUrl: string | undefined): pg.PoolConfig | null {
   const trimmed = (rawUrl ?? '').trim();
   if (!trimmed) return null;
@@ -229,8 +255,11 @@ export function parseDatabaseUrlConfig(rawUrl: string | undefined): pg.PoolConfi
       connectionString: trimmed,
       ssl: useSsl ? { rejectUnauthorized: true } : false,
       max: 8,
-      idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 5_000,
+      idleTimeoutMillis: 10_000,
+      connectionTimeoutMillis: 15_000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
+      maxUses: 500,
     };
   } catch {
     return null;
@@ -254,8 +283,11 @@ function readPgConfig(): pg.PoolConfig | null {
       ...(isUnixSocket ? {} : { port: portValid ? port : 5432 }),
       ssl: isUnixSocket ? false : ssl ? { rejectUnauthorized: true } : false,
       max: 10,
-      idleTimeoutMillis: 30_000,
+      idleTimeoutMillis: 10_000,
       connectionTimeoutMillis: 15_000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
+      maxUses: 500,
     };
   }
 
@@ -279,9 +311,12 @@ export class PostgresRepository {
     if (cfg) {
       this.pool = new Pool(cfg);
       this.pool.on('error', (err) => {
-        logStructured('error', 'postgres_pool_error', {
-          message: err instanceof Error ? err.message : 'Unknown pool error',
-        });
+        const message = err instanceof Error ? err.message : 'Unknown pool error';
+        if (isTransientIdleDisconnect(err)) {
+          logStructured('info', 'postgres_idle_connection_recycled', { message });
+          return;
+        }
+        logStructured('error', 'postgres_pool_error', { message });
       });
     }
   }
@@ -324,10 +359,19 @@ export class PostgresRepository {
     }
 
     try {
-      const res = await this.pool.query<{ table_name: string }>(
-        `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
-        [Array.from(EXPECTED_PG_TABLES)]
-      );
+      let res: pg.QueryResult<{ table_name: string }>;
+      try {
+        res = await this.pool.query<{ table_name: string }>(
+          `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
+          [Array.from(EXPECTED_PG_TABLES)]
+        );
+      } catch (firstErr) {
+        if (!isTransientIdleDisconnect(firstErr)) throw firstErr;
+        res = await this.pool.query<{ table_name: string }>(
+          `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
+          [Array.from(EXPECTED_PG_TABLES)]
+        );
+      }
       const count = res.rows.length;
       const status: DbHealthStatus = {
         mode: 'POSTGRES',

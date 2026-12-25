@@ -1,4 +1,4 @@
-name: GODS PERPS AI V1.5 — Google Cloud & Firebase Deploy
+name: GODS PERPS AI V1.5.1 — Google Cloud & Firebase Deploy
 
 on:
   workflow_dispatch:
@@ -37,6 +37,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
       - run: bun install --frozen-lockfile
       - run: bun run lint
       - env:
@@ -53,6 +55,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate required repository variables
+        run: |
+          for v in GCP_PROJECT_ID GCP_WORKLOAD_IDENTITY_PROVIDER GCP_DEPLOY_SERVICE_ACCOUNT; do
+            val=""
+            case "$v" in
+              GCP_PROJECT_ID) val="${{ vars.GCP_PROJECT_ID }}" ;;
+              GCP_WORKLOAD_IDENTITY_PROVIDER) val="${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}" ;;
+              GCP_DEPLOY_SERVICE_ACCOUNT) val="${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}" ;;
+            esac
+            if [ -z "$val" ]; then
+              echo "ERROR: Missing required GitHub Actions variable: $v"
+              exit 1
+            fi
+          done
+
       - name: Authenticate to Google Cloud via Workload Identity Federation (keyless)
         uses: google-github-actions/auth@v2
         with:
@@ -65,7 +82,7 @@ jobs:
       - name: Build & push container to Artifact Registry
         if: ${{ inputs.deploy_cloud_run }}
         run: |
-          REGION="${{ vars.GCP_REGION || 'us-central1' }}"
+          REGION="${{ vars.GCP_REGION || 'us-west1' }}"
           PROJECT="${{ vars.GCP_PROJECT_ID }}"
           IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/gods-perps/api:${GITHUB_SHA::12}"
           gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
@@ -76,7 +93,7 @@ jobs:
       - name: Deploy Cloud Run service (MAINNET_EXECUTION_LOCK strictly enforced)
         if: ${{ inputs.deploy_cloud_run }}
         run: |
-          REGION="${{ vars.GCP_REGION || 'us-central1' }}"
+          REGION="${{ vars.GCP_REGION || 'us-west1' }}"
           SERVICE="gods-perps-api-${{ inputs.environment }}"
           if [ "${{ inputs.environment }}" = "production" ]; then
             SERVICE="gods-perps-api"
@@ -96,6 +113,7 @@ jobs:
         run: |
           curl -fsS "${CLOUD_RUN_URL}/api/health" | grep -q '"mainnetLock":true'
           curl -fsS "${CLOUD_RUN_URL}/api/ready" | grep -q '"ready":true'
+          curl -fsS "${CLOUD_RUN_URL}/api/gcp/status" | grep -q '"mainnetLock":true'
 
       - name: Build & deploy Firebase Hosting (preview channel for dev/staging; live for owner-approved prod)
         if: ${{ inputs.deploy_hosting }}
