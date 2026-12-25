@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pg from 'pg';
 import { logStructured, parseSqlPort, parseSqlSsl } from './env.ts';
-import { AuditEvent, DbHealthStatus } from './types.ts';
+import { sanitizeRiskConfigFromDb } from './store.ts';
+import { AuditEvent, DbHealthStatus, NetworkMode, RiskConfig } from './types.ts';
+
+export const MIGRATION_FILES = [
+  'migrations/001_init.sql',
+  'migrations/002_v1_risk_consistency.sql',
+] as const;
 
 export const EXPECTED_PG_TABLES = [
   'users',
@@ -86,7 +92,7 @@ export class PostgresRepository {
       postgresConfigured: this.isConfigured(),
       postgresConnected: false,
       status: this.isConfigured() ? 'BLOCKED' : 'FALLBACK_JSON_WAL',
-      migrationFile: 'migrations/001_init.sql',
+      migrationFile: MIGRATION_FILES.join(', '),
       expectedTables: EXPECTED_PG_TABLES.length,
       verifiedTables: null,
       error: this.isConfigured() ? 'Pending initial database health check.' : 'SQL_HOST / SQL_USER / SQL_PASSWORD / SQL_DB_NAME not configured. Using atomic JSON WAL store.',
@@ -102,7 +108,7 @@ export class PostgresRepository {
         postgresConfigured: false,
         postgresConnected: false,
         status: 'FALLBACK_JSON_WAL',
-        migrationFile: 'migrations/001_init.sql',
+        migrationFile: MIGRATION_FILES.join(', '),
         expectedTables: EXPECTED_PG_TABLES.length,
         verifiedTables: null,
         error: 'SQL_HOST / SQL_USER / SQL_PASSWORD / SQL_DB_NAME not configured. Using atomic JSON WAL store.',
@@ -123,7 +129,7 @@ export class PostgresRepository {
         postgresConfigured: true,
         postgresConnected: true,
         status: count === EXPECTED_PG_TABLES.length ? 'CONNECTED' : 'BLOCKED',
-        migrationFile: 'migrations/001_init.sql',
+        migrationFile: MIGRATION_FILES.join(', '),
         expectedTables: EXPECTED_PG_TABLES.length,
         verifiedTables: count,
         error:
@@ -143,7 +149,7 @@ export class PostgresRepository {
         postgresConfigured: true,
         postgresConnected: false,
         status: 'BLOCKED',
-        migrationFile: 'migrations/001_init.sql',
+        migrationFile: MIGRATION_FILES.join(', '),
         expectedTables: EXPECTED_PG_TABLES.length,
         verifiedTables: null,
         error: 'Unable to reach PostgreSQL database.',
@@ -154,21 +160,40 @@ export class PostgresRepository {
     }
   }
 
-  async runMigrations(): Promise<{ ok: boolean; error?: string }> {
+  async runMigrations(): Promise<{ ok: boolean; applied?: string[]; error?: string }> {
     if (!this.pool) {
       return { ok: false, error: 'PostgreSQL credentials (SQL_*) are not configured.' };
     }
-    const migrationPath = path.resolve(process.cwd(), 'migrations', '001_init.sql');
-    if (!fs.existsSync(migrationPath)) {
-      return { ok: false, error: 'Migration file migrations/001_init.sql not found.' };
-    }
-    const sql = fs.readFileSync(migrationPath, 'utf8');
     const client = await this.pool.connect();
+    const applied: string[] = [];
     try {
       await client.query('BEGIN');
-      await client.query(sql);
+      await client.query(
+        `CREATE TABLE IF NOT EXISTS schema_migrations (
+           filename TEXT PRIMARY KEY,
+           applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+         )`
+      );
+      for (const relPath of MIGRATION_FILES) {
+        const absPath = path.resolve(process.cwd(), relPath);
+        if (!fs.existsSync(absPath)) {
+          throw new Error(`Migration file ${relPath} not found.`);
+        }
+        const already = await client.query<{ filename: string }>(
+          `SELECT filename FROM schema_migrations WHERE filename = $1`,
+          [relPath]
+        );
+        if (already.rows.length > 0) continue;
+        const sql = fs.readFileSync(absPath, 'utf8');
+        await client.query(sql);
+        await client.query(
+          `INSERT INTO schema_migrations (filename) VALUES ($1) ON CONFLICT (filename) DO NOTHING`,
+          [relPath]
+        );
+        applied.push(relPath);
+      }
       await client.query('COMMIT');
-      return { ok: true };
+      return { ok: true, applied };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
       logStructured('error', 'postgres_migration_failed', {
@@ -178,6 +203,70 @@ export class PostgresRepository {
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * Loads persisted risk configuration from PostgreSQL and strictly clamps it
+   * against V1.0 server-side safety invariants so DB rows can never override
+   * universal 5x leverage, X250 lock, >=15% liquidation distance, or <=20 bps slippage.
+   */
+  async loadRiskConfig(network: NetworkMode): Promise<RiskConfig | null> {
+    if (!this.pool) return null;
+    const res = await this.pool.query<Record<string, unknown>>(
+      `SELECT
+         risk_per_trade_pct,
+         max_aggregate_open_risk_pct,
+         maintenance_margin_ratio,
+         max_account_drawdown_pct,
+         max_daily_loss_pct,
+         max_position_exposure_pct,
+         max_open_positions,
+         max_consecutive_losses,
+         cooldown_minutes_after_loss,
+         cooldown_minutes_after_close,
+         default_leverage,
+         max_leverage_cap,
+         experimental_x250_enabled,
+         min_confidence_score,
+         min_liquidation_distance_pct,
+         max_slippage_bps,
+         max_price_stale_ms,
+         reinvest_realized_profit_pct,
+         default_stop_loss_pct,
+         default_take_profit_pct,
+         daily_spending_limit_usd,
+         require_smart_money_confirmation
+       FROM risk_configurations
+       WHERE network = $1
+       LIMIT 1`,
+      [network]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return sanitizeRiskConfigFromDb({
+      riskPerTradePct: Number(row.risk_per_trade_pct),
+      maxAggregateOpenRiskPct: Number(row.max_aggregate_open_risk_pct),
+      maintenanceMarginRatio: Number(row.maintenance_margin_ratio),
+      maxAccountDrawdownPct: Number(row.max_account_drawdown_pct),
+      maxDailyLossPct: Number(row.max_daily_loss_pct),
+      maxPositionExposurePct: Number(row.max_position_exposure_pct),
+      maxOpenPositions: Number(row.max_open_positions),
+      maxConsecutiveLosses: Number(row.max_consecutive_losses),
+      cooldownMinutesAfterLoss: Number(row.cooldown_minutes_after_loss),
+      cooldownMinutesAfterClose: Number(row.cooldown_minutes_after_close),
+      defaultLeverage: Number(row.default_leverage),
+      maxLeverageCap: Number(row.max_leverage_cap),
+      experimentalX250Enabled: Boolean(row.experimental_x250_enabled),
+      minConfidenceScore: Number(row.min_confidence_score),
+      minLiquidationDistancePct: Number(row.min_liquidation_distance_pct),
+      maxSlippageBps: Number(row.max_slippage_bps),
+      maxPriceStaleMs: Number(row.max_price_stale_ms),
+      reinvestRealizedProfitPct: Number(row.reinvest_realized_profit_pct),
+      defaultStopLossPct: Number(row.default_stop_loss_pct),
+      defaultTakeProfitPct: Number(row.default_take_profit_pct),
+      dailySpendingLimitUsd: Number(row.daily_spending_limit_usd),
+      requireSmartMoneyConfirmation: Boolean(row.require_smart_money_confirmation),
+    });
   }
 
   async appendAuditMirror(event: AuditEvent, network: string): Promise<void> {

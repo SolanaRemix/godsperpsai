@@ -3,10 +3,141 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   AuditEvent,
+  DEFAULT_LEVERAGE,
   DEFAULT_PAPER_INITIAL_CAPITAL_USD,
+  MAX_LEVERAGE,
   PersistedState,
   ReleaseGate,
+  RiskConfig,
 } from './types.ts';
+
+export const V1_RISK_DEFAULTS: RiskConfig = {
+  riskPerTradePct: 0.25,
+  maxAggregateOpenRiskPct: 0.5,
+  maintenanceMarginRatio: 0.005,
+  maxAccountDrawdownPct: 5,
+  maxDailyLossPct: 1.5,
+  maxPositionExposurePct: 10,
+  maxOpenPositions: 1,
+  maxConsecutiveLosses: 2,
+  cooldownMinutesAfterLoss: 15,
+  cooldownMinutesAfterClose: 2,
+  defaultLeverage: DEFAULT_LEVERAGE,
+  maxLeverageCap: MAX_LEVERAGE,
+  experimentalX250Enabled: false,
+  minConfidenceScore: 75,
+  minLiquidationDistancePct: 15,
+  maxSlippageBps: 20,
+  maxPriceStaleMs: 120_000,
+  reinvestRealizedProfitPct: 0,
+  defaultStopLossPct: 2.0,
+  defaultTakeProfitPct: 4.0,
+  dailySpendingLimitUsd: 25_000,
+  requireSmartMoneyConfirmation: false,
+};
+
+function finiteOr(val: unknown, fallback: number): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * Enforces server-side V1.0 safety invariants on ANY persisted RiskConfig
+ * (JSON WAL or PostgreSQL). Stored rows can NEVER unlock X250, exceed 5x leverage,
+ * weaken liquidation distance below 15%, or loosen slippage above 20 bps.
+ */
+export function sanitizeRiskConfigFromDb(raw: Partial<RiskConfig> | null | undefined): RiskConfig {
+  const src = raw ?? {};
+  const maxLeverageCap = Math.max(
+    1,
+    Math.min(finiteOr(src.maxLeverageCap, V1_RISK_DEFAULTS.maxLeverageCap), MAX_LEVERAGE)
+  );
+  const defaultLeverage = Math.max(
+    1,
+    Math.min(finiteOr(src.defaultLeverage, V1_RISK_DEFAULTS.defaultLeverage), maxLeverageCap)
+  );
+  const riskPerTradePct = Math.max(
+    0.05,
+    Math.min(finiteOr(src.riskPerTradePct, V1_RISK_DEFAULTS.riskPerTradePct!), 1.0)
+  );
+  const maxAggregateOpenRiskPct = Math.max(
+    riskPerTradePct,
+    Math.min(finiteOr(src.maxAggregateOpenRiskPct, V1_RISK_DEFAULTS.maxAggregateOpenRiskPct!), 2.0)
+  );
+  const maintenanceMarginRatio = Math.max(
+    0.001,
+    Math.min(finiteOr(src.maintenanceMarginRatio, V1_RISK_DEFAULTS.maintenanceMarginRatio!), 0.05)
+  );
+  return {
+    riskPerTradePct,
+    maxAggregateOpenRiskPct,
+    maintenanceMarginRatio,
+    maxAccountDrawdownPct: Math.max(
+      1,
+      Math.min(finiteOr(src.maxAccountDrawdownPct, V1_RISK_DEFAULTS.maxAccountDrawdownPct), 80)
+    ),
+    maxDailyLossPct: Math.max(
+      0.5,
+      Math.min(finiteOr(src.maxDailyLossPct, V1_RISK_DEFAULTS.maxDailyLossPct), 50)
+    ),
+    maxPositionExposurePct: Math.max(
+      1,
+      Math.min(finiteOr(src.maxPositionExposurePct, V1_RISK_DEFAULTS.maxPositionExposurePct), 100)
+    ),
+    maxOpenPositions: Math.max(
+      1,
+      Math.min(Math.round(finiteOr(src.maxOpenPositions, V1_RISK_DEFAULTS.maxOpenPositions)), 3)
+    ),
+    maxConsecutiveLosses: Math.max(
+      1,
+      Math.min(Math.round(finiteOr(src.maxConsecutiveLosses, V1_RISK_DEFAULTS.maxConsecutiveLosses)), 10)
+    ),
+    cooldownMinutesAfterLoss: Math.max(
+      0,
+      Math.min(Math.round(finiteOr(src.cooldownMinutesAfterLoss, V1_RISK_DEFAULTS.cooldownMinutesAfterLoss)), 240)
+    ),
+    cooldownMinutesAfterClose: Math.max(
+      0,
+      Math.min(Math.round(finiteOr(src.cooldownMinutesAfterClose, V1_RISK_DEFAULTS.cooldownMinutesAfterClose)), 60)
+    ),
+    defaultLeverage,
+    maxLeverageCap,
+    experimentalX250Enabled: false,
+    minConfidenceScore: Math.max(
+      30,
+      Math.min(finiteOr(src.minConfidenceScore, V1_RISK_DEFAULTS.minConfidenceScore), 95)
+    ),
+    minLiquidationDistancePct: Math.max(
+      15,
+      Math.min(finiteOr(src.minLiquidationDistancePct, V1_RISK_DEFAULTS.minLiquidationDistancePct), 50)
+    ),
+    maxSlippageBps: Math.max(
+      1,
+      Math.min(Math.round(finiteOr(src.maxSlippageBps, V1_RISK_DEFAULTS.maxSlippageBps)), 20)
+    ),
+    maxPriceStaleMs: Math.max(
+      1_000,
+      finiteOr(src.maxPriceStaleMs, V1_RISK_DEFAULTS.maxPriceStaleMs)
+    ),
+    reinvestRealizedProfitPct: Math.max(
+      0,
+      Math.min(finiteOr(src.reinvestRealizedProfitPct, V1_RISK_DEFAULTS.reinvestRealizedProfitPct), 100)
+    ),
+    defaultStopLossPct: Math.max(
+      0.2,
+      Math.min(finiteOr(src.defaultStopLossPct, V1_RISK_DEFAULTS.defaultStopLossPct), 25)
+    ),
+    defaultTakeProfitPct: Math.max(
+      0.4,
+      Math.min(finiteOr(src.defaultTakeProfitPct, V1_RISK_DEFAULTS.defaultTakeProfitPct), 100)
+    ),
+    dailySpendingLimitUsd: Math.max(
+      100,
+      Math.min(finiteOr(src.dailySpendingLimitUsd, V1_RISK_DEFAULTS.dailySpendingLimitUsd), 5_000_000)
+    ),
+    requireSmartMoneyConfirmation: Boolean(src.requireSmartMoneyConfirmation),
+  };
+}
 
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const DEFAULT_STATE_FILE = path.join(DATA_DIR, 'gods-perps-state.json');
@@ -242,29 +373,7 @@ export function createDefaultState(now = Date.now()): PersistedState {
       killSwitchActive: false,
       killSwitchReason: null,
       signerRevoked: false,
-      risk: {
-        riskPerTradePct: 0.25,
-        maxAggregateOpenRiskPct: 0.5,
-        maintenanceMarginRatio: 0.005,
-        maxAccountDrawdownPct: 5,
-        maxDailyLossPct: 1.5,
-        maxPositionExposurePct: 30,
-        maxOpenPositions: 1,
-        maxConsecutiveLosses: 2,
-        cooldownMinutesAfterLoss: 15,
-        cooldownMinutesAfterClose: 2,
-        defaultLeverage: 2,
-        maxLeverageCap: 5,
-        experimentalX250Enabled: false,
-        minConfidenceScore: 75,
-        minLiquidationDistancePct: 15,
-        maxSlippageBps: 20,
-        maxPriceStaleMs: 120_000,
-        reinvestRealizedProfitPct: 0,
-        defaultStopLossPct: 2.0,
-        defaultTakeProfitPct: 4.0,
-        dailySpendingLimitUsd: 25_000,
-      },
+      risk: { ...V1_RISK_DEFAULTS },
     },
     capital: {
       initialCapitalUsd: DEFAULT_PAPER_INITIAL_CAPITAL_USD,
@@ -377,15 +486,8 @@ export class DurableStore {
         parsed.activeNetwork = 'PAPER';
       }
       parsed.config.requestedMode = parsed.activeNetwork;
-      // Enforce V1.0 hard safety caps on reload (X250 disabled, max 5x leverage)
-      parsed.config.risk.experimentalX250Enabled = false;
-      parsed.config.risk.maxLeverageCap = Math.min(parsed.config.risk.maxLeverageCap ?? 5, 5);
-      parsed.config.risk.defaultLeverage = Math.min(parsed.config.risk.defaultLeverage ?? 2, parsed.config.risk.maxLeverageCap);
-      parsed.config.risk.riskPerTradePct = parsed.config.risk.riskPerTradePct ?? 0.25;
-      parsed.config.risk.maxAggregateOpenRiskPct = parsed.config.risk.maxAggregateOpenRiskPct ?? 0.5;
-      parsed.config.risk.maintenanceMarginRatio = parsed.config.risk.maintenanceMarginRatio ?? 0.005;
-      parsed.config.risk.minLiquidationDistancePct = Math.max(parsed.config.risk.minLiquidationDistancePct ?? 15, 15);
-      parsed.config.risk.maxSlippageBps = Math.min(parsed.config.risk.maxSlippageBps ?? 20, 20);
+      // Enforce V1.0 hard safety caps on reload (X250 disabled, max 5x leverage, min 15% liq distance, <=20 bps slippage)
+      parsed.config.risk = sanitizeRiskConfigFromDb(parsed.config.risk);
       parsed.positionRequests = parsed.positionRequests ?? [];
       parsed.networkBuckets = parsed.networkBuckets ?? {};
       parsed.authUsers = parsed.authUsers ?? [];

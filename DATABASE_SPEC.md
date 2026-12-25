@@ -1,20 +1,20 @@
 # GODS PERPS AI — Database Specification (V1.0 Stable)
 
-## 1. Authoritative Schema (`migrations/001_init.sql`)
-Complete idempotent PostgreSQL DDL defining **21 tables** and an append-only audit mutation trigger (`prevent_audit_mutation()`):
+## 1. Authoritative Schema (`migrations/001_init.sql` + `migrations/002_v1_risk_consistency.sql`)
+Complete idempotent PostgreSQL DDL defining **21 core tables** (plus `schema_migrations` version tracking managed by `server/db.ts`) and an append-only audit mutation trigger (`prevent_audit_mutation()`). Forward migration `migrations/002_v1_risk_consistency.sql` is strictly non-destructive (no drops/truncates/deletes), preserves existing historical rows (`NOT VALID` constraints on historical tables enforce all future writes without breaking legacy records), and aligns existing databases to V1.0 defaults:
 
 1. `roles` — Seeded RBAC definitions (`OWNER`, `ADMIN`, `OPERATOR`, `READ_ONLY`)
 2. `users` — Operator credentials (`scrypt` hash + salt) and active role foreign key
-3. `network_configurations` — `PAPER`, `DEVNET`, `MAINNET` execution policy flags
+3. `network_configurations` — `PAPER`, `DEVNET`, `MAINNET` execution policy flags (`MAINNET` locked)
 4. `wallets` — Masked pubkeys separated strictly by network (`DEVNET` vs `MAINNET`)
 5. `trading_accounts` — Isolated capital & compounding balance state per network
 6. `trading_strategies` — Active direction mode, selected assets, Gemini analysis toggle
-7. `risk_configurations` — Deterministic risk parameters (`0.25%` / `0.50%`, `MAX_LEVERAGE = 5`, `X250 = false`, optional `requireSmartMoneyConfirmation`)
+7. `risk_configurations` — Deterministic V1.0 risk defaults (`risk_per_trade_pct = 0.25`, `max_aggregate_open_risk_pct = 0.50`, `maintenance_margin_ratio = 0.005`, `default_leverage = 2`, `max_leverage_cap = 5`, `max_account_drawdown_pct = 5`, `max_daily_loss_pct = 1.5`, `max_position_exposure_pct = 10`, `max_open_positions = 1`, `max_consecutive_losses = 2`, `min_confidence_score = 75`, `min_liquidation_distance_pct = 15`, `max_slippage_bps = 20`, `reinvest_realized_profit_pct = 0`, `experimental_x250_enabled = FALSE`, `default_stop_loss_pct = 2.0`, `default_take_profit_pct = 4.0`, `daily_spending_limit_usd = 25000`, `require_smart_money_confirmation = FALSE`) with `CHECK` constraints enforcing `1x–5x` leverage, `X250 = FALSE`, `min_liquidation_distance_pct >= 15`, and `max_slippage_bps <= 20`. Rows loaded by `server/db.ts` pass through `sanitizeRiskConfigFromDb()`.
 8. `market_snapshots` — Persisted oracle/Jupiter prices, divergence %, JLP liquidity, and indicators
-9. `trading_decisions` — Every AI/deterministic decision, confidence score, and rejection rationale
+9. `trading_decisions` — Every AI/deterministic decision, confidence score, rejection rationale, and `recommended_leverage CHECK (1..5)`
 10. `idempotency_keys` — Duplicate order prevention table scoped by network
-11. `positions` — Open/closed positions including `partial_closed_size_usd`, `tp_request_pubkey`, `sl_request_pubkey`
-12. `orders` — Order execution intents and status lifecycle
+11. `positions` — Open/closed positions including `leverage CHECK (1..5)`, `partial_closed_size_usd`, `tp_request_pubkey`, `sl_request_pubkey`
+12. `orders` — Order execution intents including `requested_leverage CHECK (IS NULL OR 1..5)` and status lifecycle
 13. `position_requests` — Jupiter-aligned request ledger (`OPEN`, `INCREASE`, `DECREASE`, `CLOSE`, `TP`, `SL`, `CANCEL_TPSL`)
 14. `transaction_records` — Real transaction signatures, slot, error, and simulation status (never fabricated)
 15. `realized_pnl` — Immutable record of closed trade realized PnL

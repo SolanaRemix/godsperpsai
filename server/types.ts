@@ -229,7 +229,7 @@ export interface RiskConfig {
   maintenanceMarginRatio?: number; // Default 0.005 (0.5% MMR)
   maxAccountDrawdownPct: number; // Default 5%
   maxDailyLossPct: number; // Default 1.5%
-  maxPositionExposurePct: number; // Collateral ceiling % of realized equity
+  maxPositionExposurePct: number; // Default 10% collateral ceiling of realized equity
   maxOpenPositions: number; // Default 1
   maxConsecutiveLosses: number; // Default 2
   cooldownMinutesAfterLoss: number; // e.g., 15

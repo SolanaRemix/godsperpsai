@@ -409,7 +409,9 @@ export class JupiterSmartMoneyProvider implements SmartMoneyProvider {
       (w) => !w.eligible || w.stale
     ).length;
     const effectiveStatus: SmartMoneyStatusPublic['status'] =
-      allStale || this.status === 'DEGRADED' ? 'DEGRADED' : this.status;
+      allStale || eligibleWalletsCount === 0 || this.status !== 'ACTIVE'
+        ? 'DEGRADED'
+        : 'ACTIVE';
 
     return {
       providerId: this.id,

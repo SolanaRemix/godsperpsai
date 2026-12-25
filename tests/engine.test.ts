@@ -10,7 +10,7 @@ import {
 } from '../server/alerts.ts';
 import { AuthService, hasMinRole, securityHeaders, verifySessionToken } from '../server/auth.ts';
 import { simulateBacktestFromCandles } from '../server/backtest.ts';
-import { PostgresRepository } from '../server/db.ts';
+import { MIGRATION_FILES, PostgresRepository } from '../server/db.ts';
 import {
   DEFAULT_JUPITER_PERPS_API_ORIGIN,
   DEFAULT_SOLANA_DEVNET_RPC_URL,
@@ -51,6 +51,8 @@ import {
   createDefaultState,
   DurableStore,
   redactSecrets,
+  sanitizeRiskConfigFromDb,
+  V1_RISK_DEFAULTS,
   verifyAuditChain,
 } from '../server/store.ts';
 import {
@@ -1115,6 +1117,182 @@ describe('GODS PERPS AI — V1.0 PostgreSQL Schema Migration DDL', () => {
       );
     }
     assert.ok(/prevent_audit_mutation/i.test(sql), 'Missing append-only audit trigger function');
+  });
+
+  it('synchronizes all V1.0 risk defaults and 1x-5x leverage CHECK constraints in 001_init.sql and 002_v1_risk_consistency.sql', () => {
+    const initSql = fs.readFileSync(path.resolve(process.cwd(), 'migrations/001_init.sql'), 'utf8');
+    const fwdSql = fs.readFileSync(
+      path.resolve(process.cwd(), 'migrations/002_v1_risk_consistency.sql'),
+      'utf8'
+    );
+
+    assert.deepEqual(Array.from(MIGRATION_FILES), [
+      'migrations/001_init.sql',
+      'migrations/002_v1_risk_consistency.sql',
+    ]);
+
+    // Required V1.0 application defaults
+    assert.equal(V1_RISK_DEFAULTS.riskPerTradePct, 0.25);
+    assert.equal(V1_RISK_DEFAULTS.maxAggregateOpenRiskPct, 0.5);
+    assert.equal(V1_RISK_DEFAULTS.defaultLeverage, 2);
+    assert.equal(V1_RISK_DEFAULTS.maxLeverageCap, 5);
+    assert.equal(V1_RISK_DEFAULTS.maxAccountDrawdownPct, 5);
+    assert.equal(V1_RISK_DEFAULTS.maxDailyLossPct, 1.5);
+    assert.equal(V1_RISK_DEFAULTS.maxPositionExposurePct, 10);
+    assert.equal(V1_RISK_DEFAULTS.maxOpenPositions, 1);
+    assert.equal(V1_RISK_DEFAULTS.maxConsecutiveLosses, 2);
+    assert.equal(V1_RISK_DEFAULTS.minLiquidationDistancePct, 15);
+    assert.equal(V1_RISK_DEFAULTS.maxSlippageBps, 20);
+    assert.equal(V1_RISK_DEFAULTS.reinvestRealizedProfitPct, 0);
+    assert.equal(V1_RISK_DEFAULTS.experimentalX250Enabled, false);
+
+    // Every required default must appear verbatim in both 001_init.sql and forward migration 002
+    const expectedDefaults: Array<[string, string]> = [
+      ['risk_per_trade_pct', '0.25'],
+      ['max_aggregate_open_risk_pct', '0.50'],
+      ['maintenance_margin_ratio', '0.005'],
+      ['default_leverage', '2'],
+      ['max_leverage_cap', '5'],
+      ['max_account_drawdown_pct', '5'],
+      ['max_daily_loss_pct', '1.5'],
+      ['max_position_exposure_pct', '10'],
+      ['max_open_positions', '1'],
+      ['max_consecutive_losses', '2'],
+      ['min_confidence_score', '75'],
+      ['min_liquidation_distance_pct', '15'],
+      ['max_slippage_bps', '20'],
+      ['reinvest_realized_profit_pct', '0'],
+      ['experimental_x250_enabled', 'FALSE'],
+      ['default_stop_loss_pct', '2.0'],
+      ['default_take_profit_pct', '4.0'],
+      ['daily_spending_limit_usd', '25000'],
+      ['require_smart_money_confirmation', 'FALSE'],
+    ];
+
+    for (const [col, defVal] of expectedDefaults) {
+      const initRe = new RegExp(`\\b${col}\\b[^\\n]*\\bDEFAULT\\s+${defVal}\\b`, 'i');
+      const fwdRe = new RegExp(`ALTER\\s+COLUMN\\s+${col}\\s+SET\\s+DEFAULT\\s+${defVal}\\b`, 'i');
+      assert.ok(initRe.test(initSql), `001_init.sql missing ${col} DEFAULT ${defVal}`);
+      assert.ok(fwdRe.test(fwdSql), `002_v1_risk_consistency.sql missing SET DEFAULT ${defVal} for ${col}`);
+    }
+
+    // Forward migration must add missing risk columns idempotently and stay non-destructive
+    for (const col of [
+      'risk_per_trade_pct',
+      'max_aggregate_open_risk_pct',
+      'maintenance_margin_ratio',
+      'default_stop_loss_pct',
+      'default_take_profit_pct',
+      'daily_spending_limit_usd',
+      'require_smart_money_confirmation',
+    ]) {
+      assert.ok(
+        new RegExp(`ADD\\s+COLUMN\\s+IF\\s+NOT\\s+EXISTS\\s+${col}\\b`, 'i').test(fwdSql),
+        `002_v1_risk_consistency.sql missing ADD COLUMN IF NOT EXISTS ${col}`
+      );
+    }
+    assert.ok(!/\bDROP\s+TABLE\b/i.test(fwdSql), 'Forward migration must never DROP TABLE');
+    assert.ok(!/\bTRUNCATE\b/i.test(fwdSql), 'Forward migration must never TRUNCATE');
+    assert.ok(!/\bDELETE\s+FROM\b/i.test(fwdSql), 'Forward migration must never DELETE rows');
+
+    // Enforce 1x-5x leverage CHECK constraints across positions, orders, trading_decisions, risk_configurations
+    assert.ok(
+      /leverage\s+NUMERIC\(6,\s*2\)\s+NOT\s+NULL\s+CHECK\s*\(\s*leverage\s*>=\s*1\s+AND\s+leverage\s*<=\s*5\s*\)/i.test(
+        initSql
+      ),
+      '001_init.sql must enforce positions.leverage >= 1 AND <= 5'
+    );
+    assert.ok(
+      /requested_leverage\s+NUMERIC\(6,\s*2\)\s+CHECK\s*\(\s*requested_leverage\s+IS\s+NULL\s+OR\s*\(\s*requested_leverage\s*>=\s*1\s+AND\s+requested_leverage\s*<=\s*5\s*\)\s*\)/i.test(
+        initSql
+      ),
+      '001_init.sql must enforce orders.requested_leverage <= 5'
+    );
+    assert.ok(
+      /recommended_leverage\s+NUMERIC\(6,\s*2\)\s+NOT\s+NULL\s+CHECK\s*\(\s*recommended_leverage\s*>=\s*1\s+AND\s+recommended_leverage\s*<=\s*5\s*\)/i.test(
+        initSql
+      ),
+      '001_init.sql must enforce trading_decisions.recommended_leverage between 1 and 5'
+    );
+    assert.ok(
+      /experimental_x250_enabled\s+BOOLEAN\s+NOT\s+NULL\s+DEFAULT\s+FALSE\s+CHECK\s*\(\s*experimental_x250_enabled\s*=\s*FALSE\s*\)/i.test(
+        initSql
+      ),
+      '001_init.sql must lock experimental_x250_enabled = FALSE'
+    );
+    assert.ok(/chk_positions_leverage_1_5.*CHECK\s*\(\s*leverage\s*>=\s*1\s+AND\s+leverage\s*<=\s*5\s*\)\s+NOT\s+VALID/i.test(fwdSql));
+    assert.ok(/chk_orders_requested_leverage_1_5.*requested_leverage\s*>=\s*1\s+AND\s+requested_leverage\s*<=\s*5.*NOT\s+VALID/i.test(fwdSql));
+    assert.ok(/chk_risk_cfg_x250_disabled/i.test(fwdSql));
+    assert.ok(/chk_risk_cfg_max_leverage_5x/i.test(fwdSql));
+    assert.ok(/chk_risk_cfg_default_leverage_5x/i.test(fwdSql));
+    assert.ok(/chk_risk_cfg_min_liq_15/i.test(fwdSql));
+    assert.ok(/chk_risk_cfg_max_slippage_20/i.test(fwdSql));
+  });
+
+  it('prevents persisted DB or WAL risk rows from overriding server-side safety limits and preserves audit chain', async () => {
+    const clamped = sanitizeRiskConfigFromDb({
+      experimentalX250Enabled: true,
+      maxLeverageCap: 250,
+      defaultLeverage: 50,
+      minLiquidationDistancePct: 2,
+      maxSlippageBps: 500,
+      riskPerTradePct: 10,
+      maxAggregateOpenRiskPct: 25,
+      maxOpenPositions: 10,
+    });
+    assert.equal(clamped.experimentalX250Enabled, false);
+    assert.equal(clamped.maxLeverageCap, 5);
+    assert.equal(clamped.defaultLeverage, 5);
+    assert.equal(clamped.minLiquidationDistancePct, 15);
+    assert.equal(clamped.maxSlippageBps, 20);
+    assert.equal(clamped.riskPerTradePct, 1.0);
+    assert.equal(clamped.maxAggregateOpenRiskPct, 2.0);
+    assert.equal(clamped.maxOpenPositions, 3);
+
+    // Reloading a durable state file with tampered risk values must clamp safely and keep audit chain intact
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gods-mig-'));
+    const file = path.join(tmpDir, 'state.json');
+    try {
+      const store1 = new DurableStore(file, true);
+      store1.appendAudit({ category: 'SYSTEM', severity: 'INFO', message: 'pre-migration event' });
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      raw.config.risk.experimentalX250Enabled = true;
+      raw.config.risk.maxLeverageCap = 200;
+      raw.config.risk.defaultLeverage = 100;
+      raw.config.risk.maxSlippageBps = 250;
+      raw.config.risk.minLiquidationDistancePct = 1;
+      fs.writeFileSync(file, JSON.stringify(raw, null, 2), 'utf8');
+
+      const store2 = new DurableStore(file, true);
+      assert.equal(store2.getState().config.risk.experimentalX250Enabled, false);
+      assert.equal(store2.getState().config.risk.maxLeverageCap, 5);
+      assert.equal(store2.getState().config.risk.defaultLeverage, 5);
+      assert.equal(store2.getState().config.risk.maxSlippageBps, 20);
+      assert.equal(store2.getState().config.risk.minLiquidationDistancePct, 15);
+      assert.equal(store2.getState().mainnetLock, true);
+      assert.equal(store2.verifyChain().valid, true);
+      assert.ok(store2.getState().auditLog.some((e) => e.message === 'pre-migration event'));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // Smart Money configured but before refresh MUST report DEGRADED (never ACTIVE)
+    const w = (await Keypair.generate()).publicKey.toBase58();
+    const sm = new JupiterSmartMoneyProvider({ walletsEnv: `${w}:PreRefresh` });
+    const pre = sm.getStatus();
+    assert.equal(pre.configured, true);
+    assert.equal(pre.status, 'DEGRADED');
+    assert.equal(pre.eligibleWalletsCount, 0);
+    assert.equal(pre.providerHealthy, false);
+
+    // Release workflow refuses live authorization and locks to PAPER_CERTIFICATION
+    const releaseYml = fs.readFileSync(
+      path.resolve(process.cwd(), '.github/workflows/release.yml'),
+      'utf8'
+    );
+    assert.ok(releaseYml.includes('PAPER_CERTIFICATION'));
+    assert.ok(releaseYml.includes("inputs.confirm_mainnet_locked != true || inputs.release_type != 'PAPER_CERTIFICATION'"));
+    assert.ok(releaseYml.includes('MAINNET_EXECUTION_LOCK: "true"'));
   });
 });
 

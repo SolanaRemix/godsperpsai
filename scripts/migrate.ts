@@ -19,6 +19,7 @@ async function main() {
       {
         ok: true,
         applied: true,
+        appliedMigrations: result.applied ?? [],
         status: health.status,
         verifiedTables: health.verifiedTables,
         expectedTables: health.expectedTables,
