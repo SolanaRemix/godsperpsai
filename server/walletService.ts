@@ -2845,6 +2845,7 @@ export class SmartWalletService {
       };
     }
 
+    const isPaper = activeNetwork === 'PAPER';
     return {
       user: {
         id: actor.id,
@@ -2853,6 +2854,16 @@ export class SmartWalletService {
       },
       activeNetwork,
       providerHealth: this.getProviderHealth(),
+      custodyDisclosure: {
+        custodyModel: isPaper ? 'PAPER_SIMULATED' : 'SERVER_ENCRYPTED_CUSTODIAL_VAULT',
+        pureSelfCustody: false,
+        serverCanSignEncryptedKey: !isPaper,
+        automatedTradingRestrictedFromWithdrawals: true,
+        userRecoveryExportSupported: true,
+        disclosureText: isPaper
+          ? 'PAPER mode uses simulated balances and keys with zero real funds at risk.'
+          : 'This native wallet uses server-controlled AES-256-GCM encrypted custody (protected by WALLET_MASTER_KEY / Google Cloud KMS) rather than pure browser-only self-custody. Automated trading keys are strictly isolated from withdrawal authority, and you retain full user-authenticated withdrawal and encrypted recovery export control.',
+      },
       wallet,
       allNetworkWallets,
       networkStatus,

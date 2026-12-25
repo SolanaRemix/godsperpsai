@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { getDetectedGcpRuntimeSync, getCloudKmsKeyResourceName, resolveWorkerRole } from './gcpKms.ts';
 import { NetworkMode } from './types.ts';
 
 export const DEFAULT_SOLANA_DEVNET_RPC_URL = 'https://api.devnet.solana.com';
@@ -11,7 +12,7 @@ export const DEFAULT_JUPITER_PERPS_API_ORIGIN = 'https://perps-api.jup.ag';
  */
 export const SOLANA_GENESIS_HASHES: Record<'MAINNET' | 'DEVNET', string> = {
   MAINNET: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
-  DEVNET: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
+  DEVNET: 'EtWTRABZaYq6iMfeYKouRu166VU2xqaWoxPkrZBG',
 };
 
 export type EnvItemStatus =
@@ -21,9 +22,17 @@ export type EnvItemStatus =
   | 'REQUIRED_FOR_LIVE_MISSING'
   | 'INVALID';
 
+export type EnvSetupCategory =
+  | 'AUTO_CONFIGURED'
+  | 'PROVISIONING_REQUIRED'
+  | 'MANUAL_OWNER_ACTION'
+  | 'OPTIONAL'
+  | 'NOT_REQUIRED';
+
 export interface EnvConfigItem {
   key: string;
-  group: 'CORE' | 'NETWORK' | 'SIGNER' | 'DATABASE' | 'OPTIONAL';
+  group: 'CORE' | 'GCP' | 'NETWORK' | 'SIGNER' | 'DATABASE' | 'OPTIONAL';
+  setupCategory: EnvSetupCategory;
   status: EnvItemStatus;
   requiredFor: string;
   effectiveValueMasked: string | null;
@@ -65,6 +74,7 @@ export interface EnvValidationReport {
   discordConfigured: boolean;
   telegramConfigured: boolean;
   paperReady: boolean;
+  categoryCounts: Record<EnvSetupCategory, number>;
   items: EnvConfigItem[];
   warnings: string[];
 }
@@ -97,13 +107,13 @@ export function resolveNetworkRpcUrl(
   network: 'DEVNET' | 'MAINNET',
   overrideUrl?: string
 ): ResolvedRpcEndpoint {
-  const envRaw = (
-    overrideUrl !== undefined
+  const envRaw =
+    (overrideUrl !== undefined
       ? overrideUrl
       : network === 'DEVNET'
       ? process.env.SOLANA_DEVNET_RPC_URL
       : process.env.SOLANA_RPC_URL
-  )?.trim() ?? '';
+    )?.trim() ?? '';
 
   const fallback =
     network === 'DEVNET' ? DEFAULT_SOLANA_DEVNET_RPC_URL : DEFAULT_SOLANA_MAINNET_RPC_URL;
@@ -229,7 +239,6 @@ export function resolveActiveNetworkEnv(): {
     return { requested: 'DEVNET', effective: 'DEVNET', invalidRaw: null };
   }
   if (raw === 'MAINNET') {
-    // MAINNET_EXECUTION_LOCK strictly refuses automatic MAINNET startup
     return { requested: 'MAINNET', effective: 'PAPER', invalidRaw: null };
   }
   return { requested: 'PAPER', effective: 'PAPER', invalidRaw: raw };
@@ -240,6 +249,7 @@ export function validateEnvironment(): EnvValidationReport {
   const port = Number(process.env.PORT || 3000);
   const warnings: string[] = [];
 
+  const gcpRuntime = getDetectedGcpRuntimeSync();
   const activeNet = resolveActiveNetworkEnv();
   const mainnetLockRaw = (process.env.MAINNET_EXECUTION_LOCK ?? '').trim().toLowerCase();
   const mainnetUnlockAttempted = mainnetLockRaw === 'false' || mainnetLockRaw === '0';
@@ -253,7 +263,26 @@ export function validateEnvironment(): EnvValidationReport {
   const solanaDevnetRpcConfigured = isNonPlaceholder(process.env.SOLANA_DEVNET_RPC_URL);
   const mainnetWalletConfigured = isNonPlaceholder(process.env.TRADING_SIGNER_PUBKEY);
   const devnetWalletConfigured = isNonPlaceholder(process.env.DEVNET_SIGNER_PUBKEY);
-  const kmsKeyRefConfigured = isNonPlaceholder(process.env.ENCRYPTED_SIGNER_KEYREF);
+  const kmsKeyResource = getCloudKmsKeyResourceName();
+  const kmsKeyRefConfigured = Boolean(kmsKeyResource) || isNonPlaceholder(process.env.ENCRYPTED_SIGNER_KEYREF);
+  const walletMasterKeyConfigured = (process.env.WALLET_MASTER_KEY ?? '').trim().length >= 32;
+
+  const gcpProjectDetected =
+    (process.env.GOOGLE_CLOUD_PROJECT ?? '').trim() ||
+    (process.env.FIREBASE_PROJECT_ID ?? '').trim() ||
+    gcpRuntime.firebaseConfigProjectId ||
+    gcpRuntime.metadataProjectId ||
+    '';
+  const gcpRegionDetected =
+    (process.env.GCP_REGION ?? '').trim() || gcpRuntime.metadataRegion || 'us-central1';
+  const firebaseProjectId =
+    (process.env.FIREBASE_PROJECT_ID ?? '').trim() || gcpRuntime.firebaseConfigProjectId || '';
+  const firebaseAppId =
+    (process.env.FIREBASE_APP_ID ?? '').trim() || gcpRuntime.firebaseConfigAppId || '';
+  const gcsBackupBucket = (process.env.GCS_BACKUP_BUCKET ?? '').trim();
+  const workerDispatchConfigured = (process.env.WORKER_DISPATCH_SECRET ?? '').trim().length >= 16;
+  const sessionSecretConfigured = (process.env.SESSION_SECRET ?? '').trim().length >= 16;
+  const workerRole = resolveWorkerRole();
 
   const databaseUrlRaw = (process.env.DATABASE_URL ?? '').trim();
   const databaseUrlValid = /^postgres(ql)?:\/\//i.test(databaseUrlRaw);
@@ -264,7 +293,8 @@ export function validateEnvironment(): EnvValidationReport {
   const sqlDbSet = isNonPlaceholder(process.env.SQL_DB_NAME);
   const sqlSetCount = [sqlHostSet, sqlUserSet, sqlPassSet, sqlDbSet].filter(Boolean).length;
   const postgresConfigured = databaseUrlValid || sqlSetCount === 4;
-  const postgresPartialConfig = databaseUrlInvalid || (!databaseUrlValid && sqlSetCount > 0 && sqlSetCount < 4);
+  const postgresPartialConfig =
+    databaseUrlInvalid || (!databaseUrlValid && sqlSetCount > 0 && sqlSetCount < 4);
 
   const portParsed = parseSqlPort(process.env.SQL_PORT);
   const sslParsed = parseSqlSsl(process.env.SQL_SSL);
@@ -274,6 +304,7 @@ export function validateEnvironment(): EnvValidationReport {
   const telegramBotSet = isNonPlaceholder(process.env.TELEGRAM_BOT_TOKEN);
   const telegramChatSet = isNonPlaceholder(process.env.TELEGRAM_CHAT_ID);
   const telegramConfigured = telegramBotSet && telegramChatSet;
+  const smartMoneyConfigured = isNonPlaceholder(process.env.SMART_MONEY_WALLETS);
 
   if (mainnetUnlockAttempted) {
     warnings.push(
@@ -297,22 +328,14 @@ export function validateEnvironment(): EnvValidationReport {
   if (!solanaDevnetRpc.valid && solanaDevnetRpc.error) {
     warnings.push(solanaDevnetRpc.error);
   }
-  if (!geminiConfigured) {
-    warnings.push('GEMINI_API_KEY unset (optional) — AI Engine operates in DETERMINISTIC_ONLY mode.');
-  }
-  if (!solanaDevnetRpcConfigured) {
-    warnings.push(`SOLANA_DEVNET_RPC_URL unset — using free public Devnet RPC (${DEFAULT_SOLANA_DEVNET_RPC_URL}) for read-only checks.`);
-  }
-  if (!solanaMainnetRpcConfigured) {
-    warnings.push(`SOLANA_RPC_URL unset — using free public Mainnet RPC (${DEFAULT_SOLANA_MAINNET_RPC_URL}) for read-only checks.`);
-  }
-  if (!kmsKeyRefConfigured || !mainnetWalletConfigured) {
-    warnings.push('KMS/HSM signer or TRADING_SIGNER_PUBKEY unset — not needed for PAPER; required before any live Mainnet execution.');
-  }
   if (postgresPartialConfig) {
-    warnings.push('Incomplete PostgreSQL SQL_* configuration — set all of SQL_HOST, SQL_USER, SQL_PASSWORD, SQL_DB_NAME or leave all unset to use JSON WAL.');
+    warnings.push(
+      'Incomplete PostgreSQL SQL_* configuration — set all of SQL_HOST, SQL_USER, SQL_PASSWORD, SQL_DB_NAME or leave all unset to use JSON WAL.'
+    );
   } else if (!postgresConfigured) {
-    warnings.push('PostgreSQL SQL_* credentials unset (optional for PAPER) — running durable atomic JSON WAL store (data/gods-perps-state.json).');
+    warnings.push(
+      'Cloud SQL PostgreSQL not yet provisioned — running durable JSON WAL in PAPER mode until Cloud SQL approval is confirmed.'
+    );
   }
   if (!portParsed.valid) {
     warnings.push('SQL_PORT is invalid (expected integer 1..65535); defaulting to 5432.');
@@ -320,168 +343,261 @@ export function validateEnvironment(): EnvValidationReport {
   if (!sslParsed.valid) {
     warnings.push('SQL_SSL is invalid (expected true/false); defaulting to false.');
   }
-  if (!ownerPasscodeEnvConfigured) {
-    warnings.push('GODS_OWNER_PASSCODE unset — first-run inline owner setup claim flow is enabled.');
-  }
   if (telegramBotSet !== telegramChatSet) {
-    warnings.push('Telegram alerting partially configured — set both TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID or leave both unset.');
+    warnings.push(
+      'Telegram alerting partially configured — set both TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID or leave both unset.'
+    );
   }
 
   const items: EnvConfigItem[] = [
+    // --- Automatically Configured ---
     {
       key: 'MAINNET_EXECUTION_LOCK',
       group: 'CORE',
+      setupCategory: 'AUTO_CONFIGURED',
       status: mainnetUnlockAttempted ? 'INVALID' : 'CONFIGURED',
       requiredFor: 'Safety lock (always enforced)',
       effectiveValueMasked: 'true (immutable lock)',
-      note: mainnetUnlockAttempted
-        ? 'Override ignored; real Mainnet execution remains locked.'
-        : 'Prevents any real-money Mainnet transaction signing or execution.',
+      note: 'Automatically enforced to block accidental real-money execution.',
     },
     {
       key: 'ACTIVE_NETWORK',
       group: 'CORE',
-      status: activeNet.invalidRaw || activeNet.requested === 'MAINNET' ? 'INVALID' : activeNet.effective === 'PAPER' && !process.env.ACTIVE_NETWORK ? 'PUBLIC_DEFAULT' : 'CONFIGURED',
+      setupCategory: 'AUTO_CONFIGURED',
+      status:
+        activeNet.invalidRaw || activeNet.requested === 'MAINNET'
+          ? 'INVALID'
+          : activeNet.effective === 'PAPER' && !process.env.ACTIVE_NETWORK
+          ? 'PUBLIC_DEFAULT'
+          : 'CONFIGURED',
       requiredFor: 'PAPER / DEVNET / MAINNET selector',
       effectiveValueMasked: activeNet.effective,
-      note:
-        activeNet.requested === 'MAINNET'
-          ? 'MAINNET refused while lock is active; staying on PAPER.'
-          : 'Server-authoritative active network (defaults to PAPER).',
+      note: 'Automatically defaults to PAPER with zero paid dependencies.',
+    },
+    {
+      key: 'GOOGLE_CLOUD_PROJECT / GCP_REGION',
+      group: 'GCP',
+      setupCategory: gcpProjectDetected ? 'AUTO_CONFIGURED' : 'PROVISIONING_REQUIRED',
+      status: gcpProjectDetected ? 'CONFIGURED' : 'OPTIONAL_UNSET',
+      requiredFor: 'Google Cloud Run, Secret Manager & KMS target',
+      effectiveValueMasked: gcpProjectDetected
+        ? `${gcpProjectDetected} (${gcpRegionDetected})`
+        : `Region default ${gcpRegionDetected}`,
+      note: gcpRuntime.metadataReachable
+        ? 'Auto-detected from Cloud Run Managed Service Identity metadata.'
+        : 'Set automatically when deployed on Cloud Run or linked via Cloud SQL setup.',
+    },
+    {
+      key: 'WORKER_ROLE',
+      group: 'GCP',
+      setupCategory: 'AUTO_CONFIGURED',
+      status: process.env.WORKER_ROLE ? 'CONFIGURED' : 'PUBLIC_DEFAULT',
+      requiredFor: 'Cloud Run API / Worker role separation',
+      effectiveValueMasked: workerRole,
+      note: 'Automatically defaults to ALL in unified mode; split per Cloud Run service in prod.',
+    },
+    {
+      key: 'SESSION_SECRET',
+      group: 'CORE',
+      setupCategory: 'AUTO_CONFIGURED',
+      status: sessionSecretConfigured ? 'CONFIGURED' : 'PUBLIC_DEFAULT',
+      requiredFor: 'Signed server session tokens',
+      effectiveValueMasked: sessionSecretConfigured
+        ? 'Configured via Secret Manager / Env'
+        : 'Auto-generated CSPRNG (in-memory)',
+      note: 'Automatically generated securely at boot; mount via Secret Manager for multi-instance Cloud Run.',
     },
     {
       key: 'JUPITER_PERPS_API_URL',
       group: 'NETWORK',
+      setupCategory: 'AUTO_CONFIGURED',
       status: !jupApi.valid ? 'INVALID' : jupApi.source === 'ENV' ? 'CONFIGURED' : 'PUBLIC_DEFAULT',
-      requiredFor: 'Live market stats, pool info & positions',
+      requiredFor: 'Live Jupiter Perps market stats & pool info',
       effectiveValueMasked: jupApi.origin,
-      note: 'Public Jupiter Perps API (free, no key required).',
+      note: 'Public Jupiter Perps API (free, no key needed).',
     },
     {
       key: 'SOLANA_DEVNET_RPC_URL',
       group: 'NETWORK',
-      status: !solanaDevnetRpc.valid ? 'INVALID' : solanaDevnetRpcConfigured ? 'CONFIGURED' : 'PUBLIC_DEFAULT',
-      requiredFor: 'DEVNET read-only checks',
+      setupCategory: 'AUTO_CONFIGURED',
+      status: !solanaDevnetRpc.valid
+        ? 'INVALID'
+        : solanaDevnetRpcConfigured
+        ? 'CONFIGURED'
+        : 'PUBLIC_DEFAULT',
+      requiredFor: 'Solana Devnet RPC (genesis-hash verified)',
       effectiveValueMasked: solanaDevnetRpc.masked,
-      note: 'Defaults to free public https://api.devnet.solana.com (cluster genesis validated).',
+      note: 'Automatically uses public Devnet RPC when unset.',
     },
     {
       key: 'SOLANA_RPC_URL',
       group: 'NETWORK',
-      status: !solanaMainnetRpc.valid ? 'INVALID' : solanaMainnetRpcConfigured ? 'CONFIGURED' : 'PUBLIC_DEFAULT',
-      requiredFor: 'MAINNET read-only checks (paid RPC recommended for live)',
+      setupCategory: solanaMainnetRpcConfigured ? 'AUTO_CONFIGURED' : 'OPTIONAL',
+      status: !solanaMainnetRpc.valid
+        ? 'INVALID'
+        : solanaMainnetRpcConfigured
+        ? 'CONFIGURED'
+        : 'PUBLIC_DEFAULT',
+      requiredFor: 'Solana Mainnet RPC (public default works for PAPER)',
       effectiveValueMasked: solanaMainnetRpc.masked,
-      note: 'Defaults to free public https://api.mainnet-beta.solana.com (cluster genesis validated).',
+      note: 'Uses free public Mainnet RPC by default; dedicated RPC optional for live trading.',
     },
     {
-      key: 'DEVNET_SIGNER_PUBKEY',
-      group: 'SIGNER',
-      status: devnetWalletConfigured ? 'CONFIGURED' : 'OPTIONAL_UNSET',
-      requiredFor: 'DEVNET wallet readback (separate from Mainnet)',
-      effectiveValueMasked: maskPubkey(process.env.DEVNET_SIGNER_PUBKEY),
-      note: 'Not required for PAPER. Must never match TRADING_SIGNER_PUBKEY.',
+      key: 'GEMINI_API_KEY',
+      group: 'OPTIONAL',
+      setupCategory: geminiConfigured ? 'AUTO_CONFIGURED' : 'OPTIONAL',
+      status: geminiConfigured ? 'CONFIGURED' : 'OPTIONAL_UNSET',
+      requiredFor: 'Hybrid AI market commentary',
+      effectiveValueMasked: geminiConfigured ? 'Auto-configured (masked)' : 'NOT_CONFIGURED',
+      note: 'Already injected when available; deterministic engine runs cleanly without it.',
     },
+
+    // --- Provisioning Required (One-Tap Cloud SQL + Firebase Auth + GCP KMS) ---
     {
-      key: 'TRADING_SIGNER_PUBKEY',
-      group: 'SIGNER',
-      status: mainnetWalletConfigured ? 'CONFIGURED' : 'REQUIRED_FOR_LIVE_MISSING',
-      requiredFor: 'Live MAINNET execution only',
-      effectiveValueMasked: maskPubkey(process.env.TRADING_SIGNER_PUBKEY),
-      note: 'Not required for PAPER. Dedicated isolated wallet pubkey (never treasury).',
-    },
-    {
-      key: 'ENCRYPTED_SIGNER_KEYREF',
-      group: 'SIGNER',
-      status: kmsKeyRefConfigured ? 'CONFIGURED' : 'REQUIRED_FOR_LIVE_MISSING',
-      requiredFor: 'Live MAINNET signing only',
-      effectiveValueMasked: kmsKeyRefConfigured ? 'Configured (masked)' : null,
-      note: 'Not required for PAPER. Optional KMS/HSM URI (AWS KMS, GCP KMS, HashiCorp Vault, or native-vault:*).',
-    },
-    {
-      key: 'WALLET_MASTER_KEY',
-      group: 'SIGNER',
-      status: (process.env.WALLET_MASTER_KEY ?? '').trim().length >= 32 ? 'CONFIGURED' : 'OPTIONAL_UNSET',
-      requiredFor: 'Native AES-256-GCM Smart Wallet Vault on DEVNET/MAINNET (NOT required for PAPER)',
-      effectiveValueMasked: (process.env.WALLET_MASTER_KEY ?? '').trim() ? 'Configured (masked)' : null,
-      note: 'Single 32-byte server encryption key (64-char hex or base64). Never auto-generated; never falls back to plaintext.',
-    },
-    {
-      key: 'DATABASE_URL',
+      key: 'CLOUD_SQL (SQL_HOST / SQL_USER / SQL_DB_NAME)',
       group: 'DATABASE',
+      setupCategory: postgresConfigured ? 'AUTO_CONFIGURED' : 'PROVISIONING_REQUIRED',
       status: postgresConfigured
         ? 'CONFIGURED'
         : postgresPartialConfig
         ? 'INVALID'
         : 'OPTIONAL_UNSET',
-      requiredFor: 'Optional for PAPER (JSON WAL used); required for PostgreSQL production',
+      requiredFor: 'Authoritative PostgreSQL ledger (migrations 001–007)',
       effectiveValueMasked: databaseUrlValid
         ? 'DATABASE_URL configured (masked)'
         : postgresConfigured
-        ? 'SQL_* configured (4/4)'
-        : postgresPartialConfig
-        ? databaseUrlInvalid
-          ? 'Invalid DATABASE_URL scheme'
-          : `Partial SQL_* (${sqlSetCount}/4)`
-        : 'JSON_WAL fallback',
-      note: postgresPartialConfig
-        ? 'Provide a valid postgres:// DATABASE_URL or leave unset to use atomic JSON WAL.'
-        : 'Not required for PAPER mode; atomic JSON WAL handles persistence cleanly.',
+        ? 'Cloud SQL connected (4/4)'
+        : 'JSON_WAL active (awaiting Cloud SQL approval)',
+      note: 'Provisioned automatically via Enable Cloud SQL — never paste DB passwords into UI.',
     },
     {
-      key: 'SQL_PORT',
-      group: 'DATABASE',
-      status: !portParsed.valid ? 'INVALID' : portParsed.isDefault ? 'PUBLIC_DEFAULT' : 'CONFIGURED',
-      requiredFor: 'Only when PostgreSQL is configured',
-      effectiveValueMasked: String(portParsed.port),
-      note: 'Optional; defaults to standard PostgreSQL port 5432.',
+      key: 'FIREBASE_PROJECT_ID / FIREBASE_APP_ID',
+      group: 'GCP',
+      setupCategory: firebaseProjectId ? 'AUTO_CONFIGURED' : 'PROVISIONING_REQUIRED',
+      status: firebaseProjectId ? 'CONFIGURED' : 'OPTIONAL_UNSET',
+      requiredFor: 'Firebase Authentication (Google Sign-In & RS256 verification)',
+      effectiveValueMasked: firebaseProjectId
+        ? `${firebaseProjectId}${firebaseAppId ? ` · ${firebaseAppId.slice(0, 12)}…` : ''}`
+        : 'Awaiting Cloud SQL + Firebase approval',
+      note: 'Provisioned automatically alongside Cloud SQL setup.',
     },
     {
-      key: 'SQL_SSL',
-      group: 'DATABASE',
-      status: !sslParsed.valid ? 'INVALID' : sslParsed.isDefault ? 'PUBLIC_DEFAULT' : 'CONFIGURED',
-      requiredFor: 'Only when PostgreSQL is configured',
-      effectiveValueMasked: String(sslParsed.ssl),
-      note: 'Optional; defaults to false (set true for managed/remote TLS PostgreSQL).',
+      key: 'GCP_KMS_KEY_RESOURCE',
+      group: 'SIGNER',
+      setupCategory: kmsKeyRefConfigured ? 'AUTO_CONFIGURED' : 'PROVISIONING_REQUIRED',
+      status: kmsKeyRefConfigured ? 'CONFIGURED' : 'REQUIRED_FOR_LIVE_MISSING',
+      requiredFor: 'Cloud KMS envelope encryption for per-user wallets',
+      effectiveValueMasked: kmsKeyRefConfigured ? 'Configured (masked)' : 'Not provisioned (PAPER safe)',
+      note: 'Provisioned in GCP KMS before enabling DEVNET/MAINNET live wallets; never uses a shared wallet key.',
+    },
+
+    // --- Manual Owner Action Required (Only before live DEVNET/MAINNET trading) ---
+    {
+      key: 'WALLET_MASTER_KEY',
+      group: 'SIGNER',
+      setupCategory: walletMasterKeyConfigured ? 'AUTO_CONFIGURED' : 'MANUAL_OWNER_ACTION',
+      status: walletMasterKeyConfigured ? 'CONFIGURED' : 'OPTIONAL_UNSET',
+      requiredFor: 'Per-user AES-256-GCM wallet vault (DEVNET/MAINNET only)',
+      effectiveValueMasked: walletMasterKeyConfigured ? 'Configured in Secret Manager' : 'Not set (PAPER safe)',
+      note: 'Store in Google Secret Manager only when unlocking DEVNET/MAINNET; never enter in browser.',
+    },
+
+    // --- Optional ---
+    {
+      key: 'GCS_BACKUP_BUCKET',
+      group: 'GCP',
+      setupCategory: gcsBackupBucket ? 'AUTO_CONFIGURED' : 'OPTIONAL',
+      status: gcsBackupBucket ? 'CONFIGURED' : 'OPTIONAL_UNSET',
+      requiredFor: 'Off-instance SHA-256 verified backup snapshots',
+      effectiveValueMasked: gcsBackupBucket ? `gs://${gcsBackupBucket}` : 'NOT_CONFIGURED',
+      note: 'Optional; local verified snapshots remain available until bucket is attached.',
     },
     {
-      key: 'GEMINI_API_KEY',
+      key: 'WORKER_DISPATCH_SECRET',
+      group: 'GCP',
+      setupCategory: workerDispatchConfigured ? 'AUTO_CONFIGURED' : 'OPTIONAL',
+      status: workerDispatchConfigured ? 'CONFIGURED' : 'OPTIONAL_UNSET',
+      requiredFor: 'Cloud Scheduler authenticated worker trigger',
+      effectiveValueMasked: workerDispatchConfigured ? 'Configured (masked)' : 'NOT_CONFIGURED',
+      note: 'Optional in unified single-service mode; bind from Secret Manager for split Cloud Run workers.',
+    },
+    {
+      key: 'SMART_MONEY_WALLETS',
       group: 'OPTIONAL',
-      status: geminiConfigured ? 'CONFIGURED' : 'OPTIONAL_UNSET',
-      requiredFor: 'Optional hybrid AI commentary',
-      effectiveValueMasked: geminiConfigured ? 'Configured (masked)' : null,
-      note: 'Optional; PAPER mode runs fully deterministically without Gemini.',
+      setupCategory: smartMoneyConfigured ? 'AUTO_CONFIGURED' : 'OPTIONAL',
+      status: smartMoneyConfigured ? 'CONFIGURED' : 'OPTIONAL_UNSET',
+      requiredFor: 'Verified external trader wallet tracking',
+      effectiveValueMasked: smartMoneyConfigured ? 'Configured' : 'NOT_CONFIGURED',
+      note: 'Optional; reports NOT_CONFIGURED cleanly without fabricated traders.',
     },
     {
       key: 'DISCORD_WEBHOOK_URL',
       group: 'OPTIONAL',
+      setupCategory: discordConfigured ? 'AUTO_CONFIGURED' : 'OPTIONAL',
       status: discordConfigured ? 'CONFIGURED' : 'OPTIONAL_UNSET',
-      requiredFor: 'Optional Discord alert webhook',
-      effectiveValueMasked: discordConfigured ? 'Configured (masked)' : null,
-      note: 'Optional; alerts skip gracefully when unset.',
+      requiredFor: 'Discord alert notifications',
+      effectiveValueMasked: discordConfigured ? 'Configured (masked)' : 'NOT_CONFIGURED',
+      note: 'Optional; not required for core trading and skips cleanly when unset.',
     },
     {
       key: 'TELEGRAM_BOT_TOKEN / CHAT_ID',
       group: 'OPTIONAL',
+      setupCategory: telegramConfigured ? 'AUTO_CONFIGURED' : 'OPTIONAL',
       status: telegramConfigured
         ? 'CONFIGURED'
         : telegramBotSet !== telegramChatSet
         ? 'INVALID'
         : 'OPTIONAL_UNSET',
-      requiredFor: 'Optional Telegram alert bot',
-      effectiveValueMasked: telegramConfigured ? 'Configured (masked)' : telegramBotSet !== telegramChatSet ? 'Partial (1/2)' : null,
-      note: 'Optional; both variables required only if enabling Telegram alerts.',
+      requiredFor: 'Telegram alert notifications',
+      effectiveValueMasked: telegramConfigured
+        ? 'Configured (masked)'
+        : telegramBotSet !== telegramChatSet
+        ? 'Partial (1/2)'
+        : 'NOT_CONFIGURED',
+      note: 'Optional; not required for core trading and skips cleanly when unset.',
+    },
+
+    // --- Not Required ---
+    {
+      key: 'EXTERNAL_WALLET_PROVIDERS (Turnkey / Privy)',
+      group: 'SIGNER',
+      setupCategory: 'NOT_REQUIRED',
+      status: 'OPTIONAL_UNSET',
+      requiredFor: 'No external wallet SaaS subscription needed',
+      effectiveValueMasked: 'Not required (Native Smart Wallet)',
+      note: 'Removed as a dependency; per-user wallets are encrypted natively with AES-256-GCM / Cloud KMS.',
+    },
+    {
+      key: 'SHARED_WALLET_PRIVATE_KEY (Legacy single-owner)',
+      group: 'SIGNER',
+      setupCategory: 'NOT_REQUIRED',
+      status: 'OPTIONAL_UNSET',
+      requiredFor: 'Prohibited in multi-user architecture',
+      effectiveValueMasked: 'Disabled (isolated per-user wallets only)',
+      note: 'Shared application-wide private keys are never used; each user gets isolated wallet custody.',
     },
     {
       key: 'GODS_OWNER_PASSCODE',
       group: 'OPTIONAL',
+      setupCategory: ownerPasscodeEnvConfigured ? 'AUTO_CONFIGURED' : 'NOT_REQUIRED',
       status: ownerPasscodeEnvConfigured ? 'CONFIGURED' : 'OPTIONAL_UNSET',
-      requiredFor: 'Optional pre-seeded Owner login',
-      effectiveValueMasked: ownerPasscodeEnvConfigured ? 'Configured (masked)' : 'First-run claim enabled',
-      note: 'If unset, inline one-time Owner setup claim flow protects mutation endpoints.',
+      requiredFor: 'Handled automatically by Firebase Auth or in-app Owner setup',
+      effectiveValueMasked: ownerPasscodeEnvConfigured ? 'Configured (masked)' : 'In-app Owner claim active',
+      note: 'No manual env entry required.',
     },
   ];
 
-  // PAPER works out of the box without paid RPC, wallet, signer, DB, Gemini, or alert credentials
+  const categoryCounts: Record<EnvSetupCategory, number> = {
+    AUTO_CONFIGURED: 0,
+    PROVISIONING_REQUIRED: 0,
+    MANUAL_OWNER_ACTION: 0,
+    OPTIONAL: 0,
+    NOT_REQUIRED: 0,
+  };
+  for (const item of items) {
+    categoryCounts[item.setupCategory] += 1;
+  }
+
   const paperReady = jupApi.valid;
 
   return {
@@ -510,6 +626,7 @@ export function validateEnvironment(): EnvValidationReport {
     discordConfigured,
     telegramConfigured,
     paperReady,
+    categoryCounts,
     items,
     warnings,
   };

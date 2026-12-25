@@ -15,3 +15,17 @@
 | 13-Step Guided Onboarding Wizard | **VERIFIED** | `src/components/OnboardingWizard.tsx`, `src/App.tsx` |
 | Forward DB Migration `006` (34 total expected tables) | **VERIFIED** | `migrations/006_v1_4_production_completion.sql`, Suite 17.3 |
 | Live Mainnet execution | **LOCKED BY POLICY** | `MAINNET_EXECUTION_LOCK=true` until independent certification |
+
+
+---
+
+## V1.5 Google Cloud + Firebase Production Master Upgrade
+
+- **Firebase Auth & App Check (`server/firebaseAuth.ts`, `server/auth.ts`)**: `VERIFIED` — RS256 Firebase ID token verification against Google's X.509 public certs, Firebase UID linking (`firebase_uid`), custom role claims, instant user suspension (`POST /api/auth/users/:userId/suspend`), and optional App Check header attestation.
+- **PostgreSQL Double-Entry Ledger & RLS (`migrations/007_v1_5_gcp_firebase_production.sql`, `server/db.ts`)**: `IMPLEMENTED & UNIT-VERIFIED` (Live Cloud SQL provisioning awaits owner confirmation on the Cloud SQL UI card before creating billable resources) — 39 PostgreSQL tables, double-entry `ledger_journal_entries` + `ledger_journal_lines` (`SUM(debit) === SUM(credit)`), distributed Cloud Run locks (`worker_execution_locks`), `financial_reconciliations`, `backup_snapshots` (SHA-256 verified), and Row-Level Security tenant isolation.
+- **Firebase SQL Connect (`dataconnect/`)**: `IMPLEMENTED` — Read-only `@auth(level: USER)` GraphQL schema & queries backed by Cloud SQL PostgreSQL; zero direct browser financial mutations.
+- **Cloud Run Backend & Worker Separation (`server.ts`, `Dockerfile`, `infra/gcp/`)**: `VERIFIED` — Bun-compatible frozen-lockfile Docker image, `WORKER_ROLE` (`ALL` / `API_SERVICE` / `MARKET_WORKER` / `EXECUTION_WORKER` / `RECONCILIATION_WORKER`), `/api/ready`, graceful `SIGTERM`/`SIGINT` shutdown, Cloud Scheduler internal task dispatch with distributed locks.
+- **Google Cloud KMS & Secret Manager (`server/gcpKms.ts`)**: `IMPLEMENTED` — Workload Identity metadata token flow for KMS envelope encrypt/decrypt and Secret Manager access (zero static SA JSON keys), plus transparent Starter/Production monthly cost estimation.
+- **Dynamic Profitability Math (`server/profitability.ts`)**: `VERIFIED` — Exact 6-cost Net PnL model, Expected Value (EV) gate, Market Regime detector, Strategy Degradation monitor, and strictly chronological zero-lookahead Walk-Forward out-of-sample validation.
+- **Wallet Custody Disclosure (`server/walletService.ts`, `server/walletTypes.ts`)**: `VERIFIED` — Explicit `custodyDisclosure` object disclosing `SERVER_ENCRYPTED_CUSTODIAL_VAULT` (`pureSelfCustody: false`) while enforcing strict isolation between delegated trading keys and withdrawal authority.
+- **CI/CD Workload Identity Federation (`.github/workflows/ci.yml`, `.github/workflows/deploy-gcp.yml`)**: `IMPLEMENTED` — Keyless WIF auth, separate `development`/`staging`/`production` environments, non-destructive SQL migration check, Docker health check, and `MAINNET_EXECUTION_LOCK=true` enforced on every deploy.

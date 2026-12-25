@@ -1,0 +1,109 @@
+name: GODS PERPS AI V1.5 — Google Cloud & Firebase Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target deployment environment (production requires GitHub Environment owner approval)"
+        required: true
+        default: "development"
+        type: choice
+        options:
+          - development
+          - staging
+          - production
+      deploy_hosting:
+        description: "Deploy Vite/React frontend to Firebase Hosting"
+        required: false
+        default: true
+        type: boolean
+      deploy_cloud_run:
+        description: "Build & deploy backend container to Google Cloud Run"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write # Required for keyless GitHub Actions Workload Identity Federation (zero long-lived SA keys)
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  pre_deploy_verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      - env:
+          MAINNET_EXECUTION_LOCK: "true"
+          ACTIVE_NETWORK: "PAPER"
+        run: bun run test
+      - run: bun run build
+
+  deploy_gcp:
+    needs: pre_deploy_verify
+    runs-on: ubuntu-latest
+    # Configure required owner reviewers in GitHub Settings -> Environments -> production
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation (keyless)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Setup gcloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build & push container to Artifact Registry
+        if: ${{ inputs.deploy_cloud_run }}
+        run: |
+          REGION="${{ vars.GCP_REGION || 'us-central1' }}"
+          PROJECT="${{ vars.GCP_PROJECT_ID }}"
+          IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/gods-perps/api:${GITHUB_SHA::12}"
+          gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+          docker build -t "${IMAGE}" .
+          docker push "${IMAGE}"
+          echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
+
+      - name: Deploy Cloud Run service (MAINNET_EXECUTION_LOCK strictly enforced)
+        if: ${{ inputs.deploy_cloud_run }}
+        run: |
+          REGION="${{ vars.GCP_REGION || 'us-central1' }}"
+          SERVICE="gods-perps-api-${{ inputs.environment }}"
+          if [ "${{ inputs.environment }}" = "production" ]; then
+            SERVICE="gods-perps-api"
+          fi
+          gcloud run deploy "${SERVICE}" \
+            --image="${IMAGE}" \
+            --region="${REGION}" \
+            --platform=managed \
+            --allow-unauthenticated \
+            --set-env-vars="NODE_ENV=production,ACTIVE_NETWORK=PAPER,MAINNET_EXECUTION_LOCK=true,GCP_REGION=${REGION},FIREBASE_PROJECT_ID=${{ vars.GCP_PROJECT_ID }}" \
+            --quiet
+          URL=$(gcloud run services describe "${SERVICE}" --region="${REGION}" --format='value(status.url)')
+          echo "CLOUD_RUN_URL=${URL}" >> "$GITHUB_ENV"
+
+      - name: Verify live Cloud Run health & readiness
+        if: ${{ inputs.deploy_cloud_run }}
+        run: |
+          curl -fsS "${CLOUD_RUN_URL}/api/health" | grep -q '"mainnetLock":true'
+          curl -fsS "${CLOUD_RUN_URL}/api/ready" | grep -q '"ready":true'
+
+      - name: Build & deploy Firebase Hosting (preview channel for dev/staging; live for owner-approved prod)
+        if: ${{ inputs.deploy_hosting }}
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          if [ "${{ inputs.environment }}" = "production" ]; then
+            npx firebase-tools deploy --only hosting --project "${{ vars.GCP_PROJECT_ID }}" --non-interactive
+          else
+            npx firebase-tools hosting:channel:deploy "${{ inputs.environment }}" --project "${{ vars.GCP_PROJECT_ID }}" --expires 14d --non-interactive
+          fi

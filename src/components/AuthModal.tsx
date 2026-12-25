@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, setAuthToken } from '../lib/api';
+import { logOutFirebase, signInWithGoogle } from '../lib/firebase';
 import { AuthStatusPublic, AuthUserPublic } from '../types';
 
 interface AuthModalProps {
@@ -79,6 +80,74 @@ export function AuthModal({
   }, [open, authStatus.setupRequired, authStatus.defaultOwnerEmail, authStatus.authenticated, authStatus.user, username]);
 
   if (!open) return null;
+
+  async function handleGoogleSignIn() {
+    setError(null);
+    setInfoMsg(null);
+    setBusy(true);
+    try {
+      const cred = await signInWithGoogle();
+      const idToken = await cred.user.getIdToken();
+      setAuthToken(idToken);
+      const res = await fetch('/api/auth/firebase-sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        user?: AuthUserPublic;
+        error?: string;
+      };
+      if (!res.ok || !data.user) {
+        setAuthToken(null);
+        throw new Error(data.error || 'Firebase sign-in sync failed.');
+      }
+      await onAuthenticated();
+      onNotify(`Signed in with Google as ${data.user.username} (${data.user.role}).`, 'info');
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleGoogleSignIn() {
+    setError(null);
+    setInfoMsg(null);
+    setBusy(true);
+    try {
+      const cred = await signInWithGoogle();
+      const idToken = await cred.user.getIdToken();
+      setAuthToken(idToken);
+      const res = await fetch('/api/auth/firebase-sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        user?: AuthUserPublic;
+        error?: string;
+      };
+      if (!res.ok || !data.user) {
+        setAuthToken(null);
+        throw new Error(data.error || 'Firebase sign-in sync failed.');
+      }
+      await onAuthenticated();
+      onNotify(`Signed in with Google as ${data.user.username} (${data.user.role}).`, 'info');
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleClaimOwner(e: React.FormEvent) {
     e.preventDefault();
@@ -273,6 +342,7 @@ export function AuthModal({
 
   async function handleLogout() {
     api.logout();
+    void logOutFirebase().catch(() => {});
     await onAuthenticated();
     onNotify('Signed out. Session token cleared from memory.', 'info');
     onClose();
@@ -649,12 +719,33 @@ export function AuthModal({
               <ShieldCheck className="w-4 h-4" />
               {busy ? 'Claiming…' : 'Claim Initial Owner Account'}
             </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleGoogleSignIn}
+              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-semibold text-sm cursor-pointer disabled:opacity-45"
+            >
+              Continue with Google (Firebase Auth)
+            </button>
             <p className="text-[11px] text-slate-500">
               Tokens are stored strictly in runtime memory and never persisted to browser storage.
             </p>
           </form>
         ) : (
           <div className="space-y-4">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleGoogleSignIn}
+              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-white text-slate-950 hover:bg-slate-100 font-semibold text-sm cursor-pointer disabled:opacity-45"
+            >
+              Continue with Google (Firebase Auth)
+            </button>
+            <div className="flex items-center gap-2 text-[11px] text-slate-500">
+              <div className="flex-1 h-px bg-white/10" />
+              <span>or password sign-in</span>
+              <div className="flex-1 h-px bg-white/10" />
+            </div>
             <div className="grid grid-cols-3 gap-1 rounded-xl bg-white/[0.04] border border-white/10 p-1">
               <button
                 type="button"

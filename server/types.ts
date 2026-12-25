@@ -553,6 +553,7 @@ export interface BacktestRunResult {
 export interface AuthUserRecord {
   id: string;
   username: string;
+  firebaseUid?: string | null;
   email?: string | null;
   emailVerified?: boolean;
   emailVerificationCodeHash?: string | null;
@@ -567,11 +568,15 @@ export interface AuthUserRecord {
   createdAt: number;
   lastLoginAt: number | null;
   active: boolean;
+  suspended?: boolean;
+  suspendedAt?: number | null;
+  suspensionReason?: string | null;
 }
 
 export interface AuthUserPublic {
   id: string;
   username: string;
+  firebaseUid?: string | null;
   email?: string | null;
   emailVerified?: boolean;
   passwordChangedAt?: number | null;
@@ -579,7 +584,9 @@ export interface AuthUserPublic {
   createdAt: number;
   lastLoginAt: number | null;
   active: boolean;
-  source: 'ENV' | 'DB_CLAIMED';
+  suspended?: boolean;
+  suspensionReason?: string | null;
+  source: 'ENV' | 'DB_CLAIMED' | 'FIREBASE';
 }
 
 export interface AuthStatusPublic {
@@ -589,6 +596,8 @@ export interface AuthStatusPublic {
   envOwnerConfigured: boolean;
   enforcementActive: boolean;
   defaultOwnerEmail?: string;
+  firebaseConfigured?: boolean;
+  firebaseAppCheckEnforced?: boolean;
 }
 
 export interface NetworkStateBucket {

@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
@@ -11,12 +12,24 @@ import {
   AuthService,
   securityHeaders,
 } from './server/auth.ts';
-import { runHistoricalBacktest } from './server/backtest.ts';
-import { PostgresRepository } from './server/db.ts';
+import { fetchHistoricalCandles, runHistoricalBacktest } from './server/backtest.ts';
+import { buildVerifiedBackupSnapshot, PostgresRepository } from './server/db.ts';
 import { logStructured, validateEnvironment } from './server/env.ts';
-import { JupiterPerpsAdapter } from './server/jupiter.ts';
+import { getFirebaseAuthStatus, verifyFirebaseIdToken } from './server/firebaseAuth.ts';
+import {
+  detectGcpRuntimeMetadata,
+  getGcpInfrastructureStatus,
+  resolveWorkerRole,
+} from './server/gcpKms.ts';
+import { JUPITER_OPEN_CLOSE_FEE_BPS, JupiterPerpsAdapter } from './server/jupiter.ts';
 import { LiveMarketFeed } from './server/market.ts';
 import { NetworkController } from './server/network.ts';
+import {
+  detectMarketRegime,
+  detectStrategyDegradation,
+  evaluateExpectedValueGate,
+  runWalkForwardValidation,
+} from './server/profitability.ts';
 import { getSignerStatus } from './server/signer.ts';
 import { JupiterSmartMoneyProvider } from './server/smartMoney.ts';
 import { DurableStore } from './server/store.ts';
@@ -30,6 +43,8 @@ import {
 import { createWalletProviderFromEnv } from './server/walletProvider.ts';
 import { SmartWalletService } from './server/walletService.ts';
 import { AutopilotWorker } from './server/worker.ts';
+import { upsertFirebaseUserDrizzle } from './src/db/users.ts';
+import { upsertFirebaseUserDrizzle } from './src/db/users.ts';
 
 const isProd = process.env.NODE_ENV === 'production';
 
@@ -46,6 +61,9 @@ const SPEC_DOCS = new Set([
   'WALLET_DATABASE_SPEC.md',
   'WALLET_RECOVERY_SPEC.md',
   'WALLET_ACCEPTANCE_EVIDENCE.md',
+  'GOOGLE_CLOUD_DEPLOYMENT.md',
+  'FIREBASE_SETUP.md',
+  'CLOUD_RUN_OPERATIONS.md',
 ]);
 
 const riskPatchSchema = z.object({
@@ -125,8 +143,12 @@ async function bootstrap() {
   }
 
   const app = express();
+  app.set('trust proxy', 1);
   app.use(securityHeaders);
   app.use(express.json({ limit: '512kb' }));
+
+  const workerRole = resolveWorkerRole();
+  let shuttingDown = false;
 
   const store = new DurableStore();
   const db = new PostgresRepository();
@@ -136,7 +158,6 @@ async function bootstrap() {
     store.setAuditListener((event) => {
       void db.appendAuditMirror(event, networkCtrl.getActiveNetwork());
     });
-    void db.checkHealth().catch(() => {});
   }
   const market = new LiveMarketFeed(store.getState().config.risk.maxPriceStaleMs);
   const jupiter = new JupiterPerpsAdapter();
@@ -156,10 +177,16 @@ async function bootstrap() {
     },
   });
   const worker = new AutopilotWorker(store, market, jupiter, undefined, alerts, smartMoney);
-  market.startStream();
-  worker.startLoop();
-  // Continuous background Smart Money refresh (safe no-op when SMART_MONEY_WALLETS is unset)
-  smartMoney.startLoop();
+  if (workerRole === 'ALL' || workerRole === 'MARKET_WORKER') {
+    market.startStream();
+    smartMoney.startLoop();
+  }
+  if (workerRole === 'ALL' || workerRole === 'EXECUTION_WORKER') {
+    worker.startLoop();
+  }
+
+  // Auto-detect Cloud Run Managed Service Identity metadata (non-blocking)
+  void detectGcpRuntimeMetadata().catch(() => {});
 
   // Check Solana Devnet Jupiter program executability once in background (non-blocking)
   void jupiter.checkRpcHealth('DEVNET').then((res) => {
@@ -214,6 +241,7 @@ async function bootstrap() {
         sqlPortValid: liveEnv.sqlPortValid,
         sqlSsl: liveEnv.sqlSsl,
         postgresPartialConfig: liveEnv.postgresPartialConfig,
+        categoryCounts: liveEnv.categoryCounts,
         items: liveEnv.items,
         warnings: liveEnv.warnings,
       },
@@ -238,11 +266,13 @@ async function bootstrap() {
     };
   }
 
-  // ===== Public Read-Only Health & Telemetry =====
+  // ===== Public Read-Only Health, Cloud Run Readiness & GCP Status =====
   app.get('/api/health', (_req, res) => {
     const s = store.getState();
     res.json({
-      ok: true,
+      ok: !shuttingDown,
+      version: '1.5.0',
+      workerRole,
       mainnetLock: true,
       mode: networkCtrl.getActiveNetwork(),
       workerId: s.worker.workerId,
@@ -252,9 +282,305 @@ async function bootstrap() {
     });
   });
 
+  app.get('/api/ready', async (_req, res) => {
+    if (shuttingDown) {
+      res.status(503).json({ ready: false, reason: 'Server shutting down cleanly.' });
+      return;
+    }
+    const dbHealth = db.isConfigured() ? await db.checkHealth() : db.getCachedHealth();
+    const ready = !db.isConfigured() || dbHealth.postgresConnected;
+    res.status(ready ? 200 : 503).json({
+      ready,
+      workerRole,
+      mainnetLock: true,
+      activeNetwork: networkCtrl.getActiveNetwork(),
+      persistenceMode: dbHealth.mode,
+      firebaseAuth: getFirebaseAuthStatus(),
+      checkedAt: Date.now(),
+    });
+  });
+
+  app.get('/api/gcp/status', (_req, res) => {
+    res.json(getGcpInfrastructureStatus(db.isConfigured()));
+  });
+
+  app.post('/api/gcp/autoconfig', rateLimit, async (req: AuthedRequest, res) => {
+    await detectGcpRuntimeMetadata(true);
+    const dbHealth = await db.checkHealth();
+    const gcp = getGcpInfrastructureStatus(db.isConfigured());
+    res.json({
+      ok: true,
+      gcp,
+      db: dbHealth,
+      state: buildDashboardPayload(req),
+    });
+  });
+
   app.get('/api/db/health', async (_req, res) => {
     const health = await db.checkHealth();
     res.json(health);
+  });
+
+  app.post('/api/db/reconcile', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+    const net = networkCtrl.getActiveNetwork();
+    const s = store.getState();
+    const expectedBalance = Number(
+      (s.capital.availableCollateralUsd + s.capital.lockedCollateralUsd).toFixed(2)
+    );
+    const result = await db.runFinancialReconciliation({
+      userId: req.authUser!.id,
+      network: net,
+      expectedWalletBalanceUsd: expectedBalance,
+    });
+    store.appendAudit({
+      category: 'SYSTEM',
+      severity: result.ok ? 'INFO' : 'WARN',
+      message: `Financial reconciliation run by ${req.authUser!.username}: status=${result.status}, discrepancy=$${result.discrepancyUsd}.`,
+    });
+    res.json({ ok: result.ok, reconciliation: result });
+  });
+
+  app.post('/api/db/backup-snapshot', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+    const artifact = buildVerifiedBackupSnapshot(store.getState());
+    const bucket = (process.env.GCS_BACKUP_BUCKET ?? '').trim();
+    const storageUri = bucket ? `gs://${bucket}/snapshots/${artifact.id}.json` : null;
+    await db.recordBackupManifest(artifact, storageUri);
+    store.appendAudit({
+      category: 'SYSTEM',
+      severity: 'INFO',
+      message: `Verified backup snapshot generated (${artifact.id}, sha256=${artifact.checksumSha256.slice(0, 12)}…).`,
+    });
+    res.json({
+      ok: true,
+      snapshot: {
+        id: artifact.id,
+        createdAt: artifact.createdAt,
+        schemaVersion: artifact.schemaVersion,
+        checksumSha256: artifact.checksumSha256,
+        rowCounts: artifact.rowCounts,
+        storageUri,
+      },
+    });
+  });
+
+  // ===== V1.5 Firebase Auth Sync & Admin User Suspension =====
+  const authLimiter = authRateLimitMiddleware('auth-api', 20, 5 * 60 * 1000);
+
+  app.post('/api/auth/firebase-sync', authLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization;
+    const bearer = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!bearer) {
+      res.status(401).json({ error: 'Firebase ID token Bearer header required.' });
+      return;
+    }
+    const verified = await verifyFirebaseIdToken(bearer);
+    if (!verified) {
+      res.status(401).json({
+        error: 'Invalid or expired Firebase ID token (ensure FIREBASE_PROJECT_ID is configured).',
+      });
+      return;
+    }
+    const synced = auth.syncFirebaseUser(verified);
+    if (!synced.ok || !synced.user) {
+      res.status(synced.status).json({ error: synced.error });
+      return;
+    }
+    if (db.isConfigured()) {
+      try {
+        await upsertFirebaseUserDrizzle({
+          id: synced.user.id,
+          firebaseUid: verified.uid,
+          username: synced.user.username,
+          email: synced.user.email ?? null,
+          emailVerified: Boolean(synced.user.emailVerified),
+          role: synced.user.role,
+        });
+      } catch (err) {
+        logStructured('error', 'drizzle_firebase_user_sync_failed', {
+          message: err instanceof Error ? err.message : 'unknown',
+        });
+        res.status(500).json({ error: 'Failed to persist user profile.' });
+        return;
+      }
+    }
+    res.status(synced.status).json({ ok: true, user: synced.user });
+  });
+
+  app.post('/api/auth/users/:userId/suspend', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+    const parsed = z.object({ reason: z.string().min(3).max(200).optional() }).safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid suspension payload.' });
+      return;
+    }
+    const result = auth.suspendUser(
+      req.authUser!,
+      String(req.params.userId ?? '').trim(),
+      parsed.data.reason ?? 'Suspended by administrator'
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, user: result.user });
+  });
+
+  app.post('/api/auth/users/:userId/unsuspend', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+    const result = auth.unsuspendUser(req.authUser!, String(req.params.userId ?? '').trim());
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, user: result.user });
+  });
+
+  // ===== V1.5 Dynamic Profitability Math (EV, Regime, Degradation, Walk-Forward) =====
+  app.post('/api/profitability/ev-preview', rateLimit, (req, res) => {
+    const parsed = z
+      .object({
+        asset: z.enum(['SOL', 'BTC', 'ETH']),
+        side: z.enum(['LONG', 'SHORT']),
+        notionalUsd: z.number().min(25).max(MAX_NOTIONAL_USD),
+        stopLossPrice: z.number().positive(),
+        takeProfitPrice: z.number().positive(),
+        confidenceScore: z.number().min(30).max(95).default(70),
+        expectedHoldHours: z.number().min(0.25).max(72).default(4),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid EV preview parameters', details: parsed.error.flatten() });
+      return;
+    }
+    const snap = market.getSnapshot(parsed.data.asset);
+    if (!snap || snap.price <= 0) {
+      res.status(503).json({ error: `Live market data unavailable for ${parsed.data.asset}.` });
+      return;
+    }
+    const s = store.getState();
+    const openFeeBps = snap.poolInfo ? snap.poolInfo.openFeePercent * 100 : JUPITER_OPEN_CLOSE_FEE_BPS;
+    const ev = evaluateExpectedValueGate({
+      notionalUsd: parsed.data.notionalUsd,
+      entryPrice: snap.price,
+      stopLossPrice: parsed.data.stopLossPrice,
+      takeProfitPrice: parsed.data.takeProfitPrice,
+      side: parsed.data.side,
+      confidenceScore: parsed.data.confidenceScore,
+      market: snap,
+      openFeeBps,
+      expectedHoldHours: parsed.data.expectedHoldHours,
+    });
+    const regime = detectMarketRegime(snap, s.config.risk.minConfidenceScore);
+    const degradation = detectStrategyDegradation({
+      closedPositions: s.positions.filter((p) => p.status === 'CLOSED'),
+      consecutiveLosses: s.capital.consecutiveLosses,
+      currentDrawdownPct: s.capital.currentDrawdownPct,
+      maxDrawdownPct: s.config.risk.maxAccountDrawdownPct,
+    });
+    res.json({ ok: true, ev, regime, degradation });
+  });
+
+  app.post('/api/backtest/walk-forward', rateLimit, auth.requireRole('OPERATOR'), async (req, res) => {
+    const parsed = z
+      .object({
+        assets: z.array(z.enum(['SOL', 'BTC', 'ETH'])).min(1).max(3).default(['SOL']),
+        timeframe: z.enum(['15m', '1h', '4h']).default('1h'),
+        lookbackBars: z.number().int().min(180).max(720).default(360),
+        initialCapitalUsd: z.number().min(500).max(100_000).default(10_000),
+        directionMode: z.enum(['LONG', 'SHORT', 'BOTH']).default('BOTH'),
+        folds: z.number().int().min(2).max(5).default(3),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid walk-forward parameters', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const dataByAsset = [];
+      for (const asset of parsed.data.assets) {
+        const fetched = await fetchHistoricalCandles(
+          asset,
+          parsed.data.timeframe,
+          parsed.data.lookbackBars
+        );
+        dataByAsset.push({ asset, ...fetched });
+      }
+      const result = runWalkForwardValidation({
+        dataByAsset,
+        timeframe: parsed.data.timeframe,
+        initialCapitalUsd: parsed.data.initialCapitalUsd,
+        directionMode: parsed.data.directionMode,
+        risk: store.getState().config.risk,
+        folds: parsed.data.folds,
+      });
+      res.json({ ok: true, validation: result });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch historical data for walk-forward test.',
+      });
+    }
+  });
+
+  // ===== V1.5 Internal Cloud Scheduler / Cloud Tasks Worker Dispatch (Lock-Protected) =====
+  app.post('/api/internal/workers/:task', async (req: AuthedRequest, res) => {
+    const task = String(req.params.task ?? '').trim();
+    const expectedSecret = (process.env.WORKER_DISPATCH_SECRET ?? '').trim();
+    const providedSecret = String(req.headers['x-worker-secret'] ?? '').trim();
+    let authorized = Boolean(req.authUser && ['OWNER', 'ADMIN'].includes(req.authUser.role));
+    if (!authorized && expectedSecret.length >= 16 && providedSecret.length === expectedSecret.length) {
+      authorized = crypto.timingSafeEqual(
+        Buffer.from(providedSecret, 'utf8'),
+        Buffer.from(expectedSecret, 'utf8')
+      );
+    }
+    if (!authorized) {
+      res.status(401).json({ error: 'Unauthorized internal worker dispatch.' });
+      return;
+    }
+
+    const lockKey = `worker-task:${task}:${networkCtrl.getActiveNetwork()}`;
+    const workerId = store.getState().worker.workerId;
+    const lock = await db.acquireDistributedLock({
+      lockKey,
+      workerId,
+      workerRole,
+      ttlMs: 30_000,
+    });
+    if (!lock.acquired) {
+      res.status(409).json({
+        ok: false,
+        skipped: true,
+        reason: `Another Cloud Run worker holds distributed lock ${lockKey}.`,
+      });
+      return;
+    }
+
+    try {
+      if (task === 'market-tick') {
+        await market.refreshAll();
+        res.json({ ok: true, task, lockMode: lock.mode, timestamp: Date.now() });
+        return;
+      }
+      if (task === 'execution-tick') {
+        worker.enforceSessionExpiration();
+        await worker.runTick({ analyzeAi: true });
+        res.json({ ok: true, task, lockMode: lock.mode, timestamp: Date.now() });
+        return;
+      }
+      if (task === 'reconcile-tick') {
+        const s = store.getState();
+        const recon = await db.runFinancialReconciliation({
+          userId: req.authUser?.id ?? 'system',
+          network: networkCtrl.getActiveNetwork(),
+          expectedWalletBalanceUsd: Number(
+            (s.capital.availableCollateralUsd + s.capital.lockedCollateralUsd).toFixed(2)
+          ),
+        });
+        res.json({ ok: true, task, lockMode: lock.mode, reconciliation: recon });
+        return;
+      }
+      res.status(404).json({ error: `Unknown worker task "${task}".` });
+    } finally {
+      await db.releaseDistributedLock(lockKey, workerId);
+    }
   });
 
   app.get('/api/network/status', (_req, res) => {
@@ -320,8 +646,6 @@ async function bootstrap() {
   app.get('/api/auth/status', (req: AuthedRequest, res) => {
     res.json(auth.getStatus(req));
   });
-
-  const authLimiter = authRateLimitMiddleware('auth-api', 20, 5 * 60 * 1000);
 
   app.post('/api/auth/claim-owner', authLimiter, (req, res) => {
     const parsed = z
@@ -1600,9 +1924,11 @@ async function bootstrap() {
     });
   });
 
-  // Graceful shutdown for container restarts & deployments
+  // Graceful shutdown for Cloud Run container restarts & deployments
   const shutdown = async (signal: string) => {
-    logStructured('info', 'graceful_shutdown_started', { signal });
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logStructured('info', 'graceful_shutdown_started', { signal, workerRole });
     worker.stopLoop();
     market.stopStream();
     smartMoney.stopLoop();

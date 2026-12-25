@@ -1,0 +1,67 @@
+# GODS PERPS AI V1.5 — Strictly Read-Only Tenant-Scoped SQL Connect Queries
+# All queries enforce @auth(level: USER) and bind strictly to auth.uid.
+# ZERO direct browser mutations exist for balances, realized PnL, wallets, or trading permissions.
+
+query GetMyProfile @auth(level: USER) {
+  users(where: { firebaseUid: { eq_expr: "auth.uid" } }, limit: 1) {
+    id
+    username
+    firebaseUid
+    email
+    emailVerified
+    role
+    active
+    suspended
+    createdAt
+  }
+}
+
+query ListMyWallets($userId: String!, $network: String!) @auth(level: USER) {
+  userWallets(where: { userId: { eq: $userId }, network: { eq: $network } }) {
+    id
+    userId
+    network
+    publicKey
+    status
+    allocatedTradingCapitalUsd
+    createdAt
+  }
+}
+
+query ListMyAutomationSessions($userId: String!, $network: String!) @auth(level: USER) {
+  automationSessions(
+    where: { userId: { eq: $userId }, network: { eq: $network } }
+    orderBy: [{ startedAt: DESC }]
+    limit: 20
+  ) {
+    id
+    network
+    durationHours
+    status
+    directionMode
+    expirationPolicy
+    maxNotionalUsd
+    maxLeverage
+    sessionPnlUsd
+    tradeCount
+    startedAt
+    expiresAt
+  }
+}
+
+query ListMyLedgerEntries($userId: String!, $network: String!) @auth(level: USER) {
+  ledgerJournalEntries(
+    where: { userId: { eq: $userId }, network: { eq: $network } }
+    orderBy: [{ createdAt: DESC }]
+    limit: 50
+  ) {
+    id
+    entryType
+    referenceId
+    description
+    totalDebitUsd
+    totalCreditUsd
+    balancedVerified
+    createdAt
+  }
+}

@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,11 +10,33 @@ import {
   resetAuthRateLimiter,
   verifySessionToken,
 } from '../server/auth.ts';
-import { EXPECTED_PG_TABLES, parseDatabaseUrlConfig } from '../server/db.ts';
+import {
+  buildVerifiedBackupSnapshot,
+  EXPECTED_PG_TABLES,
+  parseDatabaseUrlConfig,
+  validateDoubleEntryLines,
+  verifyBackupSnapshotChecksum,
+} from '../server/db.ts';
+import { validateEnvironment } from '../server/env.ts';
+import { verifyFirebaseIdTokenWithCerts } from '../server/firebaseAuth.ts';
+import {
+  estimateGcpInfrastructureCosts,
+  getGcpInfrastructureStatus,
+  resolveWorkerRole,
+} from '../server/gcpKms.ts';
 import { JupiterPerpsAdapter } from '../server/jupiter.ts';
 import { LiveMarketFeed } from '../server/market.ts';
+import {
+  computeNetPnlBreakdown,
+  detectMarketRegime,
+  detectStrategyDegradation,
+  evaluateExpectedValueGate,
+  runWalkForwardValidation,
+} from '../server/profitability.ts';
 import { DurableStore } from '../server/store.ts';
-import { DEFAULT_OWNER_EMAIL, MarketSnapshot } from '../server/types.ts';
+import { Candle, DEFAULT_OWNER_EMAIL, MarketSnapshot } from '../server/types.ts';
+import { PaperSimulatedWalletProvider } from '../server/walletProvider.ts';
+import { SmartWalletService } from '../server/walletService.ts';
 import { AutopilotWorker } from '../server/worker.ts';
 
 function makeFreshMarket(price: number): MarketSnapshot {
@@ -310,8 +333,10 @@ describe('GODS PERPS AI V1.4 — Owner Bootstrap, Account Security, Timed Automa
     assert.deepEqual(parsed.ssl, { rejectUnauthorized: true });
     assert.equal(parseDatabaseUrlConfig('invalid-url'), null);
 
-    assert.equal(EXPECTED_PG_TABLES.length, 34);
+    assert.equal(EXPECTED_PG_TABLES.length, 39);
     assert.ok(EXPECTED_PG_TABLES.includes('automation_sessions'));
+    assert.ok(EXPECTED_PG_TABLES.includes('ledger_journal_entries'));
+    assert.ok(EXPECTED_PG_TABLES.includes('worker_execution_locks'));
 
     const mig006 = fs.readFileSync(
       path.resolve(process.cwd(), 'migrations/006_v1_4_production_completion.sql'),
@@ -338,9 +363,301 @@ describe('GODS PERPS AI V1.4 — Owner Bootstrap, Account Security, Timed Automa
       'SESSION_SECRET=',
       'WALLET_MASTER_KEY=',
       'GEMINI_API_KEY=',
+      'FIREBASE_PROJECT_ID=',
+      'GCP_KMS_KEY_RESOURCE=',
+      'WORKER_ROLE=',
     ]) {
       assert.ok(envExample.includes(reqKey), `.env.example missing ${reqKey}`);
     }
     assert.ok(!/turnkey|privy/i.test(envExample), '.env.example must have zero Turnkey/Privy variables');
+  });
+});
+
+describe('GODS PERPS AI V1.5 — Google Cloud, Firebase Auth, Double-Entry Ledger, Profitability Math & Custody Disclosure', () => {
+  it('18.1 verifies RS256 Firebase ID tokens cryptographically, links Firebase UIDs, honors custom claims, and enforces instant user suspension', () => {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const projectId = 'gods-perps-prod';
+    const kid = 'test-key-v15';
+    const certs = { [kid]: publicKey };
+
+    function signJwt(payloadObj: Record<string, unknown>, alg = 'RS256'): string {
+      const h = Buffer.from(JSON.stringify({ alg, kid, typ: 'JWT' })).toString('base64url');
+      const p = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+      const signer = crypto.createSign('RSA-SHA256');
+      signer.update(`${h}.${p}`, 'utf8');
+      signer.end();
+      const s = signer.sign(privateKey).toString('base64url');
+      return `${h}.${p}.${s}`;
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validToken = signJwt({
+      sub: 'fb-uid-alice-001',
+      aud: projectId,
+      iss: `https://securetoken.google.com/${projectId}`,
+      iat: nowSec - 10,
+      auth_time: nowSec - 10,
+      exp: nowSec + 3600,
+      email: 'alice@godsperps.test',
+      email_verified: true,
+      role: 'OPERATOR',
+      firebase: { sign_in_provider: 'google.com' },
+    });
+
+    const verified = verifyFirebaseIdTokenWithCerts(validToken, projectId, certs);
+    assert.ok(verified);
+    assert.equal(verified.uid, 'fb-uid-alice-001');
+    assert.equal(verified.email, 'alice@godsperps.test');
+    assert.equal(verified.roleClaim, 'OPERATOR');
+    assert.equal(verified.signInProvider, 'google.com');
+
+    // Reject wrong audience, wrong issuer, and expired token
+    const expiredToken = signJwt({
+      sub: 'fb-uid-alice-001',
+      aud: projectId,
+      iss: `https://securetoken.google.com/${projectId}`,
+      iat: nowSec - 7200,
+      exp: nowSec - 60,
+    });
+    assert.equal(verifyFirebaseIdTokenWithCerts(expiredToken, projectId, certs), null);
+    assert.equal(verifyFirebaseIdTokenWithCerts(validToken, 'other-project', certs), null);
+
+    // Sync into AuthService & test suspension + restoration
+    const store = new DurableStore('', false);
+    const prevEnvPass = process.env.GODS_OWNER_PASSCODE;
+    delete process.env.GODS_OWNER_PASSCODE;
+    try {
+      const auth = new AuthService(store);
+      const ownerClaim = auth.claimInitialOwner('gxqstudio@gmail.com', 'OwnerStrong!2026');
+      assert.equal(ownerClaim.ok, true);
+
+      const synced = auth.syncFirebaseUser(verified);
+      assert.equal(synced.ok, true);
+      assert.equal(synced.user?.firebaseUid, 'fb-uid-alice-001');
+      assert.equal(synced.user?.role, 'OPERATOR');
+
+      const susp = auth.suspendUser(ownerClaim.user!, synced.user!.id, 'Compliance review');
+      assert.equal(susp.ok, true);
+      assert.equal(susp.user?.suspended, true);
+
+      // Suspended Firebase user is immediately denied on next token sync
+      const denied = auth.syncFirebaseUser(verified);
+      assert.equal(denied.ok, false);
+      assert.equal(denied.status, 403);
+
+      const restored = auth.unsuspendUser(ownerClaim.user!, synced.user!.id);
+      assert.equal(restored.ok, true);
+      assert.equal(auth.syncFirebaseUser(verified).ok, true);
+    } finally {
+      if (prevEnvPass !== undefined) process.env.GODS_OWNER_PASSCODE = prevEnvPass;
+    }
+  });
+
+  it('18.2 validates double-entry accounting invariants, migration 007 RLS/DDL, and SHA-256 backup snapshot integrity', () => {
+    const balanced = validateDoubleEntryLines([
+      { accountCode: 'ASSET:WALLET:USDC', debitUsd: 1000, creditUsd: 0 },
+      { accountCode: 'EQUITY:USER_DEPOSITS', debitUsd: 0, creditUsd: 1000 },
+    ]);
+    assert.equal(balanced.ok, true);
+    assert.equal(balanced.totalDebitUsd, 1000);
+    assert.equal(balanced.totalCreditUsd, 1000);
+
+    const unbalanced = validateDoubleEntryLines([
+      { accountCode: 'ASSET:WALLET:USDC', debitUsd: 1000, creditUsd: 0 },
+      { accountCode: 'EQUITY:USER_DEPOSITS', debitUsd: 0, creditUsd: 950 },
+    ]);
+    assert.equal(unbalanced.ok, false);
+
+    const singleLeg = validateDoubleEntryLines([
+      { accountCode: 'ASSET:WALLET:USDC', debitUsd: 100, creditUsd: 0 },
+    ]);
+    assert.equal(singleLeg.ok, false);
+
+    const dualSided = validateDoubleEntryLines([
+      { accountCode: 'ASSET:WALLET:USDC', debitUsd: 100, creditUsd: 100 },
+      { accountCode: 'EQUITY:USER_DEPOSITS', debitUsd: 0, creditUsd: 100 },
+    ]);
+    assert.equal(dualSided.ok, false);
+
+    const mig007 = fs.readFileSync(
+      path.resolve(process.cwd(), 'migrations/007_v1_5_gcp_firebase_production.sql'),
+      'utf8'
+    );
+    assert.ok(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+ledger_journal_entries/i.test(mig007));
+    assert.ok(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+ledger_journal_lines/i.test(mig007));
+    assert.ok(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+worker_execution_locks/i.test(mig007));
+    assert.ok(/ENABLE\s+ROW\s+LEVEL\s+SECURITY/i.test(mig007));
+    assert.ok(/firebase_uid/i.test(mig007));
+    assert.ok(!/\bDROP\s+TABLE\b/i.test(mig007));
+    assert.ok(!/\bTRUNCATE\b/i.test(mig007));
+
+    // Backup snapshot checksum verification & tamper detection
+    const store = new DurableStore('', false);
+    const snap = buildVerifiedBackupSnapshot(store.getState());
+    assert.equal(verifyBackupSnapshotChecksum(snap), true);
+    assert.equal(
+      verifyBackupSnapshotChecksum({ ...snap, payloadJson: `${snap.payloadJson} ` }),
+      false
+    );
+  });
+
+  it('18.3 validates exact Net PnL, Expected Value (EV) gating, regime detection, strategy degradation, and chronological walk-forward validation', () => {
+    const net = computeNetPnlBreakdown({
+      notionalUsd: 2000,
+      entryPrice: 100,
+      exitPrice: 105,
+      side: 'LONG',
+      openFeeBps: 6,
+      closeFeeBps: 6,
+      fundingRateHourlyBps: 0.4,
+      borrowRateHourlyBps: 0.25,
+      expectedHoldHours: 4,
+      slippageBps: 5,
+      networkFeeUsd: 0.02,
+    });
+    assert.equal(net.grossPnlUsd, 100);
+    assert.ok(net.totalCostsUsd > 0);
+    assert.equal(Number((net.grossPnlUsd - net.totalCostsUsd).toFixed(4)), net.netPnlUsd);
+
+    const market = makeFreshMarket(180);
+    const goodEv = evaluateExpectedValueGate({
+      notionalUsd: 2000,
+      entryPrice: 180,
+      stopLossPrice: 176,
+      takeProfitPrice: 192,
+      side: 'LONG',
+      confidenceScore: 80,
+      market,
+      openFeeBps: 6,
+    });
+    assert.equal(goodEv.positiveEv, true);
+    assert.equal(goodEv.approved, true);
+
+    const badEv = evaluateExpectedValueGate({
+      notionalUsd: 2000,
+      entryPrice: 180,
+      stopLossPrice: 170,
+      takeProfitPrice: 182,
+      side: 'LONG',
+      confidenceScore: 45,
+      market,
+      openFeeBps: 6,
+    });
+    assert.equal(badEv.positiveEv, false);
+    assert.equal(badEv.approved, false);
+
+    const regime = detectMarketRegime(market, 65);
+    assert.equal(regime.regime, 'TRENDING_BULL');
+
+    const deg = detectStrategyDegradation({
+      closedPositions: [],
+      consecutiveLosses: 2,
+      currentDrawdownPct: 4.5,
+      maxDrawdownPct: 5,
+    });
+    assert.equal(deg.degraded, true);
+    assert.equal(deg.action, 'PAUSE_AND_REVIEW');
+
+    // Chronological walk-forward validation with synthetic non-lookahead trend candles
+    const candles: Candle[] = [];
+    const baseTs = Date.now() - 220 * 3600 * 1000;
+    let p = 100;
+    for (let i = 0; i < 220; i++) {
+      const wave = Math.sin(i / 12) * 1.4 + 0.15;
+      const open = p;
+      const close = Math.max(20, p + wave);
+      candles.push({
+        timestamp: baseTs + i * 3600 * 1000,
+        open,
+        high: Math.max(open, close) + 0.8,
+        low: Math.min(open, close) - 0.8,
+        close,
+        volume: 50_000 + (i % 7) * 5_000,
+      });
+      p = close;
+    }
+    const store = new DurableStore('', false);
+    const wf = runWalkForwardValidation({
+      dataByAsset: [{ asset: 'SOL', candles, source: 'TEST_SERIES' }],
+      timeframe: '1h',
+      initialCapitalUsd: 10_000,
+      directionMode: 'BOTH',
+      risk: store.getState().config.risk,
+      folds: 3,
+    });
+    assert.ok(wf.folds.length >= 2);
+    assert.ok(wf.notes.some((n) => /zero future candle look-ahead/i.test(n)));
+  });
+
+  it('18.4 verifies truthful wallet custody disclosure, GCP cost/approval guardrails, and Firebase/Cloud Run/WIF infrastructure files', () => {
+    const store = new DurableStore('', false);
+    const auth = new AuthService(store);
+    const prevEnvPass = process.env.GODS_OWNER_PASSCODE;
+    delete process.env.GODS_OWNER_PASSCODE;
+    try {
+      const owner = auth.claimInitialOwner('gxqstudio@gmail.com', 'OwnerStrong!2026');
+      assert.equal(owner.ok, true);
+      const walletSvc = new SmartWalletService({
+        store,
+        provider: new PaperSimulatedWalletProvider(),
+        auth,
+        priceLookup: () => 150,
+      });
+      const devDash = walletSvc.getUserWalletDashboard(owner.user!, 'DEVNET');
+      assert.equal(devDash.custodyDisclosure.pureSelfCustody, false);
+      assert.equal(devDash.custodyDisclosure.custodyModel, 'SERVER_ENCRYPTED_CUSTODIAL_VAULT');
+      assert.equal(devDash.custodyDisclosure.automatedTradingRestrictedFromWithdrawals, true);
+      assert.ok(/server-controlled/i.test(devDash.custodyDisclosure.disclosureText));
+    } finally {
+      if (prevEnvPass !== undefined) process.env.GODS_OWNER_PASSCODE = prevEnvPass;
+    }
+
+    const costs = estimateGcpInfrastructureCosts('STARTER_LOW_TRAFFIC');
+    assert.equal(costs.requiresOwnerApprovalBeforeProvisioning, true);
+    assert.ok(costs.lineItems.length >= 6);
+    assert.equal(resolveWorkerRole('EXECUTION_WORKER'), 'EXECUTION_WORKER');
+    assert.equal(resolveWorkerRole('INVALID'), 'ALL');
+
+    // Verify all V1.5 Firebase, SQL Connect, Cloud Run, and WIF CI/CD files exist
+    for (const rel of [
+      'firebase.json',
+      '.firebaserc.example',
+      'dataconnect/dataconnect.yaml',
+      'dataconnect/schema/schema.gql',
+      'dataconnect/connector/queries.gql',
+      'infra/gcp/cloudrun-service.yaml',
+      'infra/gcp/cloud-scheduler.yaml',
+      'infra/gcp/budget-alert.example.json',
+      '.github/workflows/ci.yml',
+      '.github/workflows/deploy-gcp.yml',
+    ]) {
+      assert.ok(fs.existsSync(path.resolve(process.cwd(), rel)), `Missing V1.5 infra file: ${rel}`);
+    }
+    const deployWf = fs.readFileSync(
+      path.resolve(process.cwd(), '.github/workflows/deploy-gcp.yml'),
+      'utf8'
+    );
+    assert.ok(/workload_identity_provider/i.test(deployWf));
+    assert.ok(/MAINNET_EXECUTION_LOCK=true/i.test(deployWf));
+
+    // Verify 5-tier environment setup classification & GCP auto-configuration status
+    const envReport = validateEnvironment();
+    assert.equal(envReport.paperReady, true);
+    assert.equal(envReport.mainnetExecutionLock, true);
+    assert.ok(envReport.categoryCounts.AUTO_CONFIGURED >= 5);
+    assert.ok(envReport.categoryCounts.NOT_REQUIRED >= 2);
+    assert.ok(
+      envReport.items.some(
+        (i) => i.key.includes('EXTERNAL_WALLET_PROVIDERS') && i.setupCategory === 'NOT_REQUIRED'
+      )
+    );
+    const gcp = getGcpInfrastructureStatus(false);
+    assert.ok(gcp.services.length >= 6);
+    assert.ok(gcp.services.some((s) => s.id === 'cloud-sql' && s.status === 'NEEDS_APPROVAL'));
+    assert.ok(gcp.services.some((s) => s.id === 'external-wallet-saas' && s.category === 'NOT_REQUIRED'));
   });
 });

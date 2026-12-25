@@ -582,6 +582,15 @@ export interface WalletProviderHealth {
   configuredEnvVars: string[];
 }
 
+export interface WalletCustodyDisclosure {
+  custodyModel: 'SERVER_ENCRYPTED_CUSTODIAL_VAULT' | 'PAPER_SIMULATED';
+  pureSelfCustody: false;
+  serverCanSignEncryptedKey: boolean;
+  automatedTradingRestrictedFromWithdrawals: true;
+  userRecoveryExportSupported: true;
+  disclosureText: string;
+}
+
 export interface UserWalletDashboard {
   user: {
     id: string;
@@ -590,6 +599,7 @@ export interface UserWalletDashboard {
   };
   activeNetwork: NetworkMode;
   providerHealth: WalletProviderHealth;
+  custodyDisclosure: WalletCustodyDisclosure;
   wallet: UserWalletRecord | null;
   allNetworkWallets: Array<{
     id: string;

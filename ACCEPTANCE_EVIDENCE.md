@@ -13,3 +13,11 @@
    - `bun install --frozen-lockfile`, `bun run lint` (`tsc --noEmit`), and `bun run build` (`vite build`) verified clean.
 4. **Mainnet Safety Gate**:
    - `MAINNET_EXECUTION_LOCK=true` remains active; `POST /api/mainnet/attempt-order` returns `HTTP 403`.
+
+
+---
+
+## V1.5 Acceptance Evidence
+- **Live Jupiter Perps Probe**: `GET https://perps-api.jup.ag/v2/docs` returned `HTTP/2 200`; `GET https://perps-api.jup.ag/v1/market-stats?mint=So11111111111111111111111111111111111111112` returned live SOL-PERP market stats.
+- **Unit & Security Verification**: Suites 17.1–17.3 and 18.1–18.4 verify RS256 Firebase ID token validation, UID sync, user suspension, double-entry debit=credit enforcement, migration 007 RLS/non-destructive DDL, SHA-256 backup checksum tamper detection, 6-cost Net PnL, EV gating, regime detection, strategy degradation, chronological walk-forward validation, truthful custody disclosure, and WIF CI/CD manifests.
+- **Cloud SQL Live Provisioning Status**: Workspace verified eligible for Cloud SQL Developer Edition (`CheckFeatureEligibility -> ELIGIBLE`); billable provisioning intentionally paused pending owner approval per cost-guardrail policy.

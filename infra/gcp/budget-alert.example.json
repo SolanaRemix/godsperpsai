@@ -1,0 +1,18 @@
+{
+  "displayName": "GODS PERPS AI Starter Monthly Cost Guardrail",
+  "budgetFilter": {
+    "projects": ["projects/YOUR_GCP_PROJECT_NUMBER"]
+  },
+  "amount": {
+    "specifiedAmount": {
+      "currencyCode": "USD",
+      "units": "25"
+    }
+  },
+  "thresholdRules": [
+    { "thresholdPercent": 0.5, "spendBasis": "CURRENT_SPEND" },
+    { "thresholdPercent": 0.8, "spendBasis": "CURRENT_SPEND" },
+    { "thresholdPercent": 1.0, "spendBasis": "CURRENT_SPEND" },
+    { "thresholdPercent": 1.0, "spendBasis": "FORECASTED_SPEND" }
+  ]
+}

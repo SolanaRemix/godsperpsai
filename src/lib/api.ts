@@ -14,6 +14,7 @@ import {
   DashboardState,
   DbHealthStatus,
   DirectionMode,
+  GcpInfrastructureStatus,
   NetworkMode,
   NetworkStatusPublic,
   RiskConfig,
@@ -73,6 +74,18 @@ export const api = {
   getState: () => requestJson<DashboardState>('/api/state'),
 
   getDbHealth: () => requestJson<DbHealthStatus>('/api/db/health'),
+
+  getGcpStatus: () => requestJson<GcpInfrastructureStatus>('/api/gcp/status'),
+
+  runGcpAutoConfig: () =>
+    requestJson<{
+      ok: boolean;
+      gcp: GcpInfrastructureStatus;
+      db: DbHealthStatus;
+      state: DashboardState;
+    }>('/api/gcp/autoconfig', {
+      method: 'POST',
+    }),
 
   getNetworkStatus: () => requestJson<NetworkStatusPublic>('/api/network/status'),
 

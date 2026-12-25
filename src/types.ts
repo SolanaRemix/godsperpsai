@@ -436,9 +436,17 @@ export interface NetworkStatusPublic {
   }>;
 }
 
+export type EnvSetupCategory =
+  | 'AUTO_CONFIGURED'
+  | 'PROVISIONING_REQUIRED'
+  | 'MANUAL_OWNER_ACTION'
+  | 'OPTIONAL'
+  | 'NOT_REQUIRED';
+
 export interface EnvConfigItem {
   key: string;
-  group: 'CORE' | 'NETWORK' | 'SIGNER' | 'DATABASE' | 'OPTIONAL';
+  group: 'CORE' | 'GCP' | 'NETWORK' | 'SIGNER' | 'DATABASE' | 'OPTIONAL';
+  setupCategory?: EnvSetupCategory;
   status: 'CONFIGURED' | 'PUBLIC_DEFAULT' | 'OPTIONAL_UNSET' | 'REQUIRED_FOR_LIVE_MISSING' | 'INVALID';
   requiredFor: string;
   effectiveValueMasked: string | null;
@@ -456,8 +464,52 @@ export interface EnvPublicSummary {
   sqlPortValid: boolean;
   sqlSsl: boolean;
   postgresPartialConfig: boolean;
+  categoryCounts?: Record<EnvSetupCategory, number>;
   items: EnvConfigItem[];
   warnings: string[];
+}
+
+export interface GcpServiceProvisioningItem {
+  id: string;
+  name: string;
+  category: EnvSetupCategory;
+  status: 'ACTIVE' | 'NEEDS_APPROVAL' | 'NOT_CONFIGURED' | 'NOT_REQUIRED';
+  detail: string;
+}
+
+export interface GcpInfrastructureStatus {
+  projectId: string | null;
+  projectSource: 'ENV' | 'FIREBASE_CONFIG' | 'GCP_METADATA' | 'UNSET';
+  region: string;
+  regionSource: 'ENV' | 'GCP_METADATA' | 'DEFAULT';
+  cloudRunService: string | null;
+  cloudRunRevision: string | null;
+  workloadIdentityActive: boolean;
+  serviceAccountMasked: string | null;
+  workerRole: string;
+  workerDispatchConfigured: boolean;
+  cloudSqlConfigured: boolean;
+  sqlConnectConfigured: boolean;
+  secretManagerConfigured: boolean;
+  cloudKmsConfigured: boolean;
+  cloudKmsKeyRefMasked: string | null;
+  backupBucketConfigured: boolean;
+  backupBucketName: string | null;
+  firebaseAuthConfigured: boolean;
+  firebaseProjectId: string | null;
+  firebaseAppId: string | null;
+  firebaseAppCheckEnforced: boolean;
+  sessionSecretMode: 'SECRET_MANAGER_OR_ENV' | 'AUTO_GENERATED_EPHEMERAL';
+  services: GcpServiceProvisioningItem[];
+  estimatedMonthlyCosts: {
+    currency: 'USD';
+    profile: string;
+    estimatedMonthlyTotalUsdMin: number;
+    estimatedMonthlyTotalUsdMax: number;
+    budgetAlertRecommendedUsd: number;
+    requiresOwnerApprovalBeforeProvisioning: true;
+  };
+  lastAutoDetectedAt: number | null;
 }
 
 export interface DbHealthStatus {

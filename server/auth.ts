@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { getSessionSecret } from './env.ts';
+import {
+  getFirebaseAuthStatus,
+  validateAppCheckHeader,
+  VerifiedFirebaseToken,
+  verifyFirebaseIdToken,
+} from './firebaseAuth.ts';
 import { DurableStore } from './store.ts';
 import {
   AuthStatusPublic,
@@ -190,10 +196,14 @@ export function getEnvOwnerPasscode(): string {
   return (process.env.GODS_OWNER_PASSCODE ?? '').trim();
 }
 
-function toPublicUser(u: AuthUserRecord): AuthUserPublic {
+function toPublicUser(
+  u: AuthUserRecord,
+  sourceOverride?: 'ENV' | 'DB_CLAIMED' | 'FIREBASE'
+): AuthUserPublic {
   return {
     id: u.id,
     username: u.username,
+    firebaseUid: u.firebaseUid ?? null,
     email: u.email ?? (isValidEmail(u.username) ? u.username : null),
     emailVerified: Boolean(u.emailVerified),
     passwordChangedAt: u.passwordChangedAt ?? null,
@@ -201,7 +211,9 @@ function toPublicUser(u: AuthUserRecord): AuthUserPublic {
     createdAt: u.createdAt,
     lastLoginAt: u.lastLoginAt,
     active: u.active,
-    source: 'DB_CLAIMED',
+    suspended: Boolean(u.suspended),
+    suspensionReason: u.suspensionReason ?? null,
+    source: sourceOverride ?? (u.firebaseUid ? 'FIREBASE' : 'DB_CLAIMED'),
   };
 }
 
@@ -221,16 +233,18 @@ export class AuthService {
     return this.getUsers().find(
       (u) =>
         u.active &&
+        !u.suspended &&
         (u.username.toLowerCase() === clean || (u.email && u.email.toLowerCase() === clean))
     );
   }
 
   isSetupRequired(): boolean {
     if (getEnvOwnerPasscode()) return false;
-    return !this.getUsers().some((u) => u.role === 'OWNER' && u.active);
+    return !this.getUsers().some((u) => u.role === 'OWNER' && u.active && !u.suspended);
   }
 
   getStatus(req: AuthedRequest): AuthStatusPublic {
+    const fb = getFirebaseAuthStatus();
     return {
       authenticated: Boolean(req.authUser),
       user: req.authUser ?? null,
@@ -238,6 +252,8 @@ export class AuthService {
       envOwnerConfigured: Boolean(getEnvOwnerPasscode()),
       enforcementActive: true,
       defaultOwnerEmail: DEFAULT_OWNER_EMAIL,
+      firebaseConfigured: fb.configured,
+      firebaseAppCheckEnforced: fb.appCheckEnforced,
     };
   }
 
@@ -850,14 +866,189 @@ export class AuthService {
     return verifyPassword(password, record.passwordHash, record.passwordSalt);
   }
 
-  attachAuthUser = (req: AuthedRequest, _res: Response, next: NextFunction) => {
+  /**
+   * Synchronizes a cryptographically verified Firebase ID token into the internal user table.
+   * - Uses Firebase UID as the stable external identity.
+   * - Honors Firebase custom role claims while never allowing self-elevation to OWNER unless
+   *   the verified email matches DEFAULT_OWNER_EMAIL on first-time owner bootstrap.
+   * - Rejects suspended users immediately.
+   */
+  syncFirebaseUser(verified: VerifiedFirebaseToken): {
+    ok: boolean;
+    status: number;
+    user?: AuthUserPublic;
+    error?: string;
+  } {
+    if (verified.suspendedClaim) {
+      return { ok: false, status: 403, error: 'Account is suspended by administrator policy.' };
+    }
+    const now = Date.now();
+    const users = this.getUsers();
+    let existing = users.find((u) => u.firebaseUid === verified.uid);
+    if (!existing && verified.email && verified.emailVerified) {
+      existing = users.find(
+        (u) =>
+          (u.email && u.email.toLowerCase() === verified.email) ||
+          u.username.toLowerCase() === verified.email
+      );
+    }
+
+    if (existing) {
+      if (!existing.active || existing.suspended) {
+        return {
+          ok: false,
+          status: 403,
+          error: existing.suspensionReason || 'Account is suspended.',
+        };
+      }
+      let updated: AuthUserRecord = existing;
+      this.store.mutate((s) => {
+        const target = (s.authUsers ?? []).find((u) => u.id === existing!.id);
+        if (!target) return;
+        target.firebaseUid = verified.uid;
+        target.email = verified.email ?? target.email ?? null;
+        target.emailVerified = Boolean(verified.emailVerified || target.emailVerified);
+        target.lastLoginAt = now;
+        if (verified.roleClaim && verified.roleClaim !== 'OWNER') {
+          target.role = verified.roleClaim;
+        }
+        updated = { ...target };
+      });
+      return { ok: true, status: 200, user: toPublicUser(updated, 'FIREBASE') };
+    }
+
+    // New user from Firebase Auth: strictly non-privileged USER unless custom claim or first-run owner email
+    const canBootstrapOwner =
+      this.isSetupRequired() &&
+      verified.emailVerified &&
+      verified.email === DEFAULT_OWNER_EMAIL;
+    const assignedRole: UserRole = canBootstrapOwner
+      ? 'OWNER'
+      : verified.roleClaim && verified.roleClaim !== 'OWNER'
+      ? verified.roleClaim
+      : 'USER';
+
+    const cleanUsername = (verified.email || `fb_${verified.uid.slice(0, 12)}`).toLowerCase();
+    // Firebase-only accounts have an unusable random scrypt hash (cannot sign in via local password endpoint)
+    const { hash, salt } = hashPassword(crypto.randomBytes(32).toString('hex'));
+    const rec: AuthUserRecord = {
+      id: `usr-${crypto.randomBytes(6).toString('hex')}`,
+      username: cleanUsername,
+      firebaseUid: verified.uid,
+      email: verified.email,
+      emailVerified: verified.emailVerified,
+      tokenVersion: 1,
+      passwordChangedAt: null,
+      role: assignedRole,
+      passwordHash: hash,
+      passwordSalt: salt,
+      createdAt: now,
+      lastLoginAt: now,
+      active: true,
+      suspended: false,
+      suspendedAt: null,
+      suspensionReason: null,
+    };
+    this.store.mutate((s) => {
+      const list = s.authUsers ?? [];
+      list.push(rec);
+      s.authUsers = list;
+    });
+    this.store.appendAudit({
+      category: 'AUTH',
+      severity: 'INFO',
+      message: `Firebase user linked: uid=${verified.uid.slice(0, 10)}… role=${assignedRole}.`,
+    });
+    return { ok: true, status: 201, user: toPublicUser(rec, 'FIREBASE') };
+  }
+
+  /**
+   * Immediately suspends a user account and increments tokenVersion to revoke all active sessions.
+   */
+  suspendUser(
+    actor: AuthUserPublic,
+    targetUserId: string,
+    reason: string
+  ): { ok: boolean; status: number; user?: AuthUserPublic; error?: string } {
+    if (!hasMinRole(actor.role, 'ADMIN')) {
+      return { ok: false, status: 403, error: 'ADMIN or OWNER privileges required to suspend users.' };
+    }
+    const target = this.getUsers().find((u) => u.id === targetUserId);
+    if (!target) return { ok: false, status: 404, error: 'User not found.' };
+    if (target.role === 'OWNER') {
+      return { ok: false, status: 403, error: 'Cannot suspend the OWNER account.' };
+    }
+    let updated: AuthUserRecord = target;
+    const now = Date.now();
+    this.store.mutate((s) => {
+      const rec = (s.authUsers ?? []).find((u) => u.id === targetUserId);
+      if (!rec) return;
+      rec.suspended = true;
+      rec.active = false;
+      rec.suspendedAt = now;
+      rec.suspensionReason = reason.trim() || 'Suspended by administrator';
+      rec.tokenVersion = (rec.tokenVersion ?? 1) + 1;
+      updated = { ...rec };
+    });
+    this.store.appendAudit({
+      category: 'AUTH',
+      severity: 'WARN',
+      message: `User "${target.username}" suspended by ${actor.username}: ${reason.trim() || 'admin action'}.`,
+    });
+    return { ok: true, status: 200, user: toPublicUser(updated) };
+  }
+
+  unsuspendUser(
+    actor: AuthUserPublic,
+    targetUserId: string
+  ): { ok: boolean; status: number; user?: AuthUserPublic; error?: string } {
+    if (!hasMinRole(actor.role, 'ADMIN')) {
+      return { ok: false, status: 403, error: 'ADMIN or OWNER privileges required to restore users.' };
+    }
+    const target = this.getUsers().find((u) => u.id === targetUserId);
+    if (!target) return { ok: false, status: 404, error: 'User not found.' };
+    let updated: AuthUserRecord = target;
+    this.store.mutate((s) => {
+      const rec = (s.authUsers ?? []).find((u) => u.id === targetUserId);
+      if (!rec) return;
+      rec.suspended = false;
+      rec.active = true;
+      rec.suspendedAt = null;
+      rec.suspensionReason = null;
+      updated = { ...rec };
+    });
+    this.store.appendAudit({
+      category: 'AUTH',
+      severity: 'INFO',
+      message: `User "${target.username}" unsuspended by ${actor.username}.`,
+    });
+    return { ok: true, status: 200, user: toPublicUser(updated) };
+  }
+
+  attachAuthUser = async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    // Optional Firebase App Check enforcement on protected API mutations
+    if (req.path.startsWith('/api/') && req.method !== 'GET' && !req.path.startsWith('/api/internal/')) {
+      const appCheck = validateAppCheckHeader(
+        typeof req.headers['x-firebase-appcheck'] === 'string'
+          ? req.headers['x-firebase-appcheck']
+          : undefined
+      );
+      if (!appCheck.ok) {
+        res.status(401).json({
+          error: appCheck.reason || 'Firebase App Check attestation required.',
+          code: 'APP_CHECK_FAILED',
+        });
+        return;
+      }
+    }
+
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       const token = authHeader.slice(7).trim();
       const payload = verifySessionToken(token);
       if (payload) {
         if (payload.src === 'DB_CLAIMED') {
-          const rec = this.getUsers().find((u) => u.id === payload.sub && u.active);
+          const rec = this.getUsers().find((u) => u.id === payload.sub && u.active && !u.suspended);
           if (rec && (payload.tv ?? 1) === (rec.tokenVersion ?? 1)) {
             req.authUser = toPublicUser(rec);
           }
@@ -872,8 +1063,18 @@ export class AuthService {
             createdAt: 0,
             lastLoginAt: null,
             active: true,
+            suspended: false,
             source: payload.src,
           };
+        }
+      } else if (token.split('.').length === 3) {
+        // Cryptographically verify Firebase ID Token (RS256) when FIREBASE_PROJECT_ID is configured
+        const verified = await verifyFirebaseIdToken(token);
+        if (verified) {
+          const synced = this.syncFirebaseUser(verified);
+          if (synced.ok && synced.user) {
+            req.authUser = synced.user;
+          }
         }
       }
     }
@@ -887,6 +1088,13 @@ export class AuthService {
           error: 'Authentication required. Sign in via Operator Access in the header.',
           code: 'AUTH_REQUIRED',
           setupRequired: this.isSetupRequired(),
+        });
+        return;
+      }
+      if (!req.authUser.active || req.authUser.suspended) {
+        res.status(403).json({
+          error: req.authUser.suspensionReason || 'Account is suspended.',
+          code: 'USER_SUSPENDED',
         });
         return;
       }

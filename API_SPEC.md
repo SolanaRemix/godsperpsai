@@ -20,3 +20,18 @@ All authentication routes are protected by sliding-window rate limiting (returni
 - `POST /api/automation/session/stop` — Manually ends the active timed automation session and pauses new entries.
 - `PATCH /api/automation/session/policy` — Updates the active session expiration policy safely in flight.
 - `GET /api/state` — Now includes `automationSession` (`id`, `durationHours`, `directionMode`, `expirationPolicy`, `status`, `startedAt`, `expiresAt`, `tradeCount`, `sessionPnlUsd`) and `auth.defaultOwnerEmail`.
+
+
+---
+
+## V1.5 Endpoints Added
+- `GET /api/ready` — Cloud Run readiness probe (returns `200` when ready, `503` during shutdown or DB outage).
+- `GET /api/gcp/status` — Read-only Google Cloud / Firebase / Cloud SQL / KMS / Secret Manager status & Starter cost estimate.
+- `POST /api/auth/firebase-sync` — Verifies Firebase RS256 Bearer ID token and binds/returns internal user record.
+- `POST /api/auth/users/:userId/suspend` (`ADMIN`/`OWNER`) — Suspends user immediately and revokes all active sessions.
+- `POST /api/auth/users/:userId/unsuspend` (`ADMIN`/`OWNER`) — Restores a suspended user account.
+- `POST /api/db/reconcile` (`ADMIN`/`OWNER`) — Verifies double-entry ledger balance invariant and compares against wallet balances.
+- `POST /api/db/backup-snapshot` (`ADMIN`/`OWNER`) — Generates a SHA-256 verified backup snapshot manifest for Cloud Storage.
+- `POST /api/profitability/ev-preview` — Computes exact 6-cost Net PnL, Expected Value (EV), Market Regime, and Strategy Degradation status.
+- `POST /api/backtest/walk-forward` (`OPERATOR`+) — Runs strictly chronological zero-lookahead In-Sample / Out-of-Sample Walk-Forward validation.
+- `POST /api/internal/workers/:task` (`market-tick` | `execution-tick` | `reconcile-tick`) — Protected by constant-time `X-Worker-Secret` or `ADMIN`/`OWNER` auth + PostgreSQL distributed lock (`worker_execution_locks`).

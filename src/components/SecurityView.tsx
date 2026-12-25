@@ -1,14 +1,23 @@
 import { useEffect, useState } from 'react';
 import {
+  CheckCircle2,
+  Cloud,
   Database,
   FileText,
   KeyRound,
   Lock,
   Radio,
+  RefreshCw,
   ShieldAlert,
 } from 'lucide-react';
 import { api, fmtDateTime } from '../lib/api';
-import { DashboardState, DbHealthStatus, NetworkMode } from '../types';
+import {
+  DashboardState,
+  DbHealthStatus,
+  EnvSetupCategory,
+  GcpInfrastructureStatus,
+  NetworkMode,
+} from '../types';
 
 interface SecurityViewProps {
   state: DashboardState;
@@ -23,11 +32,49 @@ const DOC_FILES = [
   'DATABASE_SPEC.md',
   'SECURITY.md',
   'ACCEPTANCE_EVIDENCE.md',
+  'GOOGLE_CLOUD_DEPLOYMENT.md',
+  'FIREBASE_SETUP.md',
+  'CLOUD_RUN_OPERATIONS.md',
 ];
+
+const SETUP_CATEGORY_META: Record<
+  EnvSetupCategory,
+  { label: string; shortLabel: string; badgeClass: string }
+> = {
+  AUTO_CONFIGURED: {
+    label: 'Automatically Configured',
+    shortLabel: 'Auto',
+    badgeClass: 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300',
+  },
+  PROVISIONING_REQUIRED: {
+    label: 'Provisioning Required',
+    shortLabel: 'Provision',
+    badgeClass: 'bg-amber-500/15 border-amber-400/30 text-amber-200',
+  },
+  MANUAL_OWNER_ACTION: {
+    label: 'Manual Owner Action',
+    shortLabel: 'Owner',
+    badgeClass: 'bg-orange-500/15 border-orange-400/35 text-orange-200',
+  },
+  OPTIONAL: {
+    label: 'Optional',
+    shortLabel: 'Optional',
+    badgeClass: 'bg-sky-500/15 border-sky-400/30 text-sky-200',
+  },
+  NOT_REQUIRED: {
+    label: 'Not Required',
+    shortLabel: 'Not Needed',
+    badgeClass: 'bg-white/5 border-white/15 text-slate-300',
+  },
+};
 
 export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
   const [busy, setBusy] = useState(false);
+  const [gcpBusy, setGcpBusy] = useState(false);
   const [dbHealth, setDbHealth] = useState<DbHealthStatus | null>(state.db ?? null);
+  const [gcpStatus, setGcpStatus] = useState<GcpInfrastructureStatus | null>(null);
+  const [gcpNotice, setGcpNotice] = useState<string | null>(null);
+  const [envFilter, setEnvFilter] = useState<EnvSetupCategory | 'ALL'>('ALL');
   const [rpcResult, setRpcResult] = useState<{
     network: NetworkMode;
     healthy: boolean;
@@ -53,7 +100,38 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
       .getDbHealth()
       .then((h) => setDbHealth(h))
       .catch(() => {});
+    void api
+      .getGcpStatus()
+      .then((g) => setGcpStatus(g))
+      .catch(() => {});
   }, []);
+
+  async function handleSetupGoogleCloud() {
+    setGcpBusy(true);
+    try {
+      const res = await api.runGcpAutoConfig();
+      setGcpStatus(res.gcp);
+      setDbHealth(res.db);
+      onState(res.state);
+      const pendingApprovals = res.gcp.services.filter((s) => s.status === 'NEEDS_APPROVAL');
+      if (pendingApprovals.length > 0) {
+        const names = pendingApprovals.map((s) => s.name).join(' + ');
+        const msg = `Google Cloud runtime detected (${res.gcp.projectId ?? 'local'}, ${res.gcp.region}). Still awaiting owner approval to provision: ${names}.`;
+        setGcpNotice(msg);
+        onNotify(msg, 'warn');
+      } else {
+        const msg = `Google Cloud configuration verified for ${res.gcp.projectId ?? 'project'} (${res.gcp.region}).`;
+        setGcpNotice(msg);
+        onNotify(msg, 'info');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Cloud auto-detection failed';
+      setGcpNotice(msg);
+      onNotify(msg, 'error');
+    } finally {
+      setGcpBusy(false);
+    }
+  }
 
   async function handleCheckDb() {
     setBusy(true);
@@ -336,64 +414,227 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
         )}
       </section>
 
-      {/* Environment & Credential Readiness */}
+      {/* Automatic Google Cloud & Environment Configuration (iPhone-Friendly) */}
       {env && (
-        <section className="glass-panel rounded-2xl p-5 sm:p-6 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
-            <div className="flex items-center gap-2">
-              <KeyRound className="w-4 h-4 text-sky-400" />
-              <h3 className="text-base font-semibold text-white">
-                Environment &amp; Credential Readiness
-              </h3>
+        <section className="glass-panel rounded-2xl p-4 sm:p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Cloud className="w-4 h-4 text-sky-400 shrink-0" />
+                <h3 className="text-base font-semibold text-white">
+                  Google Cloud &amp; Environment Setup
+                </h3>
+              </div>
+              <p className="text-xs text-slate-400">
+                Zero private keys or database passwords ever entered in browser forms. Secrets stay
+                server-side in Secret Manager / Cloud KMS.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={gcpBusy}
+              onClick={handleSetupGoogleCloud}
+              className="min-h-[44px] w-full sm:w-auto px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${gcpBusy ? 'animate-spin' : ''}`} />
+              {gcpBusy ? 'Detecting Google Cloud…' : 'Setup Google Cloud'}
+            </button>
+          </div>
+
+          {gcpNotice && (
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 text-xs text-amber-100 leading-relaxed">
+              {gcpNotice}
+            </div>
+          )}
+
+          {/* Live Auto-Detected Google Cloud Summary */}
+          {gcpStatus && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10">
+                  <div className="text-[11px] text-slate-400">GCP Project</div>
+                  <div className="font-mono-tabular text-white font-medium mt-0.5 truncate">
+                    {gcpStatus.projectId ?? 'Not linked'}
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    Source: {gcpStatus.projectSource}
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10">
+                  <div className="text-[11px] text-slate-400">Region &amp; Role</div>
+                  <div className="font-mono-tabular text-white font-medium mt-0.5">
+                    {gcpStatus.region}
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    Role: {gcpStatus.workerRole}
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10">
+                  <div className="text-[11px] text-slate-400">Managed Identity</div>
+                  <div
+                    className={`font-mono-tabular font-medium mt-0.5 ${
+                      gcpStatus.workloadIdentityActive ? 'text-emerald-400' : 'text-amber-300'
+                    }`}
+                  >
+                    {gcpStatus.workloadIdentityActive ? 'ACTIVE' : 'LOCAL'}
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5 truncate">
+                    {gcpStatus.serviceAccountMasked ?? 'No JSON key files'}
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-white/[0.03] border border-white/10">
+                  <div className="text-[11px] text-slate-400">Starter Estimate</div>
+                  <div className="font-mono-tabular text-white font-medium mt-0.5">
+                    ${gcpStatus.estimatedMonthlyCosts.estimatedMonthlyTotalUsdMin}–$
+                    {gcpStatus.estimatedMonthlyCosts.estimatedMonthlyTotalUsdMax}/mo
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    Owner approval required
+                  </div>
+                </div>
+              </div>
+
+              {/* Service Provisioning Status Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {gcpStatus.services.map((svc) => {
+                  const meta = SETUP_CATEGORY_META[svc.category];
+                  return (
+                    <div
+                      key={svc.id}
+                      className="p-3 rounded-xl bg-black/30 border border-white/10 flex flex-col gap-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-white">{svc.name}</span>
+                        <span
+                          className={`text-[10px] font-mono-tabular font-semibold px-2 py-0.5 rounded-md border shrink-0 ${meta.badgeClass}`}
+                        >
+                          {meta.shortLabel}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">{svc.detail}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* 5-Category Filter Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/10">
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => setEnvFilter('ALL')}
+                className={`min-h-[36px] px-3 rounded-lg text-[11px] font-medium border cursor-pointer transition-colors ${
+                  envFilter === 'ALL'
+                    ? 'bg-white text-slate-950 border-white font-semibold'
+                    : 'bg-white/5 border-white/10 text-slate-300'
+                }`}
+              >
+                All ({env.items.length})
+              </button>
+              {(Object.keys(SETUP_CATEGORY_META) as EnvSetupCategory[]).map((cat) => {
+                const count =
+                  env.categoryCounts?.[cat] ??
+                  env.items.filter((i) => i.setupCategory === cat).length;
+                const meta = SETUP_CATEGORY_META[cat];
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setEnvFilter(cat)}
+                    className={`min-h-[36px] px-3 rounded-lg text-[11px] font-medium border cursor-pointer transition-colors ${
+                      envFilter === cat
+                        ? 'bg-amber-500 text-slate-950 border-amber-400 font-semibold'
+                        : 'bg-white/5 border-white/10 text-slate-300'
+                    }`}
+                  >
+                    {meta.label} ({count})
+                  </button>
+                );
+              })}
             </div>
             <span
-              className={`text-xs font-mono-tabular font-semibold ${
+              className={`inline-flex items-center gap-1.5 text-xs font-mono-tabular font-semibold ${
                 env.paperReady ? 'text-emerald-400' : 'text-red-400'
               }`}
             >
-              PAPER READY: {env.paperReady ? 'YES (no paid services required)' : 'NO'}
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              PAPER READY: {env.paperReady ? 'YES' : 'NO'}
             </span>
           </div>
 
-          <div className="overflow-x-auto">
+          {/* Mobile Card List (iPhone-optimized) */}
+          <div className="space-y-2.5 sm:hidden">
+            {env.items
+              .filter((item) => envFilter === 'ALL' || item.setupCategory === envFilter)
+              .map((item) => {
+                const cat = item.setupCategory ?? 'OPTIONAL';
+                const meta = SETUP_CATEGORY_META[cat];
+                return (
+                  <div
+                    key={item.key}
+                    className="p-3.5 rounded-xl bg-black/35 border border-white/10 space-y-1.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="font-mono-tabular text-xs font-semibold text-white break-all">
+                        {item.key}
+                      </span>
+                      <span
+                        className={`text-[10px] font-mono-tabular font-semibold px-2 py-0.5 rounded-md border shrink-0 ${meta.badgeClass}`}
+                      >
+                        {meta.label}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono-tabular text-slate-300">
+                      {item.effectiveValueMasked ?? 'NOT_CONFIGURED'}
+                    </div>
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      <span className="text-slate-200">{item.requiredFor}.</span> {item.note}
+                    </p>
+                  </div>
+                );
+              })}
+          </div>
+
+          {/* Desktop Table */}
+          <div className="hidden sm:block overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-white/10 text-slate-400">
                   <th className="py-2 pr-3 font-medium">Variable</th>
-                  <th className="py-2 pr-3 font-medium">Status</th>
+                  <th className="py-2 pr-3 font-medium">Category</th>
                   <th className="py-2 pr-3 font-medium">Active / Effective</th>
                   <th className="py-2 font-medium">Requirement</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
-                {env.items.map((item) => (
-                  <tr key={item.key} className="align-top">
-                    <td className="py-2.5 pr-3 font-mono-tabular text-slate-100 whitespace-nowrap">
-                      {item.key}
-                    </td>
-                    <td
-                      className={`py-2.5 pr-3 font-mono-tabular font-semibold whitespace-nowrap ${
-                        item.status === 'CONFIGURED'
-                          ? 'text-emerald-400'
-                          : item.status === 'PUBLIC_DEFAULT'
-                          ? 'text-sky-300'
-                          : item.status === 'OPTIONAL_UNSET'
-                          ? 'text-slate-400'
-                          : item.status === 'REQUIRED_FOR_LIVE_MISSING'
-                          ? 'text-amber-300'
-                          : 'text-red-400'
-                      }`}
-                    >
-                      {item.status}
-                    </td>
-                    <td className="py-2.5 pr-3 font-mono-tabular text-slate-300 whitespace-nowrap">
-                      {item.effectiveValueMasked ?? 'Unset'}
-                    </td>
-                    <td className="py-2.5 text-slate-400 max-w-md">
-                      <span className="text-slate-200">{item.requiredFor}.</span> {item.note}
-                    </td>
-                  </tr>
-                ))}
+                {env.items
+                  .filter((item) => envFilter === 'ALL' || item.setupCategory === envFilter)
+                  .map((item) => {
+                    const cat = item.setupCategory ?? 'OPTIONAL';
+                    const meta = SETUP_CATEGORY_META[cat];
+                    return (
+                      <tr key={item.key} className="align-top">
+                        <td className="py-2.5 pr-3 font-mono-tabular text-slate-100 whitespace-nowrap">
+                          {item.key}
+                        </td>
+                        <td className="py-2.5 pr-3 whitespace-nowrap">
+                          <span
+                            className={`text-[10px] font-mono-tabular font-semibold px-2 py-0.5 rounded-md border ${meta.badgeClass}`}
+                          >
+                            {meta.label}
+                          </span>
+                        </td>
+                        <td className="py-2.5 pr-3 font-mono-tabular text-slate-300 whitespace-nowrap">
+                          {item.effectiveValueMasked ?? 'NOT_CONFIGURED'}
+                        </td>
+                        <td className="py-2.5 text-slate-400 max-w-md">
+                          <span className="text-slate-200">{item.requiredFor}.</span> {item.note}
+                        </td>
+                      </tr>
+                    );
+                  })}
               </tbody>
             </table>
           </div>

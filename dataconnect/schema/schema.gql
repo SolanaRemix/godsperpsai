@@ -1,0 +1,69 @@
+# GODS PERPS AI V1.5 — Firebase SQL Connect (Data Connect) Schema
+# Read-only typed views over Cloud SQL PostgreSQL tables.
+# Privileged financial writes, ledger mutations, wallet signing, and order execution
+# occur EXCLUSIVELY through the authenticated Google Cloud Run backend.
+
+type User @table(name: "users", key: "id") {
+  id: String!
+  username: String!
+  firebaseUid: String @col(name: "firebase_uid")
+  email: String
+  emailVerified: Boolean! @col(name: "email_verified")
+  role: String!
+  active: Boolean!
+  suspended: Boolean!
+  createdAt: Timestamp! @col(name: "created_at")
+}
+
+type UserWallet @table(name: "user_wallets", key: "id") {
+  id: String!
+  userId: String! @col(name: "user_id")
+  network: String!
+  publicKey: String! @col(name: "public_key")
+  status: String!
+  allocatedTradingCapitalUsd: Float! @col(name: "allocated_trading_capital_usd")
+  createdAt: Timestamp! @col(name: "created_at")
+}
+
+type AutomationSession @table(name: "automation_sessions", key: "id") {
+  id: String!
+  userId: String! @col(name: "user_id")
+  username: String!
+  network: String!
+  durationHours: Int! @col(name: "duration_hours")
+  status: String!
+  directionMode: String! @col(name: "direction_mode")
+  expirationPolicy: String! @col(name: "expiration_policy")
+  maxNotionalUsd: Float! @col(name: "max_notional_usd")
+  maxLeverage: Float! @col(name: "max_leverage")
+  sessionPnlUsd: Float! @col(name: "session_pnl_usd")
+  tradeCount: Int! @col(name: "trade_count")
+  startedAt: Timestamp! @col(name: "started_at")
+  expiresAt: Timestamp! @col(name: "expires_at")
+}
+
+type LedgerJournalEntry @table(name: "ledger_journal_entries", key: "id") {
+  id: String!
+  idempotencyKey: String! @col(name: "idempotency_key")
+  userId: String! @col(name: "user_id")
+  network: String!
+  entryType: String! @col(name: "entry_type")
+  referenceId: String @col(name: "reference_id")
+  description: String!
+  totalDebitUsd: Float! @col(name: "total_debit_usd")
+  totalCreditUsd: Float! @col(name: "total_credit_usd")
+  balancedVerified: Boolean! @col(name: "balanced_verified")
+  createdAt: Timestamp! @col(name: "created_at")
+}
+
+type FinancialReconciliation @table(name: "financial_reconciliations", key: "id") {
+  id: String!
+  userId: String! @col(name: "user_id")
+  network: String!
+  ledgerBalanceUsd: Float! @col(name: "ledger_balance_usd")
+  walletBalanceUsd: Float! @col(name: "wallet_balance_usd")
+  discrepancyUsd: Float! @col(name: "discrepancy_usd")
+  doubleEntryBalanced: Boolean! @col(name: "double_entry_balanced")
+  status: String!
+  reconciledAt: Timestamp! @col(name: "reconciled_at")
+}

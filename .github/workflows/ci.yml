@@ -1,8 +1,8 @@
-name: GODS PERPS AI CI
+name: GODS PERPS AI V1.5 CI
 
 on:
   push:
-    branches: [main, feat/jupiter-perps-production]
+    branches: [main, feat/**]
   pull_request:
     branches: [main]
 
@@ -42,7 +42,7 @@ jobs:
       - name: Install dependencies (frozen lockfile)
         run: bun install --frozen-lockfile
 
-      - name: TypeScript typecheck
+      - name: TypeScript typecheck & lint
         run: bun run lint
 
       - name: Unit & security tests
@@ -51,5 +51,25 @@ jobs:
           ACTIVE_NETWORK: "PAPER"
         run: bun run test
 
+      - name: Validate forward-only SQL migrations (non-destructive check)
+        run: |
+          for f in migrations/*.sql; do
+            echo "Checking $f"
+            if grep -Eiq '\b(DROP\s+TABLE|TRUNCATE\s+TABLE|DELETE\s+FROM)\b' "$f"; then
+              echo "ERROR: Destructive DDL/DML found in $f"
+              exit 1
+            fi
+          done
+          echo "All forward migrations verified non-destructive."
+
       - name: Production Vite build
         run: bun run build
+
+      - name: Docker container build & health verification
+        run: |
+          docker build -t gods-perps-ai:ci .
+          docker run -d --name gods-ci-test -p 8080:8080 -e ACTIVE_NETWORK=PAPER -e MAINNET_EXECUTION_LOCK=true gods-perps-ai:ci
+          sleep 4
+          curl -fsS http://127.0.0.1:8080/api/health | grep -q '"mainnetLock":true'
+          curl -fsS http://127.0.0.1:8080/api/ready | grep -q '"ready":true'
+          docker rm -f gods-ci-test

@@ -1,0 +1,72 @@
+# GODS PERPS AI V1.5 — Google Cloud Run Service Specification (Knative / Cloud Run v2)
+# Deploy with: gcloud run services replace infra/gcp/cloudrun-service.yaml --region=us-central1
+# Secrets are injected strictly from Google Secret Manager (never plaintext in YAML or Git).
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: gods-perps-api
+  annotations:
+    run.googleapis.com/ingress: all
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "4"
+        run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/execution-environment: gen2
+        # Attach Cloud SQL Unix socket when provisioned:
+        # run.googleapis.com/cloudsql-instances: PROJECT_ID:us-central1:gods-perps-pg
+    spec:
+      serviceAccountName: gods-perps-api-sa@YOUR_GCP_PROJECT_ID.iam.gserviceaccount.com
+      containerConcurrency: 40
+      timeoutSeconds: 300
+      containers:
+        - image: us-central1-docker.pkg.dev/YOUR_GCP_PROJECT_ID/gods-perps/api:latest
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              cpu: "1"
+              memory: "512Mi"
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: ACTIVE_NETWORK
+              value: "PAPER"
+            - name: MAINNET_EXECUTION_LOCK
+              value: "true"
+            - name: WORKER_ROLE
+              value: "API_SERVICE"
+            - name: GCP_REGION
+              value: "us-central1"
+            - name: JUPITER_PERPS_API_URL
+              value: "https://perps-api.jup.ag"
+            - name: SOLANA_DEVNET_RPC_URL
+              value: "https://api.devnet.solana.com"
+            - name: SOLANA_RPC_URL
+              value: "https://api.mainnet-beta.solana.com"
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: gods-perps-session-secret
+                  key: latest
+            - name: WORKER_DISPATCH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: gods-perps-worker-dispatch-secret
+                  key: latest
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            failureThreshold: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 8080
+            periodSeconds: 30
+            timeoutSeconds: 5

@@ -9,3 +9,12 @@
   - Updates `risk_configurations` and `user_wallets` notional check constraints from `<= 5000` to `<= 10000` (non-destructive; preserves all existing records).
   - Creates `automation_sessions` table enforcing `duration_hours IN (1, 4, 8, 24)`, `expiration_policy IN ('CLOSE_AT_EXPIRATION', 'STOP_NEW_ENTRIES_MANAGE_OPEN')`, `max_notional_usd <= 10000`, and `max_leverage <= 5`.
 - **Expected PostgreSQL Tables**: `34` tables total (`EXPECTED_PG_TABLES`), including `automation_sessions` and all `12` native multi-user wallet tables.
+
+
+---
+
+## V1.5 Authoritative PostgreSQL Schema & SQL Connect (`migrations/007_v1_5_gcp_firebase_production.sql`)
+- **Total Tables**: 39 (adds `ledger_journal_entries`, `ledger_journal_lines`, `worker_execution_locks`, `financial_reconciliations`, `backup_snapshots`).
+- **Double-Entry Invariant**: Enforced in both application code (`validateDoubleEntryLines`) and SQL `CHECK` constraints (`total_debit_usd = total_credit_usd`, single-sided positive journal legs, unique `idempotency_key`).
+- **Row-Level Security (RLS)**: Enabled on `user_wallets`, `ledger_journal_entries`, `ledger_journal_lines`, `automation_sessions`, and `financial_reconciliations` keyed on `app.current_user_id` and `app.current_role`.
+- **Firebase SQL Connect**: Read-only GraphQL queries in `dataconnect/connector/queries.gql` bound to `auth.uid`; zero direct browser writes to financial tables.

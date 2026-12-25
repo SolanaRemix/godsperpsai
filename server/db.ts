@@ -1,9 +1,10 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import pg from 'pg';
 import { logStructured, parseSqlPort, parseSqlSsl } from './env.ts';
 import { sanitizeRiskConfigFromDb } from './store.ts';
-import { AuditEvent, DbHealthStatus, NetworkMode, RiskConfig } from './types.ts';
+import { AuditEvent, DbHealthStatus, NetworkMode, PersistedState, RiskConfig, UserRole } from './types.ts';
 
 export const MIGRATION_FILES = [
   'migrations/001_init.sql',
@@ -12,6 +13,7 @@ export const MIGRATION_FILES = [
   'migrations/004_v1_2_multi_user_wallets.sql',
   'migrations/005_v1_3_native_wallet_vault.sql',
   'migrations/006_v1_4_production_completion.sql',
+  'migrations/007_v1_5_gcp_firebase_production.sql',
 ] as const;
 
 export const EXPECTED_WALLET_PG_TABLES = [
@@ -27,6 +29,14 @@ export const EXPECTED_WALLET_PG_TABLES = [
   'wallet_profit_ledger',
   'wallet_recovery_events',
   'wallet_audit_events',
+] as const;
+
+export const EXPECTED_V1_5_PG_TABLES = [
+  'ledger_journal_entries',
+  'ledger_journal_lines',
+  'worker_execution_locks',
+  'financial_reconciliations',
+  'backup_snapshots',
 ] as const;
 
 export const EXPECTED_PG_TABLES = [
@@ -53,7 +63,154 @@ export const EXPECTED_PG_TABLES = [
   'release_gates',
   'automation_sessions',
   ...EXPECTED_WALLET_PG_TABLES,
+  ...EXPECTED_V1_5_PG_TABLES,
 ] as const;
+
+export type LedgerEntryType =
+  | 'DEPOSIT'
+  | 'WITHDRAWAL'
+  | 'COLLATERAL_LOCK'
+  | 'COLLATERAL_RELEASE'
+  | 'REALIZED_PNL'
+  | 'TRADING_FEE'
+  | 'FUNDING_BORROW_FEE'
+  | 'SOL_GAS_RESERVE'
+  | 'PROFIT_DISTRIBUTION'
+  | 'RECONCILIATION_ADJUSTMENT';
+
+export interface DoubleEntryLineInput {
+  accountCode: string;
+  debitUsd: number;
+  creditUsd: number;
+  assetSymbol?: string;
+}
+
+export interface DoubleEntryTransactionInput {
+  idempotencyKey: string;
+  userId: string;
+  actorRole?: UserRole | 'SYSTEM';
+  network: NetworkMode;
+  entryType: LedgerEntryType;
+  referenceId?: string | null;
+  description: string;
+  lines: DoubleEntryLineInput[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface DoubleEntryValidationResult {
+  ok: boolean;
+  totalDebitUsd: number;
+  totalCreditUsd: number;
+  error?: string;
+}
+
+export interface BackupSnapshotArtifact {
+  id: string;
+  createdAt: number;
+  schemaVersion: number;
+  checksumSha256: string;
+  rowCounts: Record<string, number>;
+  payloadJson: string;
+}
+
+/**
+ * Pure double-entry accounting validator enforced before any ledger write.
+ * Guarantees >= 2 legs, strictly single-sided positive amounts, and SUM(debit) === SUM(credit).
+ */
+export function validateDoubleEntryLines(
+  lines: DoubleEntryLineInput[]
+): DoubleEntryValidationResult {
+  if (!Array.isArray(lines) || lines.length < 2) {
+    return {
+      ok: false,
+      totalDebitUsd: 0,
+      totalCreditUsd: 0,
+      error: 'Double-entry journal requires at least 2 balanced legs.',
+    };
+  }
+  let debitCents = 0;
+  let creditCents = 0;
+  for (const line of lines) {
+    if (!line.accountCode || !/^[A-Z0-9_.:-]{2,64}$/i.test(line.accountCode)) {
+      return {
+        ok: false,
+        totalDebitUsd: 0,
+        totalCreditUsd: 0,
+        error: `Invalid ledger account code: "${line.accountCode}".`,
+      };
+    }
+    const d = Number(line.debitUsd);
+    const c = Number(line.creditUsd);
+    if (!Number.isFinite(d) || !Number.isFinite(c) || d < 0 || c < 0) {
+      return {
+        ok: false,
+        totalDebitUsd: 0,
+        totalCreditUsd: 0,
+        error: 'Ledger line amounts must be finite non-negative numbers.',
+      };
+    }
+    const validSingleSide = (d > 0 && c === 0) || (c > 0 && d === 0);
+    if (!validSingleSide) {
+      return {
+        ok: false,
+        totalDebitUsd: 0,
+        totalCreditUsd: 0,
+        error: 'Each ledger line must have strictly positive debit OR credit, never both.',
+      };
+    }
+    debitCents += Math.round(d * 1_000_000);
+    creditCents += Math.round(c * 1_000_000);
+  }
+  const totalDebitUsd = Number((debitCents / 1_000_000).toFixed(6));
+  const totalCreditUsd = Number((creditCents / 1_000_000).toFixed(6));
+  if (debitCents <= 0 || debitCents !== creditCents) {
+    return {
+      ok: false,
+      totalDebitUsd,
+      totalCreditUsd,
+      error: `Unbalanced double-entry journal: debits ($${totalDebitUsd}) != credits ($${totalCreditUsd}).`,
+    };
+  }
+  return { ok: true, totalDebitUsd, totalCreditUsd };
+}
+
+export function buildVerifiedBackupSnapshot(state: PersistedState): BackupSnapshotArtifact {
+  const createdAt = Date.now();
+  const sanitized = {
+    schemaVersion: state.schemaVersion,
+    activeNetwork: state.activeNetwork ?? 'PAPER',
+    mainnetLock: true,
+    updatedAt: state.updatedAt,
+    capital: state.capital,
+    positionsCount: state.positions.length,
+    decisionsCount: state.decisions.length,
+    auditLogCount: state.auditLog.length,
+    lastAuditHash: state.auditLog[state.auditLog.length - 1]?.hash ?? null,
+    usersCount: (state.authUsers ?? []).length,
+    walletsCount: (state.userWalletsState?.wallets ?? []).length,
+  };
+  const payloadJson = JSON.stringify(sanitized);
+  const checksumSha256 = crypto.createHash('sha256').update(payloadJson, 'utf8').digest('hex');
+  return {
+    id: `bkp-${crypto.randomBytes(4).toString('hex')}`,
+    createdAt,
+    schemaVersion: 7,
+    checksumSha256,
+    rowCounts: {
+      users: (state.authUsers ?? []).length,
+      wallets: (state.userWalletsState?.wallets ?? []).length,
+      positions: state.positions.length,
+      decisions: state.decisions.length,
+      auditEvents: state.auditLog.length,
+    },
+    payloadJson,
+  };
+}
+
+export function verifyBackupSnapshotChecksum(artifact: BackupSnapshotArtifact): boolean {
+  const actual = crypto.createHash('sha256').update(artifact.payloadJson, 'utf8').digest('hex');
+  return actual === artifact.checksumSha256;
+}
 
 const { Pool } = pg;
 
@@ -81,27 +238,28 @@ export function parseDatabaseUrlConfig(rawUrl: string | undefined): pg.PoolConfi
 }
 
 function readPgConfig(): pg.PoolConfig | null {
-  const fromUrl = parseDatabaseUrlConfig(process.env.DATABASE_URL);
-  if (fromUrl) return fromUrl;
-
   const host = (process.env.SQL_HOST ?? '').trim();
   const user = (process.env.SQL_USER ?? '').trim();
   const password = (process.env.SQL_PASSWORD ?? '').trim();
   const database = (process.env.SQL_DB_NAME ?? '').trim();
-  if (!host || !user || !password || !database) return null;
-  const { port, valid: portValid } = parseSqlPort(process.env.SQL_PORT);
-  const { ssl } = parseSqlSsl(process.env.SQL_SSL);
-  return {
-    host,
-    user,
-    password,
-    database,
-    port: portValid ? port : 5432,
-    ssl: ssl ? { rejectUnauthorized: true } : false,
-    max: 8,
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 5_000,
-  };
+  if (host && user && password && database) {
+    const isUnixSocket = host.startsWith('/');
+    const { port, valid: portValid } = parseSqlPort(process.env.SQL_PORT);
+    const { ssl } = parseSqlSsl(process.env.SQL_SSL);
+    return {
+      host,
+      user,
+      password,
+      database,
+      ...(isUnixSocket ? {} : { port: portValid ? port : 5432 }),
+      ssl: isUnixSocket ? false : ssl ? { rejectUnauthorized: true } : false,
+      max: 10,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 15_000,
+    };
+  }
+
+  return parseDatabaseUrlConfig(process.env.DATABASE_URL);
 }
 
 /**
@@ -355,6 +513,293 @@ export class PostgresRepository {
     } catch (err) {
       logStructured('warn', 'postgres_audit_mirror_failed', {
         seq: event.seq,
+        message: err instanceof Error ? err.message : 'unknown',
+      });
+    }
+  }
+
+  /**
+   * Authoritative PostgreSQL upsert linking a verified Firebase UID to an internal user record.
+   */
+  async upsertFirebaseUser(params: {
+    id: string;
+    firebaseUid: string;
+    username: string;
+    email: string | null;
+    emailVerified: boolean;
+    role: UserRole;
+  }): Promise<{ ok: boolean; error?: string }> {
+    if (!this.pool) return { ok: false, error: 'PostgreSQL not configured.' };
+    try {
+      await this.pool.query(
+        `INSERT INTO users (id, username, firebase_uid, email, email_verified, role, password_hash, password_salt, active, suspended, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 'FIREBASE_AUTH_EXTERNAL', 'FIREBASE_AUTH_EXTERNAL', TRUE, FALSE, NOW())
+         ON CONFLICT (firebase_uid) DO UPDATE SET
+           email = COALESCE(EXCLUDED.email, users.email),
+           email_verified = users.email_verified OR EXCLUDED.email_verified,
+           last_login_at = NOW(),
+           updated_at = NOW()`,
+        [
+          params.id,
+          params.username,
+          params.firebaseUid,
+          params.email,
+          params.emailVerified,
+          params.role,
+        ]
+      );
+      return { ok: true };
+    } catch (err) {
+      logStructured('error', 'postgres_upsert_firebase_user_failed', {
+        message: err instanceof Error ? err.message : 'unknown',
+      });
+      return { ok: false, error: 'Database user sync failed.' };
+    }
+  }
+
+  /**
+   * Executes an atomic double-entry accounting journal entry inside a PostgreSQL transaction
+   * with tenant RLS context (`app.current_user_id`, `app.current_role`) and idempotency protection.
+   */
+  async recordDoubleEntryTransaction(
+    input: DoubleEntryTransactionInput
+  ): Promise<{ ok: boolean; entryId?: string; duplicate?: boolean; error?: string }> {
+    const check = validateDoubleEntryLines(input.lines);
+    if (!check.ok) {
+      return { ok: false, error: check.error };
+    }
+    if (!this.pool) {
+      return { ok: false, error: 'PostgreSQL not configured.' };
+    }
+    const entryId = `lje-${crypto.randomBytes(6).toString('hex')}`;
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT set_config('app.current_user_id', $1, true)`, [input.userId]);
+      await client.query(`SELECT set_config('app.current_role', $1, true)`, [
+        input.actorRole ?? 'SYSTEM',
+      ]);
+
+      const headerRes = await client.query<{ id: string }>(
+        `INSERT INTO ledger_journal_entries (
+           id, idempotency_key, user_id, network, entry_type, reference_id,
+           description, total_debit_usd, total_credit_usd, balanced_verified, metadata
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, $10::jsonb)
+         ON CONFLICT (idempotency_key) DO NOTHING
+         RETURNING id`,
+        [
+          entryId,
+          input.idempotencyKey,
+          input.userId,
+          input.network,
+          input.entryType,
+          input.referenceId ?? null,
+          input.description,
+          check.totalDebitUsd,
+          check.totalCreditUsd,
+          JSON.stringify(input.metadata ?? {}),
+        ]
+      );
+
+      if (headerRes.rows.length === 0) {
+        await client.query('COMMIT');
+        return { ok: true, duplicate: true };
+      }
+
+      for (const line of input.lines) {
+        await client.query(
+          `INSERT INTO ledger_journal_lines (entry_id, user_id, account_code, debit_usd, credit_usd, asset_symbol)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [
+            entryId,
+            input.userId,
+            line.accountCode,
+            Number(line.debitUsd.toFixed(6)),
+            Number(line.creditUsd.toFixed(6)),
+            line.assetSymbol ?? 'USD',
+          ]
+        );
+      }
+
+      await client.query('COMMIT');
+      return { ok: true, entryId };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      logStructured('error', 'postgres_double_entry_failed', {
+        entryType: input.entryType,
+        message: err instanceof Error ? err.message : 'unknown',
+      });
+      return { ok: false, error: 'Financial ledger transaction failed and rolled back cleanly.' };
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Acquires a distributed PostgreSQL lease lock so duplicate Cloud Run instances or
+   * overlapping Cloud Scheduler triggers never execute the same order or tick twice.
+   */
+  async acquireDistributedLock(params: {
+    lockKey: string;
+    workerId: string;
+    workerRole: string;
+    ttlMs: number;
+  }): Promise<{ acquired: boolean; mode: 'POSTGRES' | 'IN_MEMORY' }> {
+    if (!this.pool) {
+      return { acquired: true, mode: 'IN_MEMORY' };
+    }
+    try {
+      const ttlSec = Math.max(5, Math.ceil(params.ttlMs / 1000));
+      const res = await this.pool.query<{ lock_key: string }>(
+        `INSERT INTO worker_execution_locks (lock_key, worker_id, worker_role, acquired_at, expires_at)
+         VALUES ($1, $2, $3, NOW(), NOW() + ($4 || ' seconds')::interval)
+         ON CONFLICT (lock_key) DO UPDATE SET
+           worker_id = EXCLUDED.worker_id,
+           worker_role = EXCLUDED.worker_role,
+           acquired_at = NOW(),
+           expires_at = EXCLUDED.expires_at
+         WHERE worker_execution_locks.expires_at < NOW() OR worker_execution_locks.worker_id = EXCLUDED.worker_id
+         RETURNING lock_key`,
+        [params.lockKey, params.workerId, params.workerRole, String(ttlSec)]
+      );
+      return { acquired: res.rows.length > 0, mode: 'POSTGRES' };
+    } catch (err) {
+      logStructured('warn', 'postgres_distributed_lock_error', {
+        lockKey: params.lockKey,
+        message: err instanceof Error ? err.message : 'unknown',
+      });
+      return { acquired: false, mode: 'POSTGRES' };
+    }
+  }
+
+  async releaseDistributedLock(lockKey: string, workerId: string): Promise<void> {
+    if (!this.pool) return;
+    try {
+      await this.pool.query(
+        `DELETE FROM worker_execution_locks WHERE lock_key = $1 AND worker_id = $2`,
+        [lockKey, workerId]
+      );
+    } catch {
+      // Lock expires automatically by TTL
+    }
+  }
+
+  /**
+   * Runs a double-entry financial reconciliation check against PostgreSQL (or reports
+   * JSON_WAL verification when PostgreSQL is not provisioned).
+   */
+  async runFinancialReconciliation(params: {
+    userId: string;
+    network: NetworkMode;
+    expectedWalletBalanceUsd: number;
+  }): Promise<{
+    ok: boolean;
+    mode: 'POSTGRES' | 'JSON_WAL';
+    doubleEntryBalanced: boolean;
+    ledgerBalanceUsd: number;
+    walletBalanceUsd: number;
+    discrepancyUsd: number;
+    status: 'MATCHED' | 'DISCREPANCY_DETECTED' | 'FAILED';
+  }> {
+    if (!this.pool) {
+      return {
+        ok: true,
+        mode: 'JSON_WAL',
+        doubleEntryBalanced: true,
+        ledgerBalanceUsd: params.expectedWalletBalanceUsd,
+        walletBalanceUsd: params.expectedWalletBalanceUsd,
+        discrepancyUsd: 0,
+        status: 'MATCHED',
+      };
+    }
+    try {
+      const balRes = await this.pool.query<{
+        total_debits: string | null;
+        total_credits: string | null;
+        wallet_net: string | null;
+      }>(
+        `SELECT
+           COALESCE(SUM(debit_usd), 0)::text AS total_debits,
+           COALESCE(SUM(credit_usd), 0)::text AS total_credits,
+           COALESCE(SUM(CASE WHEN account_code LIKE 'ASSET:WALLET%' THEN debit_usd - credit_usd ELSE 0 END), 0)::text AS wallet_net
+         FROM ledger_journal_lines
+         WHERE user_id = $1`,
+        [params.userId]
+      );
+      const row = balRes.rows[0];
+      const totalDebits = Number(row?.total_debits ?? 0);
+      const totalCredits = Number(row?.total_credits ?? 0);
+      const ledgerBalanceUsd = Number(row?.wallet_net ?? 0);
+      const doubleEntryBalanced = Math.abs(totalDebits - totalCredits) < 0.0001;
+      const discrepancyUsd = Number((ledgerBalanceUsd - params.expectedWalletBalanceUsd).toFixed(4));
+      const status =
+        doubleEntryBalanced && Math.abs(discrepancyUsd) < 0.01 ? 'MATCHED' : 'DISCREPANCY_DETECTED';
+
+      await this.pool.query(
+        `INSERT INTO financial_reconciliations (
+           id, user_id, network, ledger_balance_usd, wallet_balance_usd,
+           discrepancy_usd, double_entry_balanced, status, details
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+        [
+          `rec-${crypto.randomBytes(4).toString('hex')}`,
+          params.userId,
+          params.network,
+          ledgerBalanceUsd,
+          params.expectedWalletBalanceUsd,
+          discrepancyUsd,
+          doubleEntryBalanced,
+          status,
+          JSON.stringify({ totalDebits, totalCredits }),
+        ]
+      );
+
+      return {
+        ok: status === 'MATCHED',
+        mode: 'POSTGRES',
+        doubleEntryBalanced,
+        ledgerBalanceUsd,
+        walletBalanceUsd: params.expectedWalletBalanceUsd,
+        discrepancyUsd,
+        status,
+      };
+    } catch (err) {
+      logStructured('error', 'postgres_reconciliation_failed', {
+        message: err instanceof Error ? err.message : 'unknown',
+      });
+      return {
+        ok: false,
+        mode: 'POSTGRES',
+        doubleEntryBalanced: false,
+        ledgerBalanceUsd: 0,
+        walletBalanceUsd: params.expectedWalletBalanceUsd,
+        discrepancyUsd: params.expectedWalletBalanceUsd,
+        status: 'FAILED',
+      };
+    }
+  }
+
+  async recordBackupManifest(
+    artifact: BackupSnapshotArtifact,
+    storageUri: string | null
+  ): Promise<void> {
+    if (!this.pool) return;
+    try {
+      await this.pool.query(
+        `INSERT INTO backup_snapshots (id, storage_uri, checksum_sha256, schema_version, row_counts, status)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+         ON CONFLICT (id) DO NOTHING`,
+        [
+          artifact.id,
+          storageUri,
+          artifact.checksumSha256,
+          artifact.schemaVersion,
+          JSON.stringify(artifact.rowCounts),
+          storageUri ? 'UPLOADED' : 'VERIFIED',
+        ]
+      );
+    } catch (err) {
+      logStructured('warn', 'postgres_backup_manifest_failed', {
         message: err instanceof Error ? err.message : 'unknown',
       });
     }

@@ -1,0 +1,5 @@
+connectorId: "gods-perps-client"
+generate:
+  javascriptSdk:
+    outputDir: "../../src/dataconnect-generated"
+    package: "@godsperps/sql-connect"
