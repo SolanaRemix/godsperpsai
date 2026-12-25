@@ -9,7 +9,7 @@ Complete idempotent PostgreSQL DDL defining **21 tables** and an append-only aud
 4. `wallets` — Masked pubkeys separated strictly by network (`DEVNET` vs `MAINNET`)
 5. `trading_accounts` — Isolated capital & compounding balance state per network
 6. `trading_strategies` — Active direction mode, selected assets, Gemini analysis toggle
-7. `risk_configurations` — Deterministic risk parameters, caps, and X250 explicit opt-in flag
+7. `risk_configurations` — Deterministic risk parameters (`0.25%` / `0.50%`, `MAX_LEVERAGE = 5`, `X250 = false`, optional `requireSmartMoneyConfirmation`)
 8. `market_snapshots` — Persisted oracle/Jupiter prices, divergence %, JLP liquidity, and indicators
 9. `trading_decisions` — Every AI/deterministic decision, confidence score, and rejection rationale
 10. `idempotency_keys` — Duplicate order prevention table scoped by network

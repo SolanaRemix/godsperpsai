@@ -495,7 +495,7 @@ export function simulateBacktestFromCandles(
           ? indicators.atrPct
           : risk.defaultStopLossPct / 1.5;
       const slPct = Math.max(
-        risk.experimentalX250Enabled && sig.recommendedLeverage > 50 ? 0.2 : 0.8,
+        0.8,
         Math.min(risk.defaultStopLossPct, atrPct * 1.5)
       );
       const tpPct = Math.max(slPct * 1.9, risk.defaultTakeProfitPct);
@@ -563,6 +563,11 @@ export function simulateBacktestFromCandles(
         },
         openPositions: virtualOpen,
         now: ts,
+        historicalBacktestCosts: {
+          openFeeBps: JUPITER_OPEN_CLOSE_FEE_BPS,
+          borrowBpsPerHr: BASELINE_BORROW_BPS_HR[item.asset],
+          slippageBps,
+        },
       });
 
       if (!riskEval.approved) {

@@ -2,7 +2,8 @@
 
 ## 1. Execution Safety Locks
 - **Mainnet Execution Lock**: `MAINNET_EXECUTION_LOCK = true` enforced in server code, `NetworkController`, `JupiterPerpsAdapter`, and `DurableStore` reload recovery (tampering `mainnetLock: false` on disk is overwritten back to `true`).
-- **Hard V1.0 Leverage Ceiling**: `experimentalX250Enabled` is forced `false` and `maxLeverageCap` is clamped to `5x` across `server/risk.ts`, `server/aiEngine.ts`, `PATCH /api/config`, and `DurableStore.load()` recovery.
+- **Universal Hard V1.0 Leverage Ceiling (`MAX_LEVERAGE = 5`, `DEFAULT_LEVERAGE = 2`, `X250 = DISABLED`)**: Enforced across `server/types.ts`, `server/risk.ts`, `server/jupiter.ts` (`buildQuote`), `server/worker.ts` (`openPaperPosition`), `server/aiEngine.ts`, `server/backtest.ts`, `server.ts` (Zod schemas & route handlers), `DurableStore.load()`, and UI controls (`OverviewView`, `MarketsView`, `BacktestView`). `6x`, `10x`, `50x`, and `250x` are rejected everywhere while Jupiter protocol tiers remain preserved separately.
+- **Fail-Closed Live Cost Validation**: `server/risk.ts` and `server/jupiter.ts` block new entries and quotes whenever live pool fee, borrow rate, verified slippage, maintenance margin, or liquidation distance is missing or net reward-to-risk is non-positive after all costs — never substituting baseline estimates.
 - **Network Switch Guard**: Refuses `MAINNET` switch (`HTTP 403`). Refuses `PAPER <-> DEVNET` switch when open positions exist, requests are pending, or Autopilot is `RUNNING` (`HTTP 409`).
 - **Devnet Honesty Guard**: Devnet execution is blocked because `PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu` is `executable: false` on Solana Devnet.
 

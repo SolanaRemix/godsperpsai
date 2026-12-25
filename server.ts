@@ -15,7 +15,7 @@ import { NetworkController } from './server/network.ts';
 import { getSignerStatus } from './server/signer.ts';
 import { JupiterSmartMoneyProvider } from './server/smartMoney.ts';
 import { DurableStore } from './server/store.ts';
-import { AssetSymbol } from './server/types.ts';
+import { AssetSymbol, MAX_LEVERAGE } from './server/types.ts';
 import { AutopilotWorker } from './server/worker.ts';
 
 const isProd = process.env.NODE_ENV === 'production';
@@ -40,8 +40,8 @@ const riskPatchSchema = z.object({
   maxConsecutiveLosses: z.number().int().min(1).max(10).optional(),
   cooldownMinutesAfterLoss: z.number().int().min(0).max(240).optional(),
   cooldownMinutesAfterClose: z.number().int().min(0).max(60).optional(),
-  defaultLeverage: z.number().min(1.1).max(250).optional(),
-  maxLeverageCap: z.number().min(1.1).max(250).optional(),
+  defaultLeverage: z.number().min(1.1).max(MAX_LEVERAGE).optional(),
+  maxLeverageCap: z.number().min(1.1).max(MAX_LEVERAGE).optional(),
   experimentalX250Enabled: z.boolean().optional(),
   minConfidenceScore: z.number().min(30).max(95).optional(),
   minLiquidationDistancePct: z.number().min(0.5).max(50).optional(),
@@ -50,6 +50,7 @@ const riskPatchSchema = z.object({
   defaultStopLossPct: z.number().min(0.2).max(25).optional(),
   defaultTakeProfitPct: z.number().min(0.4).max(100).optional(),
   dailySpendingLimitUsd: z.number().min(100).max(5_000_000).optional(),
+  requireSmartMoneyConfirmation: z.boolean().optional(),
 });
 
 const configPatchSchema = z.object({
@@ -64,7 +65,7 @@ const manualPaperOrderSchema = z.object({
   asset: z.enum(['SOL', 'BTC', 'ETH']),
   side: z.enum(['LONG', 'SHORT']),
   collateralUsd: z.number().min(25).max(100_000),
-  leverage: z.number().min(1.1).max(250),
+  leverage: z.number().min(1.1).max(MAX_LEVERAGE),
   stopLossPrice: z.number().positive().optional(),
   takeProfitPrice: z.number().positive().optional(),
   idempotencyKey: z.string().min(4).max(120).optional(),
@@ -114,10 +115,10 @@ async function bootstrap() {
   const jupiter = new JupiterPerpsAdapter();
   const alerts = new AlertWebhookService(store);
   const smartMoney = new JupiterSmartMoneyProvider();
-  const worker = new AutopilotWorker(store, market, jupiter, undefined, alerts);
+  const worker = new AutopilotWorker(store, market, jupiter, undefined, alerts, smartMoney);
   worker.startLoop();
-  // Non-blocking initial Smart Money refresh (no-op when SMART_MONEY_WALLETS is unset)
-  void smartMoney.refresh().catch(() => {});
+  // Continuous background Smart Money refresh (safe no-op when SMART_MONEY_WALLETS is unset)
+  smartMoney.startLoop();
 
   // Check Solana Devnet Jupiter program executability once in background (non-blocking)
   void jupiter.checkRpcHealth('DEVNET').then((res) => {
@@ -220,6 +221,16 @@ async function bootstrap() {
 
   app.get('/api/smart-money/status', (_req, res) => {
     res.json(smartMoney.getStatus());
+  });
+
+  app.post('/api/smart-money/refresh', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+    const status = await smartMoney.refresh();
+    store.appendAudit({
+      category: 'SYSTEM',
+      severity: 'INFO',
+      message: `Smart Money intelligence refreshed by ${req.authUser?.username}: status=${status.status}, eligible=${status.eligibleWalletsCount}/${status.trackedWalletsCount}.`,
+    });
+    res.json({ ok: true, smartMoney: status });
   });
 
   app.get('/api/env/status', (_req, res) => {
@@ -706,9 +717,13 @@ async function bootstrap() {
     try {
       const currentState = store.getState();
       const mergedRisk = { ...currentState.config.risk, ...(parsed.data.riskOverrides ?? {}) };
-      if (!mergedRisk.experimentalX250Enabled && mergedRisk.maxLeverageCap > 50) {
-        mergedRisk.maxLeverageCap = 50;
+      if (mergedRisk.experimentalX250Enabled) {
+        res.status(400).json({ error: 'Experimental X250 leverage is disabled in V1.0 (universal max 5x).' });
+        return;
       }
+      mergedRisk.experimentalX250Enabled = false;
+      mergedRisk.maxLeverageCap = Math.min(mergedRisk.maxLeverageCap, MAX_LEVERAGE);
+      mergedRisk.defaultLeverage = Math.min(mergedRisk.defaultLeverage, mergedRisk.maxLeverageCap, MAX_LEVERAGE);
       const result = await runHistoricalBacktest({
         assets: parsed.data.assets,
         timeframe: parsed.data.timeframe,

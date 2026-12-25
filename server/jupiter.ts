@@ -21,6 +21,7 @@ import {
   JupiterPoolInfo,
   JupiterQuote,
   MarketSnapshot,
+  MAX_LEVERAGE,
   NetworkMode,
   TradeSide,
 } from './types.ts';
@@ -799,9 +800,45 @@ export class JupiterPerpsAdapter {
     leverage: number;
   }): Promise<JupiterQuote> {
     const { market, side, collateralUsd, leverage } = params;
+    if (!Number.isFinite(leverage) || leverage < 1 || leverage > MAX_LEVERAGE) {
+      throw new Error(
+        `Requested leverage (${leverage}x) violates universal GODS safety ceiling (1x–${MAX_LEVERAGE}x; X250 disabled).`
+      );
+    }
+    if (
+      !market.poolInfo ||
+      typeof market.poolInfo.openFeePercent !== 'number' ||
+      !Number.isFinite(market.poolInfo.openFeePercent) ||
+      market.poolInfo.openFeePercent < 0
+    ) {
+      throw new Error(
+        `Live Jupiter pool fee unavailable for ${market.asset}. Refusing to substitute baseline estimates.`
+      );
+    }
+    const rawBorrowPct =
+      side === 'LONG'
+        ? market.poolInfo.longBorrowRatePercentPerHour
+        : market.poolInfo.shortBorrowRatePercentPerHour;
+    if (typeof rawBorrowPct !== 'number' || !Number.isFinite(rawBorrowPct) || rawBorrowPct < 0) {
+      throw new Error(
+        `Live Jupiter ${side} borrow rate unavailable for ${market.asset}. Refusing to substitute baseline estimates.`
+      );
+    }
+    if (
+      typeof market.estimatedSlippageBps !== 'number' ||
+      !Number.isFinite(market.estimatedSlippageBps) ||
+      market.estimatedSlippageBps < 0 ||
+      market.slippageVerified === false
+    ) {
+      throw new Error(
+        `Slippage could not be verified for ${market.asset}. Refusing quote generation.`
+      );
+    }
+
     const sizeUsd = Number((collateralUsd * leverage).toFixed(2));
+    // Preserve actual Jupiter protocol tier info separately from GODS universal 5x ceiling
     const maxAllowedLeverageForSize = getMaxLeverageForSize(market.asset, sizeUsd);
-    const effectiveLev = Math.min(leverage, maxAllowedLeverageForSize);
+    const effectiveLev = Math.min(leverage, maxAllowedLeverageForSize, MAX_LEVERAGE);
     const adjustedSize = Number((collateralUsd * effectiveLev).toFixed(2));
     const priceImpactBps = market.estimatedSlippageBps;
     const impactFactor = priceImpactBps / 10_000;
@@ -810,17 +847,10 @@ export class JupiterPerpsAdapter {
         ? market.price * (1 + impactFactor)
         : market.price * (1 - impactFactor);
 
-    // Use live openFeePercent from Jupiter /v1/pool-info when present
-    const openFeeBps = market.poolInfo
-      ? Math.round(market.poolInfo.openFeePercent * 100)
-      : JUPITER_OPEN_CLOSE_FEE_BPS;
+    const openFeeBps = market.poolInfo.openFeePercent * 100;
     const openFeeUsd = Number(((adjustedSize * openFeeBps) / 10_000).toFixed(4));
     const closeFeeUsd = openFeeUsd;
-    const borrowRateBps = market.poolInfo
-      ? (side === 'LONG'
-          ? market.poolInfo.longBorrowRatePercentPerHour
-          : market.poolInfo.shortBorrowRatePercentPerHour) * 100
-      : market.borrowRateHourlyBps;
+    const borrowRateBps = rawBorrowPct * 100;
     const borrowFeeHourlyUsd = Number(((adjustedSize * borrowRateBps) / 10_000).toFixed(4));
     const estimatedLiquidationPrice = calculateLiquidationPrice(
       entryPrice,
@@ -852,6 +882,7 @@ export class JupiterPerpsAdapter {
       estimatedLiquidationPrice,
       liquidationDistancePct,
       maxAllowedLeverageForSize,
+      godsMaxLeverage: MAX_LEVERAGE,
       protocolProgramId: JUPITER_PERPS_PROGRAM_ID,
       custodyPubkey,
       collateralCustodyPubkey,

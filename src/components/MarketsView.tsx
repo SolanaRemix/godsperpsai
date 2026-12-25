@@ -116,7 +116,7 @@ export function MarketsView({
     }
   }
 
-  const maxSliderLev = state.config.risk.experimentalX250Enabled ? 250 : Math.min(state.config.risk.maxLeverageCap, 50);
+  const maxSliderLev = Math.min(state.config.risk.maxLeverageCap, 5);
 
   return (
     <div className="space-y-6">

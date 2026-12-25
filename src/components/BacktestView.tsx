@@ -71,7 +71,7 @@ export function BacktestView({ state, onState, onNotify }: BacktestViewProps) {
     setBusy(true);
     try {
       const cap = Math.max(100, Number(initialCapital) || 10000);
-      const lev = Math.max(1.1, Math.min(state.config.risk.experimentalX250Enabled ? 250 : 50, Number(defaultLeverage) || 3));
+      const lev = Math.max(1.1, Math.min(5, Number(defaultLeverage) || 2));
       const conf = Math.max(30, Math.min(95, Number(minConfidence) || 65));
       const res = await api.runBacktest({
         assets,
@@ -208,7 +208,7 @@ export function BacktestView({ state, onState, onNotify }: BacktestViewProps) {
             <input
               type="number"
               min={1.1}
-              max={state.config.risk.experimentalX250Enabled ? 250 : 50}
+              max={5}
               step={0.5}
               value={defaultLeverage}
               onChange={(e) => setDefaultLeverage(e.target.value)}

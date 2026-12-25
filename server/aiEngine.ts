@@ -5,12 +5,14 @@ import {
   evaluateTradeRisk,
 } from './risk.ts';
 import { JUPITER_OPEN_CLOSE_FEE_BPS } from './jupiter.ts';
+import { SmartMoneyProvider } from './smartMoney.ts';
 import {
   AIDecision,
   AutopilotConfig,
   CapitalState,
   DecisionAction,
   MarketSnapshot,
+  MAX_LEVERAGE,
   Position,
 } from './types.ts';
 
@@ -195,8 +197,9 @@ export async function generateHybridDecision(params: {
   openPositions: Position[];
   seenIdempotencyKeys: Set<string>;
   forceGemini?: boolean;
+  smartMoney?: SmartMoneyProvider;
 }): Promise<AIDecision> {
-  const { market, config, capital, openPositions, seenIdempotencyKeys, forceGemini } = params;
+  const { market, config, capital, openPositions, seenIdempotencyKeys, forceGemini, smartMoney } = params;
   const openPos = openPositions.find(
     (p) => p.asset === market.asset && p.status !== 'CLOSED'
   );
@@ -373,6 +376,25 @@ export async function generateHybridDecision(params: {
       ? calculateLiquidationPrice(market.price, recommendedLeverage, action)
       : null);
 
+  // Optional Smart Money confirmation gate (advisory when off; mandatory block when requireSmartMoneyConfirmation=true)
+  let smartMoneyConfirmed: boolean | null = null;
+  let smartMoneyNote: string | null = null;
+  const smReasons: string[] = [];
+  if ((action === 'LONG' || action === 'SHORT') && smartMoney) {
+    const check = smartMoney.evaluateConfirmation(market.asset, action);
+    smartMoneyConfirmed = check.confirmed;
+    smartMoneyNote = check.reason;
+    if (config.risk.requireSmartMoneyConfirmation && !check.confirmed) {
+      smReasons.push(`Smart Money confirmation required: ${check.reason}`);
+    }
+  } else if ((action === 'LONG' || action === 'SHORT') && config.risk.requireSmartMoneyConfirmation) {
+    smartMoneyConfirmed = false;
+    smartMoneyNote = 'Smart Money provider is NOT_CONFIGURED.';
+    smReasons.push('Smart Money confirmation required, but provider is NOT_CONFIGURED.');
+  }
+
+  const allRejectionReasons = [...riskEval.reasons, ...smReasons];
+
   return {
     id: `dec-${crypto.randomBytes(4).toString('hex')}`,
     asset: market.asset,
@@ -386,16 +408,22 @@ export async function generateHybridDecision(params: {
     entryConditions,
     stopLossPrice: riskEval.stopLossPrice ?? rawStopLoss,
     takeProfitPrice: riskEval.takeProfitPrice ?? rawTakeProfit,
-    recommendedLeverage: riskEval.effectiveLeverage || recommendedLeverage,
+    recommendedLeverage: Math.min(riskEval.effectiveLeverage || recommendedLeverage, MAX_LEVERAGE),
     expectedFeeUsd,
     expectedFeeBps,
     estimatedLiquidationPrice: estLiqPrice,
     maxPermittedPositionUsd: estSize,
     reason,
     riskApproved:
-      action === 'CLOSE' ? Boolean(openPos) : action === 'HOLD' ? false : riskEval.approved,
+      action === 'CLOSE'
+        ? Boolean(openPos)
+        : action === 'HOLD'
+        ? false
+        : allRejectionReasons.length === 0,
     riskRejectionReasons:
-      action === 'CLOSE' || action === 'HOLD' ? [] : riskEval.reasons,
+      action === 'CLOSE' || action === 'HOLD' ? [] : allRejectionReasons,
     deterministicScore: det.score,
+    smartMoneyConfirmed,
+    smartMoneyNote,
   };
 }

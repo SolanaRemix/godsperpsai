@@ -12,12 +12,14 @@ import {
   evaluateTradeRisk,
 } from './risk.ts';
 import { AlertWebhookService } from './alerts.ts';
+import { SmartMoneyProvider } from './smartMoney.ts';
 import { DurableStore, getTodayUtcKey } from './store.ts';
 import {
   AIDecision,
   AssetSymbol,
   LifecycleState,
   MarketSnapshot,
+  MAX_LEVERAGE,
   Position,
   TradeSide,
 } from './types.ts';
@@ -29,6 +31,7 @@ export class AutopilotWorker {
   private market: LiveMarketFeed;
   private jupiter: JupiterPerpsAdapter;
   private alerts?: AlertWebhookService;
+  private smartMoney?: SmartMoneyProvider;
   private timer: NodeJS.Timeout | null = null;
   private tickInFlight = false;
   private subscribers = new Set<Subscriber>();
@@ -39,13 +42,15 @@ export class AutopilotWorker {
     market: LiveMarketFeed,
     jupiter: JupiterPerpsAdapter,
     intervalMs = Number(process.env.WORKER_TICK_INTERVAL_MS || 20_000),
-    alerts?: AlertWebhookService
+    alerts?: AlertWebhookService,
+    smartMoney?: SmartMoneyProvider
   ) {
     this.store = store;
     this.market = market;
     this.jupiter = jupiter;
     this.intervalMs = Math.max(5_000, intervalMs);
     this.alerts = alerts;
+    this.smartMoney = smartMoney;
   }
 
   subscribe(fn: Subscriber): () => void {
@@ -248,6 +253,34 @@ export class AutopilotWorker {
       this.store.appendAudit({
         category: 'TRADE_REJECTED',
         severity: 'BLOCKED',
+        asset: params.asset,
+        message: msg,
+      });
+      return { ok: false, reasons: [msg] };
+    }
+
+    // Universal GODS V1.0 leverage gate BEFORE risk sizing or quoting
+    if (
+      params.requestedLeverage !== undefined &&
+      (!Number.isFinite(params.requestedLeverage) || params.requestedLeverage > MAX_LEVERAGE || params.requestedLeverage < 1)
+    ) {
+      const msg = `Blocked leverage ${params.requestedLeverage}x: universal GODS maximum leverage is ${MAX_LEVERAGE}x (X250 disabled).`;
+      this.store.appendAudit({
+        category: 'TRADE_REJECTED',
+        severity: 'RISK',
+        asset: params.asset,
+        message: msg,
+      });
+      return { ok: false, reasons: [msg] };
+    }
+    if (
+      !Number.isFinite(params.decision.recommendedLeverage) ||
+      params.decision.recommendedLeverage > MAX_LEVERAGE
+    ) {
+      const msg = `Blocked decision leverage ${params.decision.recommendedLeverage}x: universal GODS maximum leverage is ${MAX_LEVERAGE}x (X250 disabled).`;
+      this.store.appendAudit({
+        category: 'TRADE_REJECTED',
+        severity: 'RISK',
         asset: params.asset,
         message: msg,
       });
@@ -826,6 +859,7 @@ export class AutopilotWorker {
       openPositions: state.positions,
       seenIdempotencyKeys: new Set(state.idempotencyKeys),
       forceGemini,
+      smartMoney: this.smartMoney,
     });
 
     this.store.mutate((s) => {
@@ -888,6 +922,18 @@ export class AutopilotWorker {
             (decision.action === 'LONG' || decision.action === 'SHORT') &&
             decision.riskApproved
           ) {
+            if (currentState.config.risk.requireSmartMoneyConfirmation) {
+              const smCheck = this.smartMoney?.evaluateConfirmation(asset, decision.action);
+              if (!smCheck?.confirmed) {
+                this.store.appendAudit({
+                  category: 'TRADE_REJECTED',
+                  severity: 'WARN',
+                  asset,
+                  message: `Automated ${decision.action} ${asset} blocked by Smart Money gate: ${smCheck?.reason ?? 'NOT_CONFIGURED'}.`,
+                });
+                continue;
+              }
+            }
             await this.openPaperPosition({
               asset,
               side: decision.action,

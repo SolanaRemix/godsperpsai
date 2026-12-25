@@ -40,7 +40,13 @@ import {
   validateTransactionProgramAllowlist,
   verifyWalletIdentity,
 } from '../server/signer.ts';
-import { JupiterSmartMoneyProvider } from '../server/smartMoney.ts';
+import { generateHybridDecision } from '../server/aiEngine.ts';
+import {
+  evaluateWalletHistory,
+  isClosedPositionRecord,
+  JupiterSmartMoneyProvider,
+  RawJupiterPositionRecord,
+} from '../server/smartMoney.ts';
 import {
   createDefaultState,
   DurableStore,
@@ -49,8 +55,10 @@ import {
 } from '../server/store.ts';
 import {
   Candle,
+  JUPITER_CUSTODY_INFO,
   JUPITER_PERPS_PROGRAM_ID,
   MarketSnapshot,
+  MAX_LEVERAGE,
 } from '../server/types.ts';
 import { AutopilotWorker } from '../server/worker.ts';
 
@@ -79,8 +87,9 @@ function makeCandles(count = 220, startPrice = 150, trend = 0.2): Candle[] {
 
 function makeFreshMarket(price = 180, overrides: Partial<MarketSnapshot> = {}): MarketSnapshot {
   const candles = makeCandles(220, price - 20, 0.09);
+  const asset = overrides.asset ?? 'SOL';
   return {
-    asset: 'SOL',
+    asset,
     price,
     change24hPct: 2.1,
     high24h: price * 1.03,
@@ -88,7 +97,7 @@ function makeFreshMarket(price = 180, overrides: Partial<MarketSnapshot> = {}): 
     volume24hUsd: 250_000_000,
     source: 'Test Feed',
     fundingRateHourlyBps: 0.4,
-    borrowRateHourlyBps: 0.7,
+    borrowRateHourlyBps: 0.4,
     liquidityTier: 'DEEP',
     estimatedSlippageBps: 8,
     timestamp: Date.now(),
@@ -96,6 +105,21 @@ function makeFreshMarket(price = 180, overrides: Partial<MarketSnapshot> = {}): 
     error: null,
     indicators: computeIndicators(candles),
     candles,
+    rateSource: 'JUPITER_POOL_INFO',
+    slippageVerified: true,
+    poolInfo: {
+      mint: JUPITER_CUSTODY_INFO[asset].mint,
+      longAvailableLiquidityUsd: 2_500_000,
+      shortAvailableLiquidityUsd: 2_500_000,
+      longBorrowRatePercentPerHour: 0.004,
+      shortBorrowRatePercentPerHour: 0.003,
+      longUtilizationPercent: 42,
+      shortUtilizationPercent: 28,
+      openFeePercent: 0.06,
+      maxRequestExecutionSec: 45,
+      maxPriceImpactFeePercent: 0.94,
+      fetchedAt: Date.now(),
+    },
     ...overrides,
   };
 }
@@ -153,7 +177,7 @@ describe('GODS PERPS AI — Deterministic Risk Engine', () => {
       requestedLeverage: 250,
     });
     assert.equal(resBlocked.approved, false);
-    assert.ok(resBlocked.reasons.some((r) => r.includes('hard maximum leverage is 5x')));
+    assert.ok(resBlocked.reasons.some((r) => r.includes('universal GODS maximum leverage is 5x')));
 
     // Even if someone forces experimentalX250Enabled = true and maxLeverageCap = 250, V1.0 hard ceiling blocks >5x
     state.config.risk.experimentalX250Enabled = true;
@@ -175,7 +199,7 @@ describe('GODS PERPS AI — Deterministic Risk Engine', () => {
       requestedLeverage: 200,
     });
     assert.equal(stillBlocked.approved, false);
-    assert.ok(stillBlocked.reasons.some((r) => r.includes('hard maximum leverage is 5x')));
+    assert.ok(stillBlocked.reasons.some((r) => r.includes('universal GODS maximum leverage is 5x')));
 
     // Valid 5x trade within 0.25% stop-loss risk budget and >=15% liquidation distance passes
     state.config.risk.experimentalX250Enabled = false;
@@ -198,7 +222,9 @@ describe('GODS PERPS AI — Deterministic Risk Engine', () => {
     assert.equal(resAllowed.approved, true, resAllowed.reasons.join('; '));
     assert.equal(resAllowed.effectiveLeverage, 5);
     assert.ok((resAllowed.liquidationDistancePct ?? 0) >= 15);
-    assert.equal(resAllowed.costSource, 'BASELINE_ESTIMATE');
+    assert.equal(resAllowed.costSource, 'LIVE_JUPITER_POOL');
+    assert.equal(resAllowed.protocolMaxLeverageForSize, 250);
+    assert.ok((resAllowed.netRewardToRisk ?? 0) > 0);
   });
 
   it('enforces V1.0 stop-loss-risk-first defaults and aggregate open-risk cap (0.50%)', () => {
@@ -1296,3 +1322,296 @@ describe('GODS PERPS AI — V1.0 Tx Instruction Decoding, Smart Money Honesty & 
     assert.ok(gitignore.includes('backups/'));
   });
 });
+
+describe('GODS PERPS AI — Post-Push Audit Regression Suite', () => {
+  it('rejects 6x, 10x, 50x, and 250x across risk engine, quote builder, and worker openPaperPosition', async () => {
+    const state = createDefaultState();
+    const market = makeFreshMarket(180);
+    const jup = new JupiterPerpsAdapter('');
+    const feed = new LiveMarketFeed();
+    (feed as unknown as { snapshots: Map<string, MarketSnapshot> }).snapshots.set('SOL', market);
+    const store = new DurableStore('', false);
+    const worker = new AutopilotWorker(store, feed, jup);
+
+    assert.equal(MAX_LEVERAGE, 5);
+
+    for (const badLev of [6, 10, 50, 250]) {
+      // 1. Risk engine rejects requested leverage > 5x
+      const r = evaluateTradeRisk({
+        decision: {
+          asset: 'SOL',
+          action: 'LONG',
+          confidence: 88,
+          recommendedLeverage: 2,
+          stopLossPrice: 176.4,
+          takeProfitPrice: 188,
+        },
+        market,
+        config: state.config,
+        capital: state.capital,
+        openPositions: [],
+        requestedLeverage: badLev,
+      });
+      assert.equal(r.approved, false, `Expected risk engine to block ${badLev}x`);
+      assert.ok(r.reasons.some((msg) => msg.includes('maximum leverage is 5x')));
+
+      // 2. Quote builder rejects leverage > 5x
+      await assert.rejects(
+        () => jup.buildQuote({ market, side: 'LONG', collateralUsd: 250, leverage: badLev }),
+        /universal GODS safety ceiling/i
+      );
+
+      // 3. Worker openPaperPosition rejects leverage > 5x BEFORE quoting
+      const w = await worker.openPaperPosition({
+        asset: 'SOL',
+        side: 'LONG',
+        decision: {
+          id: `d-bad-${badLev}`,
+          asset: 'SOL',
+          timestamp: Date.now(),
+          action: 'LONG',
+          confidence: 90,
+          engineSource: 'DETERMINISTIC_ONLY',
+          aiModel: null,
+          aiError: null,
+          entryPrice: 180,
+          entryConditions: 'test',
+          stopLossPrice: 176.4,
+          takeProfitPrice: 188,
+          recommendedLeverage: badLev,
+          expectedFeeUsd: 1,
+          expectedFeeBps: 20,
+          estimatedLiquidationPrice: 170,
+          maxPermittedPositionUsd: 1000,
+          reason: 'bad leverage test',
+          riskApproved: true,
+          riskRejectionReasons: [],
+          deterministicScore: 80,
+        },
+        requestedLeverage: badLev,
+      });
+      assert.equal(w.ok, false, `Expected worker to block ${badLev}x`);
+    }
+
+    // Valid quote at 5x still reports actual Jupiter protocol tier cap separately
+    const okQuote = await jup.buildQuote({ market, side: 'LONG', collateralUsd: 250, leverage: 5 });
+    assert.equal(okQuote.leverage, 5);
+    assert.equal(okQuote.godsMaxLeverage, 5);
+    assert.equal(okQuote.maxAllowedLeverageForSize, 250);
+  });
+
+  it('blocks new entries when live pool fee, borrow rate, slippage, maintenance margin, or net R:R is invalid', async () => {
+    const state = createDefaultState();
+    const baseMarket = makeFreshMarket(180);
+
+    // Missing live pool fee
+    const noFeeMarket = makeFreshMarket(180, { poolInfo: null, rateSource: 'BASELINE_ESTIMATE', slippageVerified: false });
+    const noFeeRes = evaluateTradeRisk({
+      decision: { asset: 'SOL', action: 'LONG', confidence: 88, recommendedLeverage: 2, stopLossPrice: 176.4, takeProfitPrice: 188 },
+      market: noFeeMarket,
+      config: state.config,
+      capital: state.capital,
+      openPositions: [],
+    });
+    assert.equal(noFeeRes.approved, false);
+    assert.ok(noFeeRes.reasons.some((r) => r.includes('pool fee unavailable')));
+    assert.ok(noFeeRes.reasons.some((r) => r.includes('borrow rate unavailable')));
+    assert.ok(noFeeRes.reasons.some((r) => r.includes('Slippage cannot be verified')));
+
+    // Missing live borrow rate on poolInfo
+    const noBorrowMarket = makeFreshMarket(180, {
+      poolInfo: {
+        ...baseMarket.poolInfo!,
+        longBorrowRatePercentPerHour: Number.NaN,
+      },
+    });
+    const noBorrowRes = evaluateTradeRisk({
+      decision: { asset: 'SOL', action: 'LONG', confidence: 88, recommendedLeverage: 2, stopLossPrice: 176.4, takeProfitPrice: 188 },
+      market: noBorrowMarket,
+      config: state.config,
+      capital: state.capital,
+      openPositions: [],
+    });
+    assert.equal(noBorrowRes.approved, false);
+    assert.ok(noBorrowRes.reasons.some((r) => r.includes('borrow rate unavailable')));
+
+    // Quote builder also refuses missing live fee/borrow/slippage
+    const jup = new JupiterPerpsAdapter('');
+    await assert.rejects(() => jup.buildQuote({ market: noFeeMarket, side: 'LONG', collateralUsd: 250, leverage: 2 }));
+    await assert.rejects(() => jup.buildQuote({ market: noBorrowMarket, side: 'LONG', collateralUsd: 250, leverage: 2 }));
+
+    // Missing maintenance margin blocks liquidation establishment
+    const badMmrConfig = structuredClone(state.config);
+    badMmrConfig.risk.maintenanceMarginRatio = 0;
+    const noMmrRes = evaluateTradeRisk({
+      decision: { asset: 'SOL', action: 'LONG', confidence: 88, recommendedLeverage: 2, stopLossPrice: 176.4, takeProfitPrice: 188 },
+      market: baseMarket,
+      config: badMmrConfig,
+      capital: state.capital,
+      openPositions: [],
+    });
+    assert.equal(noMmrRes.approved, false);
+    assert.ok(noMmrRes.reasons.some((r) => r.includes('maintenance margin')));
+    assert.ok(noMmrRes.reasons.some((r) => r.includes('Liquidation distance cannot be established')));
+
+    // Negative net reward-to-risk after round-trip costs is blocked
+    const negRrRes = evaluateTradeRisk({
+      decision: { asset: 'SOL', action: 'LONG', confidence: 88, recommendedLeverage: 2, stopLossPrice: 176.4, takeProfitPrice: 180.05 },
+      market: baseMarket,
+      config: state.config,
+      capital: state.capital,
+      openPositions: [],
+    });
+    assert.equal(negRrRes.approved, false);
+    assert.ok(negRrRes.reasons.some((r) => r.includes('Net reward-to-risk')));
+  });
+
+  it('enforces Smart Money closed-position verification, eligibility, pagination, dedup, stale rejection, refresh failure, and decision gate', async () => {
+    const nowMs = Date.now();
+    const wGood = (await Keypair.generate()).publicKey.toBase58();
+    const wLowTrades = (await Keypair.generate()).publicKey.toBase58();
+
+    // Closed vs open identification
+    assert.equal(isClosedPositionRecord({ status: 'open', pnlAfterFeesUsd: 999 }), false);
+    assert.equal(isClosedPositionRecord({ closed: false, pnlAfterFeesUsd: 999 }), false);
+    assert.equal(isClosedPositionRecord({ closed: true, pnlAfterFeesUsd: 50 }), true);
+    assert.equal(isClosedPositionRecord({ status: 'closed', pnlAfterFeesUsd: -10 }), true);
+
+    // Build 55 winning/small-loss closed trades + 2 open positions (must be ignored)
+    const buildHistory = (count: number, winAmt: number, lossAmt: number): RawJupiterPositionRecord[] => {
+      const list: RawJupiterPositionRecord[] = [];
+      for (let i = 0; i < count; i++) {
+        list.push({
+          asset: 'SOL',
+          side: 'long',
+          closed: true,
+          closeTime: nowMs - (count - i) * 3_600_000,
+          pnlAfterFeesUsd: i % 5 === 0 ? -lossAmt : winAmt,
+        });
+      }
+      // Open positions must NOT inflate realized PnL or trade count
+      list.push({ asset: 'SOL', side: 'short', status: 'open', pnlAfterFeesUsd: 50_000 });
+      return list;
+    };
+
+    const goodMetrics = evaluateWalletHistory({
+      positions: buildHistory(55, 40, 10),
+      historicalTxCount: 80,
+      nowMs,
+    });
+    assert.equal(goodMetrics.eligible, true, goodMetrics.rejectionReasons.join('; '));
+    assert.equal(goodMetrics.closedPositionsVerified, 55);
+    assert.equal(goodMetrics.openPositionsIgnored, 1);
+    assert.ok((goodMetrics.realizedPnlUsd ?? 0) > 0);
+    assert.ok((goodMetrics.maxDrawdownPct ?? 100) < 20);
+
+    // High drawdown wallet rejected (+2500 peak -> -1500 drawdown = 60% >= 20%, net +2500 over 55 closed trades)
+    const badDdPositions: RawJupiterPositionRecord[] = [
+      ...Array.from({ length: 25 }, (_, i) => ({
+        asset: 'SOL' as const,
+        side: 'long' as const,
+        closed: true,
+        closeTime: nowMs - (55 - i) * 3_600_000,
+        pnlAfterFeesUsd: 100,
+      })),
+      ...Array.from({ length: 15 }, (_, i) => ({
+        asset: 'SOL' as const,
+        side: 'long' as const,
+        closed: true,
+        closeTime: nowMs - (30 - i) * 3_600_000,
+        pnlAfterFeesUsd: -100,
+      })),
+      ...Array.from({ length: 15 }, (_, i) => ({
+        asset: 'SOL' as const,
+        side: 'long' as const,
+        closed: true,
+        closeTime: nowMs - (15 - i) * 3_600_000,
+        pnlAfterFeesUsd: 100,
+      })),
+    ];
+    const badDd = evaluateWalletHistory({
+      positions: badDdPositions,
+      historicalTxCount: 80,
+      nowMs,
+    });
+    assert.equal(badDd.eligible, false);
+    assert.ok(badDd.rejectionReasons.some((r) => r.includes('drawdown')));
+
+    // Insufficient history wallet rejected
+    const shortHist = evaluateWalletHistory({
+      positions: buildHistory(20, 50, 5),
+      historicalTxCount: 25,
+      nowMs,
+    });
+    assert.equal(shortHist.eligible, false);
+    assert.ok(shortHist.rejectionReasons.some((r) => r.includes('Insufficient')));
+
+    // Full provider: deduplication, signature pagination, active confirmation, stale rejection
+    let clock = nowMs;
+    let pageCalls = 0;
+    const provider = new JupiterSmartMoneyProvider({
+      walletsEnv: `${wGood}:Alpha,${wGood}:AlphaDuplicate,${wLowTrades}:Rookie`,
+      staleAfterMs: 60_000,
+      maxSigPages: 3,
+      now: () => clock,
+      fetchSignaturesPage: async (_addr, before) => {
+        pageCalls += 1;
+        if (!before) {
+          return Array.from({ length: 50 }, (_, i) => ({ signature: `sig-p1-${i}` }));
+        }
+        return Array.from({ length: 20 }, (_, i) => ({ signature: `sig-p2-${i}` }));
+      },
+      fetchPositions: async (addr) => {
+        if (addr === wGood) return buildHistory(55, 40, 10);
+        return buildHistory(12, 20, 5);
+      },
+    });
+
+    const active = await provider.refresh();
+    assert.equal(active.status, 'ACTIVE');
+    assert.equal(active.deduplicatedCount, 1);
+    assert.equal(active.trackedWalletsCount, 2);
+    assert.equal(active.eligibleWalletsCount, 1);
+    assert.equal(active.rejectedWalletsCount, 1);
+    assert.ok(pageCalls >= 4, 'Expected paginated signature fetches across wallets');
+    assert.equal(provider.evaluateConfirmation('SOL', 'LONG').confirmed, true);
+    assert.equal(provider.evaluateConfirmation('SOL', 'SHORT').confirmed, false);
+
+    // Advance past stale window -> rejected cleanly
+    clock += 120_000;
+    const staleStatus = provider.getStatus();
+    assert.equal(staleStatus.status, 'DEGRADED');
+    assert.equal(provider.evaluateConfirmation('SOL', 'LONG').confirmed, false);
+
+    // Refresh failure reports DEGRADED honestly
+    const failProvider = new JupiterSmartMoneyProvider({
+      walletsEnv: `${wGood}:Alpha`,
+      fetchSignaturesPage: async () => {
+        throw new Error('RPC rate limited');
+      },
+      fetchPositions: async () => [],
+    });
+    const failed = await failProvider.refresh();
+    assert.equal(failed.status, 'DEGRADED');
+    assert.equal(failed.providerHealthy, false);
+    assert.ok(failed.lastError?.includes('RPC rate limited'));
+
+    // Decision engine blocks automated entry when requireSmartMoneyConfirmation=true and provider is unverified
+    const state = createDefaultState();
+    state.config.risk.requireSmartMoneyConfirmation = true;
+    state.config.useGeminiAnalysis = false;
+    const blockedDecision = await generateHybridDecision({
+      market: makeFreshMarket(180),
+      config: state.config,
+      capital: state.capital,
+      openPositions: [],
+      seenIdempotencyKeys: new Set(),
+      smartMoney: failProvider,
+    });
+    if (blockedDecision.action === 'LONG' || blockedDecision.action === 'SHORT') {
+      assert.equal(blockedDecision.riskApproved, false);
+      assert.ok(blockedDecision.riskRejectionReasons.some((r) => r.includes('Smart Money confirmation required')));
+    }
+  });
+});
+

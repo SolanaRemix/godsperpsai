@@ -7,6 +7,13 @@ on:
         description: "Release version tag (e.g. v1.0.0-rc.1)"
         required: true
         type: string
+      release_type:
+        description: "Release certification scope (PAPER only in V1.0)"
+        required: true
+        type: choice
+        options:
+          - PAPER_CERTIFICATION
+        default: PAPER_CERTIFICATION
       confirm_mainnet_locked:
         description: "Confirm MAINNET_EXECUTION_LOCK remains true"
         required: true
@@ -24,10 +31,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Enforce Mainnet Lock Safety Gate
-        if: ${{ inputs.confirm_mainnet_locked != true }}
+      - name: Enforce Mainnet Lock & PAPER-Only Certification Gate
+        if: ${{ inputs.confirm_mainnet_locked != true || inputs.release_type != 'PAPER_CERTIFICATION' }}
         run: |
-          echo "ERROR: Automated release workflow cannot unlock Mainnet."
+          echo "ERROR: Automated release workflow certifies PAPER releases only and cannot unlock Mainnet."
           exit 1
 
       - name: Setup Node.js 22
@@ -57,7 +64,9 @@ jobs:
 
       - name: Emit release audit summary
         run: |
-          echo "### Release Gate Check Passed for ${{ inputs.release_tag }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "### PAPER Release Certification Passed for ${{ inputs.release_tag }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Release scope: \`${{ inputs.release_type }}\` (NOT live Mainnet trading authorization)" >> "$GITHUB_STEP_SUMMARY"
           echo "- Lockfile verified via \`bun install --frozen-lockfile\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- \`MAINNET_EXECUTION_LOCK\` remains \`true\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Real-money Mainnet execution requires independent audit + explicit owner approval." >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`MAX_LEVERAGE\` enforced at \`5x\` (X250 disabled)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Real-money Mainnet execution requires independent audit, KMS/HSM review, all 12 gates, and explicit owner approval." >> "$GITHUB_STEP_SUMMARY"

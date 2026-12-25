@@ -5,6 +5,7 @@ import {
   CapitalState,
   JUPITER_CUSTODY_INFO,
   MarketSnapshot,
+  MAX_LEVERAGE,
   Position,
   RiskEvaluationResult,
   TradeSide,
@@ -74,6 +75,15 @@ export interface RiskCheckInput {
   requestedCollateralUsd?: number;
   requestedLeverage?: number;
   now?: number;
+  /**
+   * Strictly for historical backtesting simulation (never pass on live/paper execution paths).
+   * Reports costSource as 'BASELINE_ESTIMATE' while keeping all leverage/drawdown/MMR/R:R checks active.
+   */
+  historicalBacktestCosts?: {
+    openFeeBps: number;
+    borrowBpsPerHr: number;
+    slippageBps: number;
+  };
 }
 
 /**
@@ -92,6 +102,7 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     requestedCollateralUsd,
     requestedLeverage,
     now = Date.now(),
+    historicalBacktestCosts,
   } = input;
   const reasons: string[] = [];
   const risk = config.risk;
@@ -263,17 +274,26 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     }
   }
 
-  // 10. Dynamic leverage engine — V1.0 hard ceiling 5x, X250 strictly disabled
+  // 10. Dynamic leverage engine — Universal GODS V1.0 hard ceiling 5x, X250 strictly disabled
+  // (Actual Jupiter protocol size-tier caps are reported separately as protocolMaxLeverageForSize.)
   const desiredLev = requestedLeverage ?? decision.recommendedLeverage ?? risk.defaultLeverage;
-  if (risk.experimentalX250Enabled || desiredLev > 5) {
-    if (desiredLev > 5) {
-      reasons.push(
-        `Requested leverage ${desiredLev}x blocked: V1.0 hard maximum leverage is 5x (X250 disabled).`
-      );
-    }
+  if (risk.experimentalX250Enabled) {
+    reasons.push(
+      'Experimental X250 is permanently disabled in V1.0 (universal hard max is 5x).'
+    );
   }
-  const effectiveUserCap = Math.min(risk.maxLeverageCap, 5);
-  let effectiveLeverage = Math.max(1.1, Math.min(desiredLev, effectiveUserCap));
+  if (requestedLeverage !== undefined && (!Number.isFinite(requestedLeverage) || requestedLeverage > MAX_LEVERAGE || requestedLeverage < 1)) {
+    reasons.push(
+      `Requested leverage ${requestedLeverage}x blocked: universal GODS maximum leverage is ${MAX_LEVERAGE}x (X250 disabled).`
+    );
+  }
+  if (!Number.isFinite(decision.recommendedLeverage) || decision.recommendedLeverage > MAX_LEVERAGE) {
+    reasons.push(
+      `Decision recommended leverage ${decision.recommendedLeverage}x blocked: universal GODS maximum leverage is ${MAX_LEVERAGE}x (X250 disabled).`
+    );
+  }
+  const effectiveUserCap = Math.min(risk.maxLeverageCap, MAX_LEVERAGE);
+  let effectiveLeverage = Math.max(1.1, Math.min(Number.isFinite(desiredLev) ? desiredLev : MAX_LEVERAGE, effectiveUserCap));
 
   // Volatility-aware automatic step-down
   if (market?.indicators.volatilityRegime === 'EXTREME') {
@@ -283,23 +303,81 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
   }
   effectiveLeverage = Number(effectiveLeverage.toFixed(1));
 
-  // 11. Compute round-trip costs from live Jupiter pool-info when available (never mislabel estimates as live)
-  const hasLivePoolInfo = Boolean(market?.poolInfo);
-  const costSource: 'LIVE_JUPITER_POOL' | 'BASELINE_ESTIMATE' = hasLivePoolInfo
-    ? 'LIVE_JUPITER_POOL'
-    : 'BASELINE_ESTIMATE';
-  const openFeeBps = market?.poolInfo
-    ? market.poolInfo.openFeePercent * 100
-    : 6;
-  const borrowBpsPerHr = market?.poolInfo
-    ? (side === 'LONG'
-        ? market.poolInfo.longBorrowRatePercentPerHour
-        : market.poolInfo.shortBorrowRatePercentPerHour) * 100
-    : (market?.borrowRateHourlyBps ?? 0.7);
-  const slippageBps = market?.estimatedSlippageBps ?? risk.maxSlippageBps;
+  // 11. Strict verified live execution costs (NEVER substitute baseline estimates for live costs)
+  const poolInfo = market?.poolInfo ?? null;
+  const usingBacktestModel = Boolean(historicalBacktestCosts);
+  const openFeePct = poolInfo?.openFeePercent;
+  const hasVerifiedFee =
+    usingBacktestModel ||
+    (typeof openFeePct === 'number' && Number.isFinite(openFeePct) && openFeePct >= 0);
+  if (!hasVerifiedFee) {
+    reasons.push(
+      `Live Jupiter pool fee unavailable for ${decision.asset}. Refusing to substitute baseline estimates.`
+    );
+  }
+
+  const rawBorrowPct = poolInfo
+    ? side === 'LONG'
+      ? poolInfo.longBorrowRatePercentPerHour
+      : poolInfo.shortBorrowRatePercentPerHour
+    : undefined;
+  const hasVerifiedBorrow =
+    usingBacktestModel ||
+    (typeof rawBorrowPct === 'number' && Number.isFinite(rawBorrowPct) && rawBorrowPct >= 0);
+  if (!hasVerifiedBorrow) {
+    reasons.push(
+      `Live Jupiter ${side} borrow rate unavailable for ${decision.asset}. Refusing to substitute baseline estimates.`
+    );
+  }
+
+  const rawSlippageBps = market?.estimatedSlippageBps;
+  const hasVerifiedSlippage =
+    usingBacktestModel ||
+    (typeof rawSlippageBps === 'number' &&
+      Number.isFinite(rawSlippageBps) &&
+      rawSlippageBps >= 0 &&
+      market?.slippageVerified !== false &&
+      market?.rateSource !== 'BASELINE_ESTIMATE');
+  if (!hasVerifiedSlippage) {
+    reasons.push(
+      `Slippage cannot be verified for ${decision.asset}. Blocking entry until live pool telemetry recovers.`
+    );
+  }
+
+  const hasVerifiedMmr =
+    typeof risk.maintenanceMarginRatio === 'number' &&
+    Number.isFinite(risk.maintenanceMarginRatio) &&
+    risk.maintenanceMarginRatio > 0;
+  if (!hasVerifiedMmr) {
+    reasons.push(
+      'Position-specific maintenance margin ratio is unavailable or invalid. Blocking entry.'
+    );
+  }
+
+  const costSource: 'LIVE_JUPITER_POOL' | 'BASELINE_ESTIMATE' =
+    !usingBacktestModel && hasVerifiedFee && hasVerifiedBorrow && hasVerifiedSlippage
+      ? 'LIVE_JUPITER_POOL'
+      : 'BASELINE_ESTIMATE';
+
+  const openFeeBps = usingBacktestModel
+    ? historicalBacktestCosts!.openFeeBps
+    : hasVerifiedFee
+    ? openFeePct! * 100
+    : 0;
+  const borrowBpsPerHr = usingBacktestModel
+    ? historicalBacktestCosts!.borrowBpsPerHr
+    : hasVerifiedBorrow
+    ? rawBorrowPct! * 100
+    : 0;
+  const slippageBps = usingBacktestModel
+    ? historicalBacktestCosts!.slippageBps
+    : hasVerifiedSlippage
+    ? rawSlippageBps!
+    : 0;
   // Reserve 4 hours of borrow cost + round-trip open/close fee + slippage
   const roundTripCostBps = openFeeBps * 2 + slippageBps + borrowBpsPerHr * 4;
   const roundTripCostFraction = roundTripCostBps / 10_000;
+  const roundTripCostPct = roundTripCostBps / 100;
 
   // 12. Stop-loss-risk-first position sizing (strictly from verified realized equity)
   const realizedCapital = computeVerifiedRealizedEquityUsd(capital);
@@ -341,6 +419,21 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     price > 0 && stopLossPrice !== null
       ? (Math.abs(price - stopLossPrice) / price) * 100
       : risk.defaultStopLossPct;
+  const rewardDistancePct =
+    price > 0 && takeProfitPrice !== null
+      ? (Math.abs(takeProfitPrice - price) / price) * 100
+      : 0;
+  const netRewardPct = rewardDistancePct - roundTripCostPct;
+  const netRiskPct = stopDistancePct + roundTripCostPct;
+  const netRewardToRisk =
+    netRiskPct > 0 ? Number((netRewardPct / netRiskPct).toFixed(3)) : null;
+
+  if (price > 0 && (netRewardToRisk === null || netRewardToRisk <= 0)) {
+    reasons.push(
+      `Net reward-to-risk after all estimated fees/slippage/borrow costs is non-positive (${netRewardPct.toFixed(3)}% reward vs ${netRiskPct.toFixed(3)}% risk).`
+    );
+  }
+
   const effectiveRiskPerDollar = Math.max(
     0.002,
     stopDistancePct / 100 + roundTripCostFraction
@@ -359,9 +452,14 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
       : maxCollateralCap * effectiveLeverage;
 
   const rawNotionalUsd = Math.min(riskSizedNotionalUsd, requestedNotionalCap);
-  const protocolTierMax = getMaxLeverageForSize(decision.asset, Math.max(1, rawNotionalUsd));
-  if (effectiveLeverage > protocolTierMax) {
-    effectiveLeverage = Number(protocolTierMax.toFixed(1));
+  const protocolMaxLeverageForSize = getMaxLeverageForSize(
+    decision.asset,
+    Math.max(1, rawNotionalUsd)
+  );
+  // Apply universal GODS ceiling separately from Jupiter protocol tier
+  const appliedLeverageCap = Math.min(protocolMaxLeverageForSize, MAX_LEVERAGE);
+  if (effectiveLeverage > appliedLeverageCap) {
+    effectiveLeverage = Number(appliedLeverageCap.toFixed(1));
   }
 
   const positionSizeUsd = Number(Math.max(0, rawNotionalUsd).toFixed(2));
@@ -401,16 +499,22 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     );
   }
 
-  // 13. Liquidation distance check using explicit maintenance margin ratio
+  // 13. Liquidation distance check using explicit verified maintenance margin ratio
   const liquidationPrice =
-    price > 0 ? calculateLiquidationPrice(price, effectiveLeverage, side, mmr) : null;
+    price > 0 && hasVerifiedMmr
+      ? calculateLiquidationPrice(price, effectiveLeverage, side, risk.maintenanceMarginRatio!)
+      : null;
   const liquidationDistancePct =
-    price > 0 && liquidationPrice !== null
+    price > 0 && liquidationPrice !== null && Number.isFinite(liquidationPrice)
       ? calculateLiquidationDistancePct(price, liquidationPrice, side)
       : null;
 
   const minLiqReq = Math.max(risk.minLiquidationDistancePct, 15);
-  if (liquidationDistancePct !== null && liquidationDistancePct < minLiqReq) {
+  if (liquidationDistancePct === null || !Number.isFinite(liquidationDistancePct) || liquidationDistancePct <= 0) {
+    reasons.push(
+      'Liquidation distance cannot be established from verified maintenance margin and entry price.'
+    );
+  } else if (liquidationDistancePct < minLiqReq) {
     reasons.push(
       `Liquidation distance (${liquidationDistancePct.toFixed(2)}%) below V1.0 safety floor (${minLiqReq.toFixed(2)}%).`
     );
@@ -431,5 +535,7 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     stopDistancePct: Number(stopDistancePct.toFixed(3)),
     estimatedRoundTripCostUsd,
     costSource,
+    netRewardToRisk,
+    protocolMaxLeverageForSize,
   };
 }

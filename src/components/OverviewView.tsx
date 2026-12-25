@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import {
-  AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
   Lock,
@@ -28,7 +27,6 @@ export function OverviewView({
   onNotify,
 }: OverviewViewProps) {
   const [busy, setBusy] = useState(false);
-  const [x250ConfirmOpen, setX250ConfirmOpen] = useState(false);
 
   const { config, capital, markets, positions, decisions, worker } = state;
   const openPositions = positions.filter((p) => p.status !== 'CLOSED');
@@ -293,85 +291,24 @@ export function OverviewView({
                 disabled={busy}
                 onClick={() =>
                   updateConfig(
-                    { risk: { defaultLeverage: 3, maxLeverageCap: 10, experimentalX250Enabled: false } },
-                    'Reset to conservative leverage profile (3x default, 10x cap).'
+                    { risk: { defaultLeverage: 2, maxLeverageCap: 5, experimentalX250Enabled: false } },
+                    'Reset to V1.0 safety profile (2x default, 5x hard max).'
                   )
                 }
-                className={`min-h-[40px] flex-1 px-3 rounded-xl text-xs font-medium border cursor-pointer transition-colors whitespace-nowrap ${
-                  !config.risk.experimentalX250Enabled && config.risk.maxLeverageCap <= 10
-                    ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
-                    : 'bg-black/40 border-white/10 text-slate-300 hover:bg-white/5'
-                }`}
+                className="min-h-[40px] flex-1 px-3 rounded-xl text-xs font-medium border cursor-pointer transition-colors whitespace-nowrap bg-emerald-500/15 border-emerald-400/35 text-emerald-200 hover:bg-emerald-500/20"
               >
-                Conservative
+                2x / 5x Safety Profile
               </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  if (config.risk.experimentalX250Enabled) {
-                    updateConfig(
-                      {
-                        risk: {
-                          experimentalX250Enabled: false,
-                          maxLeverageCap: Math.min(config.risk.maxLeverageCap, 50),
-                          defaultLeverage: Math.min(config.risk.defaultLeverage, 5),
-                        },
-                      },
-                      'Experimental X250 disabled.'
-                    );
-                  } else {
-                    setX250ConfirmOpen(true);
-                  }
-                }}
-                className={`min-h-[40px] flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-xl text-xs font-medium border cursor-pointer transition-colors whitespace-nowrap ${
-                  config.risk.experimentalX250Enabled
-                    ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
-                    : 'bg-black/40 border-white/10 text-slate-300 hover:bg-white/5'
-                }`}
+              <div
+                className="min-h-[40px] flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-xl text-xs font-medium border bg-black/40 border-white/10 text-slate-400 whitespace-nowrap"
+                title="Universal GODS V1.0 hard ceiling: X250 is permanently disabled."
               >
-                <Zap className="w-3.5 h-3.5" />
-                {config.risk.experimentalX250Enabled ? 'X250 Enabled' : 'Enable X250'}
-              </button>
+                <Zap className="w-3.5 h-3.5 text-slate-500" />
+                X250 Disabled (Max 5x)
+              </div>
             </div>
           </div>
         </div>
-
-        {/* Inline X250 confirmation */}
-        {x250ConfirmOpen && (
-          <div className="mt-4 p-4 rounded-xl bg-amber-500/10 border border-amber-400/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 text-xs text-amber-100">
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <p>
-                <strong>Experimental X250 warning:</strong> A 0.4% adverse price move at 250x
-                leverage causes liquidation. Size-tier caps and tight stop-losses remain enforced.
-              </p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setX250ConfirmOpen(false)}
-                className="min-h-[38px] px-3 rounded-lg bg-white/10 text-xs text-slate-200 hover:bg-white/15 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={async () => {
-                  setX250ConfirmOpen(false);
-                  await updateConfig(
-                    { risk: { experimentalX250Enabled: true, maxLeverageCap: 250 } },
-                    'Experimental X250 cap enabled in Paper mode (default remains conservative).'
-                  );
-                }}
-                className="min-h-[38px] px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-slate-950 cursor-pointer"
-              >
-                Confirm Opt-In
-              </button>
-            </div>
-          </div>
-        )}
       </section>
 
       {/* 4-Column Capital KPI Strip */}
@@ -756,9 +693,9 @@ export function OverviewView({
             value={config.risk.maxLeverageCap}
             disabled={busy}
             min={1.1}
-            max={config.risk.experimentalX250Enabled ? 250 : 50}
-            step={1}
-            onCommit={(v) => updateConfig({ risk: { maxLeverageCap: v } }, `Max leverage cap set to ${v}x.`)}
+            max={5}
+            step={0.5}
+            onCommit={(v) => updateConfig({ risk: { maxLeverageCap: Math.min(5, v) } }, `Max leverage cap set to ${Math.min(5, v)}x.`)}
           />
           <RiskNumberField
             label="Min Confidence %"

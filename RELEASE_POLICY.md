@@ -10,7 +10,8 @@ Because this AI Studio workspace is standalone (no `.git` remote connected to `h
 4. **Do not allow bypassing the above settings** (enforce for administrators).
 5. **Block force pushes and branch deletions**.
 
-## Release Workflow Policy
-- `.github/workflows/release.yml` is strictly manual (`workflow_dispatch`) and refuses to run unless `confirm_mainnet_locked == true`.
-- Release tags (`v1.0.x`) certify **Paper Trading & Monitoring** until all 12 release gates in `ACCEPTANCE_EVIDENCE.md` are independently verified and the owner explicitly authorizes Mainnet.
+## Release Workflow Policy (PAPER vs Live Authorization)
+- `.github/workflows/release.yml` is strictly manual (`workflow_dispatch`) and refuses to run unless `release_type == 'PAPER_CERTIFICATION'` and `confirm_mainnet_locked == true`.
+- **PAPER Release Certification** (`v1.0.x` tags): certifies deterministic risk enforcement (`MAX_LEVERAGE = 5`, X250 disabled, `0.25%` / `0.50%` stop-loss-risk-first sizing), Smart Money provider integrity, and paper monitoring.
+- **Live Trading Authorization**: completely separate governance gate requiring all 12 release gates in `ACCEPTANCE_EVIDENCE.md`, external KMS/HSM security review, verified dedicated RPC & isolated wallets, and explicit owner authorization.
 - Never merge automatically; never commit `data/` runtime state, `backups/`, or `.env` files.

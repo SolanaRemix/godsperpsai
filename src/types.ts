@@ -190,6 +190,7 @@ export interface RiskConfig {
   defaultStopLossPct: number;
   defaultTakeProfitPct: number;
   dailySpendingLimitUsd: number;
+  requireSmartMoneyConfirmation?: boolean;
 }
 
 export interface AutopilotConfig {

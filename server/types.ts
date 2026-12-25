@@ -107,6 +107,7 @@ export interface MarketSnapshot {
   priceDivergencePct?: number | null;
   poolInfo?: JupiterPoolInfo | null;
   rateSource?: 'JUPITER_POOL_INFO' | 'BASELINE_ESTIMATE';
+  slippageVerified?: boolean;
 }
 
 export interface AIDecision {
@@ -131,6 +132,8 @@ export interface AIDecision {
   riskApproved: boolean;
   riskRejectionReasons: string[];
   deterministicScore: number; // -100..+100
+  smartMoneyConfirmed?: boolean | null;
+  smartMoneyNote?: string | null;
 }
 
 export interface JupiterQuote {
@@ -148,6 +151,7 @@ export interface JupiterQuote {
   estimatedLiquidationPrice: number;
   liquidationDistancePct: number;
   maxAllowedLeverageForSize: number;
+  godsMaxLeverage?: number;
   protocolProgramId: string;
   custodyPubkey: string;
   collateralCustodyPubkey: string;
@@ -241,6 +245,7 @@ export interface RiskConfig {
   defaultStopLossPct: number; // e.g., 2.0 price move
   defaultTakeProfitPct: number; // e.g., 4.0 price move
   dailySpendingLimitUsd: number; // signer spend cap
+  requireSmartMoneyConfirmation?: boolean; // Optional gate requiring verified Smart Money provider
 }
 
 export interface AutopilotConfig {
@@ -578,7 +583,14 @@ export interface RiskEvaluationResult {
   stopDistancePct?: number;
   estimatedRoundTripCostUsd?: number;
   costSource?: 'LIVE_JUPITER_POOL' | 'BASELINE_ESTIMATE';
+  netRewardToRisk?: number | null;
+  protocolMaxLeverageForSize?: number | null;
 }
+
+// Universal GODS PERPS AI V1.0 application safety ceiling (separate from Jupiter protocol tiers)
+export const MAX_LEVERAGE = 5;
+export const DEFAULT_LEVERAGE = 2;
+export const X250_ENABLED = false;
 
 export const JUPITER_PERPS_PROGRAM_ID = 'PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu';
 

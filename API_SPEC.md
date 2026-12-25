@@ -10,7 +10,8 @@ All mutation endpoints enforce role-based access control via `Authorization: Bea
 - `GET /api/stream` — Server-Sent Events stream pushing tick updates and heartbeats.
 - `GET /api/audit/verify` — Verifies every consecutive SHA-256 hash link from `GENESIS`.
 - `GET /api/env/status` — Environment & credential readiness report (zero-secret boolean status, public RPC defaults, `SQL_PORT`/`SQL_SSL` validation, `mainnetExecutionLock: true`).
-- `GET /api/smart-money/status` — Smart Money background intelligence status (`NOT_CONFIGURED` / 0 wallets when `SMART_MONEY_WALLETS` is unset; advisory only).
+- `GET /api/smart-money/status` — Smart Money background intelligence status (`NOT_CONFIGURED` / `ACTIVE` / `DEGRADED`), eligibility stats (`>=50` trades, PnL `>0`, DD `<20%`), deduplication count, and health telemetry.
+- `POST /api/smart-money/refresh` *(ADMIN)* — Triggers immediate Smart Money refresh across configured `SMART_MONEY_WALLETS` and appends an audit event.
 - `GET /api/alerts/status` — Masked Discord/Telegram webhook configuration and delivery history.
 - `GET /api/docs/:name` — Allowlisted single-source-of-truth markdown docs.
 
@@ -25,15 +26,15 @@ All mutation endpoints enforce role-based access control via `Authorization: Bea
 - `POST /api/network/switch` *(ADMIN)* — Switches between isolated `PAPER` and `DEVNET` buckets. Refuses `MAINNET` (HTTP `403`). Refuses switch when open positions exist, requests are pending, or Autopilot is `RUNNING` (HTTP `409`).
 
 ## Configuration & Safety
-- `PATCH /api/config` *(ADMIN)* — Updates Autopilot status, direction mode, selected assets, Gemini flag, and deterministic risk caps (`riskPerTradePct`, `maxAggregateOpenRiskPct`, `maintenanceMarginRatio`). Rejects `experimentalX250Enabled: true`, clamps `maxLeverageCap`/`defaultLeverage` to `5x`, and rejects starting Autopilot outside `PAPER` mode while real execution is locked.
+- `PATCH /api/config` *(ADMIN)* — Updates Autopilot status, direction mode, selected assets, Gemini flag, and deterministic risk caps (`riskPerTradePct`, `maxAggregateOpenRiskPct`, `maintenanceMarginRatio`, `requireSmartMoneyConfirmation`). Enforces `defaultLeverage <= 5`, `maxLeverageCap <= 5`, rejects `experimentalX250Enabled: true`, and rejects starting Autopilot outside `PAPER` mode while real execution is locked.
 - `POST /api/kill-switch` *(OPERATOR to activate; ADMIN/OWNER to clear)* — Emergency halt closing all open paper positions and locking trading.
 - `POST /api/signer/revoke` *(ADMIN to revoke; OWNER to lift)* — Emergency revocation of isolated signer authority.
 - `POST /api/risk/reset-cooldown` *(ADMIN)* — Resets consecutive loss brake and cooldown after review.
 
 ## Markets, Execution & Diagnostics
 - `POST /api/market/refresh` — Triggers immediate live market refresh across SOL/BTC/ETH.
-- `POST /api/ai/analyze` *(OPERATOR)* — Runs hybrid AI + deterministic strategy evaluation.
-- `POST /api/positions/paper-open` *(OPERATOR)* — Opens a paper position after full deterministic risk, tier, divergence, liquidity, and idempotency checks.
+- `POST /api/ai/analyze` *(OPERATOR)* — Runs hybrid AI + deterministic strategy evaluation with advisory/optional-gated Smart Money telemetry.
+- `POST /api/positions/paper-open` *(OPERATOR)* — Opens a paper position after universal `MAX_LEVERAGE = 5` check, strict live cost verification (fee/borrow/slippage/maintenance margin/liquidation distance/net R:R), tier, divergence, liquidity, and idempotency checks.
 - `PATCH /api/positions/:id/tpsl` *(OPERATOR)* — Updates Stop-Loss / Take-Profit prices and appends `PositionRequestRecord` entries.
 - `POST /api/positions/:id/partial-close` *(OPERATOR)* — Closes `closeFraction` (`0.05..0.99`) of an open position, realizing pro-rata PnL and compounding verified profits only.
 - `POST /api/positions/:id/close` *(OPERATOR)* — Full position close with compounding accounting and audit hash record.

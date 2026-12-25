@@ -365,6 +365,7 @@ export class LiveMarketFeed {
         priceDivergencePct,
         poolInfo,
         rateSource,
+        slippageVerified: Boolean(poolInfo),
       };
 
       this.snapshots.set(asset, snapshot);
@@ -416,6 +417,7 @@ export class LiveMarketFeed {
         priceDivergencePct: null,
         poolInfo: null,
         rateSource: 'BASELINE_ESTIMATE',
+        slippageVerified: false,
       };
       this.snapshots.set(asset, empty);
       return empty;
