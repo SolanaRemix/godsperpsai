@@ -88,7 +88,13 @@ export function validateTransactionProgramAllowlist(
 }
 
 function detectKmsProvider(): SignerStatus['kmsProvider'] {
-  const ref = (process.env.ENCRYPTED_SIGNER_KEYREF ?? '').trim().toLowerCase();
+  const ref = (
+    process.env.GCP_KMS_KEY_RESOURCE ??
+    process.env.ENCRYPTED_SIGNER_KEYREF ??
+    ''
+  )
+    .trim()
+    .toLowerCase();
   if (!ref) return 'NONE';
   if (ref.startsWith('arn:aws:kms:')) return 'AWS_KMS';
   if (ref.startsWith('projects/') && ref.includes('/cryptokeys/')) return 'GCP_KMS';
@@ -105,7 +111,11 @@ export function getSignerStatus(
 ): SignerStatus {
   const mainnetPub = (process.env.TRADING_SIGNER_PUBKEY ?? '').trim();
   const devnetPub = (process.env.DEVNET_SIGNER_PUBKEY ?? '').trim();
-  const keyRef = (process.env.ENCRYPTED_SIGNER_KEYREF ?? '').trim();
+  const keyRef = (
+    process.env.GCP_KMS_KEY_RESOURCE ??
+    process.env.ENCRYPTED_SIGNER_KEYREF ??
+    ''
+  ).trim();
   const kmsProvider = detectKmsProvider();
 
   return {

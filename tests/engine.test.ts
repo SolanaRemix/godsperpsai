@@ -48,13 +48,19 @@ import {
   MAX_LEVERAGE,
   MAX_NOTIONAL_USD,
 } from '../server/types.ts';
-import { PaperSimulatedWalletProvider } from '../server/walletProvider.ts';
+import { PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
+import {
+  NativeSolanaWalletProvider,
+  PaperSimulatedWalletProvider,
+} from '../server/walletProvider.ts';
 import { SmartWalletService } from '../server/walletService.ts';
 import {
+  createAuthenticatedRecoveryBackup,
   decryptCloudKmsEnvelopeRecordToSecretKey,
   encryptSecretKeyWithCloudKmsEnvelope,
   generateNativeSolanaKeypair,
   KmsEnvelopeTransport,
+  restoreVaultKeysFromRecoveryBackup,
   zeroBuffer,
 } from '../server/walletVault.ts';
 import { AutopilotWorker } from '../server/worker.ts';
@@ -828,7 +834,7 @@ describe('GODS PERPS AI V1.5.1 Complete Repair & Security Regressions', () => {
       version: string;
     };
     assert.equal(pkg.name, 'gods-perps-ai');
-    assert.equal(pkg.version, '1.5.1');
+    assert.equal(pkg.version, '1.5.2');
 
     const ci = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/ci.yml'), 'utf8');
     const release = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/release.yml'), 'utf8');
@@ -975,3 +981,373 @@ describe('GODS PERPS AI V1.5.1 Complete Repair & Security Regressions', () => {
     );
   });
 });
+
+describe('GODS PERPS AI V1.5.2 — Release Hardening, KMS Wallet Lifecycle & Environment Integrity', () => {
+  it('enforces .dockerignore exclusions, us-west1 region standardization, env templates, README, and dead-file cleanup', () => {
+    const root = process.cwd();
+
+    // 1. .dockerignore removes heavy/secret paths while preserving .env*.example
+    const dockerignore = fs.readFileSync(path.join(root, '.dockerignore'), 'utf8');
+    for (const requiredPattern of [
+      'node_modules',
+      '.git',
+      'dist',
+      'data',
+      'backups',
+      '.env.*',
+      '!.env.example',
+      '!.env.development.example',
+      '!.env.production.example',
+    ]) {
+      assert.ok(dockerignore.includes(requiredPattern), `.dockerignore missing ${requiredPattern}`);
+    }
+
+    // 2. Env templates contain zero secrets and keep MAINNET_EXECUTION_LOCK=true + us-west1
+    for (const envFile of ['.env.example', '.env.development.example', '.env.production.example']) {
+      const content = fs.readFileSync(path.join(root, envFile), 'utf8');
+      assert.ok(content.includes('MAINNET_EXECUTION_LOCK=true'), `${envFile} must lock mainnet`);
+      assert.ok(content.includes('GCP_REGION=us-west1'), `${envFile} must use us-west1`);
+      assert.ok(!content.includes('us-central1'), `${envFile} must not reference us-central1`);
+      assert.ok(/DATABASE_URL=\s*\n/.test(content), `${envFile} must not contain plaintext DATABASE_URL`);
+      assert.ok(/SESSION_SECRET=\s*\n/.test(content), `${envFile} must not contain plaintext SESSION_SECRET`);
+      assert.ok(/WALLET_MASTER_KEY=\s*\n/.test(content), `${envFile} must not contain plaintext WALLET_MASTER_KEY`);
+    }
+    const prodEnv = fs.readFileSync(path.join(root, '.env.production.example'), 'utf8');
+    assert.ok(prodEnv.includes('REQUIRE_POSTGRES=true'));
+    assert.ok(prodEnv.includes('WORKER_ROLE=API_SERVICE'));
+
+    // 3. Zero us-central1 in active config, code, or CI/CD workflows
+    const activeFilesToCheck = [
+      'server/env.ts',
+      'server/gcpKms.ts',
+      'firebase.json',
+      'dataconnect/dataconnect.yaml',
+      '.github/workflows/ci.yml',
+      '.github/workflows/deploy-gcp.yml',
+      '.github/workflows/release.yml',
+      'infra/gcp/cloudrun-service.yaml',
+    ];
+    for (const rel of activeFilesToCheck) {
+      const txt = fs.readFileSync(path.join(root, rel), 'utf8');
+      assert.ok(!txt.includes('us-central1'), `Unexpected us-central1 in active file ${rel}`);
+    }
+
+    // 4. Dead file src/middleware/auth.ts is removed and README.md exists with core sections
+    assert.equal(fs.existsSync(path.join(root, 'src/middleware/auth.ts')), false);
+    const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+    assert.ok(readme.includes('GODS PERPS AI V1.5.2'));
+    assert.ok(readme.includes('Environment Variable Inventory'));
+    assert.ok(readme.includes('MAINNET_EXECUTION_LOCK=true'));
+    assert.ok(readme.includes('ai-studio-fb7fe249'));
+
+    // 5. server.ts reports 1.5.2 and checks requirePostgres on boot
+    const serverSrc = fs.readFileSync(path.join(root, 'server.ts'), 'utf8');
+    assert.ok(serverSrc.includes("version: '1.5.2'"));
+    assert.ok(serverSrc.includes('REQUIRE_POSTGRES=true'));
+  });
+
+  it('validates REQUIRE_POSTGRES=true fail-closed warning and us-west1 default in validateEnvironment()', () => {
+    const prevReq = process.env.REQUIRE_POSTGRES;
+    const prevDbUrl = process.env.DATABASE_URL;
+    const prevHost = process.env.SQL_HOST;
+    const prevUser = process.env.SQL_USER;
+    const prevPass = process.env.SQL_PASSWORD;
+    const prevDbName = process.env.SQL_DB_NAME;
+    const prevRegion = process.env.GCP_REGION;
+    try {
+      delete process.env.GCP_REGION;
+      process.env.REQUIRE_POSTGRES = 'true';
+      delete process.env.DATABASE_URL;
+      delete process.env.SQL_HOST;
+      delete process.env.SQL_USER;
+      delete process.env.SQL_PASSWORD;
+      delete process.env.SQL_DB_NAME;
+
+      const report = validateEnvironment();
+      const gcp = getGcpInfrastructureStatus(report.postgresConfigured);
+      assert.equal(gcp.region, 'us-west1');
+      assert.equal(report.requirePostgres, true);
+      assert.equal(report.postgresConfigured, false);
+      assert.ok(report.warnings.some((w: string) => w.includes('REQUIRE_POSTGRES=true')));
+    } finally {
+      if (prevReq === undefined) delete process.env.REQUIRE_POSTGRES;
+      else process.env.REQUIRE_POSTGRES = prevReq;
+      if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevDbUrl;
+      if (prevHost === undefined) delete process.env.SQL_HOST;
+      else process.env.SQL_HOST = prevHost;
+      if (prevUser === undefined) delete process.env.SQL_USER;
+      else process.env.SQL_USER = prevUser;
+      if (prevPass === undefined) delete process.env.SQL_PASSWORD;
+      else process.env.SQL_PASSWORD = prevPass;
+      if (prevDbName === undefined) delete process.env.SQL_DB_NAME;
+      else process.env.SQL_DB_NAME = prevDbName;
+      if (prevRegion === undefined) delete process.env.GCP_REGION;
+      else process.env.GCP_REGION = prevRegion;
+    }
+  });
+
+  it('executes end-to-end Cloud KMS envelope wallet creation, delegated/withdrawal signing, and recovery restore with mock transport', async () => {
+    const prevMaster = process.env.WALLET_MASTER_KEY;
+    delete process.env.WALLET_MASTER_KEY;
+
+    try {
+      const mockKek = crypto.randomBytes(32);
+      const mockKms: KmsEnvelopeTransport = {
+        encrypt: async (plaintext, aad) => {
+          const iv = crypto.randomBytes(12);
+          const cipher = crypto.createCipheriv('aes-256-gcm', mockKek, iv);
+          if (aad) cipher.setAAD(aad);
+          const enc = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+          const tag = cipher.getAuthTag();
+          return {
+            ok: true,
+            ciphertextBase64: Buffer.concat([iv, tag, enc]).toString('base64'),
+            keyVersion:
+              'projects/flowing-camera-sskhn/locations/us-west1/keyRings/gods/cryptoKeys/vault/cryptoKeyVersions/1',
+          };
+        },
+        decrypt: async (ciphertextBase64, aad) => {
+          try {
+            const raw = Buffer.from(ciphertextBase64, 'base64');
+            const iv = raw.subarray(0, 12);
+            const tag = raw.subarray(12, 28);
+            const enc = raw.subarray(28);
+            const decipher = crypto.createDecipheriv('aes-256-gcm', mockKek, iv);
+            if (aad) decipher.setAAD(aad);
+            decipher.setAuthTag(tag);
+            return {
+              ok: true,
+              plaintext: Buffer.concat([decipher.update(enc), decipher.final()]),
+            };
+          } catch {
+            return { ok: false, error: 'KMS decrypt failed' };
+          }
+        },
+      };
+
+      const provider = new NativeSolanaWalletProvider({
+        kmsTransport: mockKms,
+        simulator: async () => ({
+          ok: true,
+          err: null,
+          unitsConsumed: 15_000,
+          logs: ['Program log: OK'],
+        }),
+      });
+
+      assert.equal(provider.getHealth().configured, true);
+      assert.equal(provider.getHealth().endpoint, 'gcp-kms://envelope-aes-256-gcm-vault');
+
+      // 1. Create DEVNET wallet via Cloud KMS envelope without WALLET_MASTER_KEY
+      const created = await provider.createUserWallet({
+        userId: 'usr-kms-1',
+        username: 'kms_trader',
+        walletId: 'wal-kms-1',
+        network: 'DEVNET',
+      });
+      assert.equal(created.ok, true);
+      assert.equal(created.encryptedKeys?.length, 2);
+      const primaryRec = created.encryptedKeys!.find((k) => k.keyRole === 'PRIMARY_OWNER')!;
+      const tradingRec = created.encryptedKeys!.find((k) => k.keyRole === 'TRADING_AUTHORITY')!;
+      assert.equal(primaryRec.envelopeMode, 'GCP_KMS_ENVELOPE');
+      assert.equal(tradingRec.envelopeMode, 'GCP_KMS_ENVELOPE');
+      assert.ok(primaryRec.wrappedDekB64 && tradingRec.wrappedDekB64);
+
+      // 2. Build unsigned Jupiter Perps transaction & sign via delegated TRADING_AUTHORITY under KMS
+      const recentBlockhash = new PublicKey(crypto.randomBytes(32)).toBase58();
+      const tradingPubkey = new PublicKey(created.tradingAuthorityPublicKey!);
+      const jupTx = new Transaction({
+        recentBlockhash: recentBlockhash as never,
+        feePayer: tradingPubkey,
+      });
+      jupTx.add(
+        new TransactionInstruction({
+          programId: new PublicKey(JUPITER_PERPS_PROGRAM_ID),
+          keys: [{ pubkey: tradingPubkey, isSigner: true, isWritable: true }],
+          data: Buffer.from([1, 2, 3]),
+        })
+      );
+      const jupTxBytes = await jupTx.serialize({
+        requireAllSignatures: false,
+        verifySignatures: false,
+      });
+      const jupTxBase64 = Buffer.from(jupTxBytes).toString('base64');
+
+      const now = Date.now();
+      const policy = {
+        id: 'pol-1',
+        walletId: 'wal-kms-1',
+        userId: 'usr-kms-1',
+        network: 'DEVNET' as const,
+        providerPolicyId: 'native-policy-devnet-pol-1',
+        allowedActions: [
+          'OPEN_POSITION' as const,
+          'INCREASE_POSITION' as const,
+          'REDUCE_POSITION' as const,
+          'CLOSE_POSITION' as const,
+          'SET_TPSL' as const,
+          'CANCEL_TPSL' as const,
+        ],
+        prohibitedActions: [
+          'ARBITRARY_TRANSFER' as const,
+          'WITHDRAWAL' as const,
+          'OWNERSHIP_CHANGE' as const,
+          'RECOVERY_CHANGE' as const,
+          'UNLIMITED_APPROVAL' as const,
+          'AI_ADDRESS_TRANSFER' as const,
+          'POLICY_MUTATION' as const,
+        ],
+        allowedProgramIds: [JUPITER_PERPS_PROGRAM_ID],
+        maxLeverage: 3,
+        targetNotionalUsd: 2000,
+        maxNotionalUsd: 2000,
+        riskPerTradePct: 0.25,
+        maxAggregateOpenRiskPct: 0.5,
+        maxDailyLossPct: 1.5,
+        maxDrawdownPct: 5,
+        dailyTxLimit: 10,
+        dailyNotionalLimitUsd: 5000,
+        minSolGasReserve: 0.05,
+        autoReinvestProfits: false,
+        directionMode: 'BOTH' as const,
+        autopilotEnabled: true,
+        updatedAt: now,
+      };
+      const session = {
+        id: 'ses-1',
+        walletId: 'wal-kms-1',
+        userId: 'usr-kms-1',
+        network: 'DEVNET' as const,
+        providerSessionRef: 'ref-1',
+        status: 'ACTIVE' as const,
+        grantedAt: now,
+        expiresAt: now + 60 * 60_000,
+        revokedAt: null,
+        revokeReason: null,
+        txCountUsed: 0,
+        notionalUsedUsd: 0,
+        dayKey: '2026-12-25',
+        policySnapshot: {
+          maxLeverage: 3,
+          maxNotionalUsd: 2000,
+          dailyTxLimit: 10,
+          dailyNotionalLimitUsd: 5000,
+          allowedProgramIds: [JUPITER_PERPS_PROGRAM_ID],
+        },
+      };
+
+      const delegatedSign = await provider.signDelegatedTransaction({
+        userId: 'usr-kms-1',
+        subOrgId: created.providerSubOrgId!,
+        walletId: 'wal-kms-1',
+        walletAddress: created.publicKey!,
+        tradingAuthorityAddress: created.tradingAuthorityPublicKey!,
+        tradingAuthorityKeyRecord: tradingRec,
+        network: 'DEVNET',
+        action: 'OPEN_POSITION',
+        serializedTxBase64: jupTxBase64,
+        session,
+        policy,
+        notionalUsd: 500,
+        requestedLeverage: 2,
+        requireSimulation: true,
+      });
+      assert.equal(delegatedSign.ok, true);
+      assert.equal(delegatedSign.status, 'SIGNED');
+      assert.ok(delegatedSign.signedTransactionBase64);
+
+      // 3. Key role separation: PRIMARY_OWNER record cannot be passed to signDelegatedTransaction
+      const roleViolation = await provider.signDelegatedTransaction({
+        userId: 'usr-kms-1',
+        subOrgId: created.providerSubOrgId!,
+        walletId: 'wal-kms-1',
+        walletAddress: created.publicKey!,
+        tradingAuthorityAddress: created.tradingAuthorityPublicKey!,
+        tradingAuthorityKeyRecord: primaryRec,
+        network: 'DEVNET',
+        action: 'OPEN_POSITION',
+        serializedTxBase64: jupTxBase64,
+        session,
+        policy,
+        notionalUsd: 500,
+        requestedLeverage: 2,
+      });
+      assert.equal(roleViolation.ok, false);
+      assert.equal(roleViolation.code, 'KEY_ROLE_VIOLATION');
+
+      // 4. Sign withdrawal via PRIMARY_OWNER under KMS
+      const destPubkey = new PublicKey(crypto.randomBytes(32));
+      const primaryPubkey = new PublicKey(created.publicKey!);
+      const wdTx = new Transaction({
+        recentBlockhash: recentBlockhash as never,
+        feePayer: primaryPubkey,
+      }).add(
+        SystemProgram.transfer({
+          fromPubkey: primaryPubkey,
+          toPubkey: destPubkey,
+          lamports: 100_000,
+        })
+      );
+      const wdTxBytes = await wdTx.serialize({
+        requireAllSignatures: false,
+        verifySignatures: false,
+      });
+      const wdSign = await provider.signUserWithdrawal({
+        userId: 'usr-kms-1',
+        subOrgId: created.providerSubOrgId!,
+        walletId: 'wal-kms-1',
+        walletAddress: created.publicKey!,
+        primaryOwnerKeyRecord: primaryRec,
+        network: 'DEVNET',
+        recipientAddress: destPubkey.toBase58(),
+        asset: 'SOL',
+        amount: 0.0001,
+        serializedTxBase64: Buffer.from(wdTxBytes).toString('base64'),
+      });
+      assert.equal(wdSign.ok, true);
+      assert.equal(wdSign.status, 'SIGNED');
+
+      // 5. Recovery backup export & Cloud KMS restore round-trip
+      const recoveryBundle = await createAuthenticatedRecoveryBackup({
+        primaryRecord: primaryRec,
+        tradingRecord: tradingRec,
+        userPassphrase: 'RecoveryStrongPass!2026',
+        kmsTransport: mockKms,
+      });
+      assert.equal(recoveryBundle.bundleFormat, 'GODS_PERPS_NATIVE_WALLET_RECOVERY_V1');
+
+      const restored = await restoreVaultKeysFromRecoveryBackup({
+        bundle: recoveryBundle,
+        userPassphrase: 'RecoveryStrongPass!2026',
+        useCloudKmsEnvelope: true,
+        kmsTransport: mockKms,
+        expectedUserId: 'usr-kms-1',
+        expectedWalletId: 'wal-kms-1',
+        expectedNetwork: 'DEVNET',
+      });
+      assert.equal(restored.primaryRecord.publicKey, created.publicKey);
+      assert.equal(restored.tradingRecord.publicKey, created.tradingAuthorityPublicKey);
+      assert.equal(restored.primaryRecord.envelopeMode, 'GCP_KMS_ENVELOPE');
+
+      // 6. Failing KMS fails closed
+      const failingProvider = new NativeSolanaWalletProvider({
+        kmsTransport: {
+          encrypt: async () => ({ ok: false, error: 'KMS unavailable' }),
+          decrypt: async () => ({ ok: false, error: 'KMS unavailable' }),
+        },
+      });
+      const failedCreate = await failingProvider.createUserWallet({
+        userId: 'usr-kms-1',
+        username: 'kms_trader',
+        walletId: 'wal-kms-fail',
+        network: 'DEVNET',
+      });
+      assert.equal(failedCreate.ok, false);
+      assert.equal(failedCreate.code, 'KMS_WALLET_GENERATION_FAILED');
+    } finally {
+      if (prevMaster !== undefined) process.env.WALLET_MASTER_KEY = prevMaster;
+    }
+  });
+});
+

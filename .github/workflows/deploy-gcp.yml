@@ -1,10 +1,10 @@
-name: GODS PERPS AI V1.5.1 — Google Cloud & Firebase Deploy
+name: GODS PERPS AI V1.5.2 — Google Cloud & Firebase Deploy
 
 on:
   workflow_dispatch:
     inputs:
       environment:
-        description: "Target deployment environment (production requires GitHub Environment owner approval)"
+        description: "Target deployment environment (run development -> staging; production requires owner approval)"
         required: true
         default: "development"
         type: choice
@@ -18,7 +18,7 @@ on:
         default: true
         type: boolean
       deploy_cloud_run:
-        description: "Build & deploy backend container to Google Cloud Run"
+        description: "Build & deploy Cloud Run API + protected internal worker services"
         required: false
         default: true
         type: boolean
@@ -79,49 +79,71 @@ jobs:
       - name: Setup gcloud SDK
         uses: google-github-actions/setup-gcloud@v2
 
-      - name: Build & push container to Artifact Registry
+      - name: Build & push immutable container image to Artifact Registry (us-west1)
         if: ${{ inputs.deploy_cloud_run }}
         run: |
           REGION="${{ vars.GCP_REGION || 'us-west1' }}"
-          PROJECT="${{ vars.GCP_PROJECT_ID }}"
+          PROJECT="${{ vars.GCP_PROJECT_ID || 'flowing-camera-sskhn' }}"
           IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/gods-perps/api:${GITHUB_SHA::12}"
           gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
           docker build -t "${IMAGE}" .
           docker push "${IMAGE}"
           echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
 
-      - name: Deploy Cloud Run service (MAINNET_EXECUTION_LOCK strictly enforced)
+      - name: Deploy Cloud Run API & OIDC-protected internal workers (us-west1)
         if: ${{ inputs.deploy_cloud_run }}
         run: |
           REGION="${{ vars.GCP_REGION || 'us-west1' }}"
-          SERVICE="gods-perps-api-${{ inputs.environment }}"
+          PROJECT="${{ vars.GCP_PROJECT_ID || 'flowing-camera-sskhn' }}"
+          CLOUDSQL_CONN="${{ vars.CLOUDSQL_INSTANCE_CONNECTION || 'flowing-camera-sskhn:us-west1:ai-studio-fb7fe249' }}"
+          API_SERVICE="gods-perps-api-${{ inputs.environment }}"
+          WORKER_SERVICE="gods-perps-workers-${{ inputs.environment }}"
+          APP_CHECK_ENFORCED="false"
           if [ "${{ inputs.environment }}" = "production" ]; then
-            SERVICE="gods-perps-api"
+            API_SERVICE="gods-perps-api"
+            WORKER_SERVICE="gods-perps-workers"
+            APP_CHECK_ENFORCED="true"
           fi
-          gcloud run deploy "${SERVICE}" \
+
+          # Public SPA/Hosting API service (WORKER_ROLE=API_SERVICE; Firebase Auth + App Check on mutations)
+          gcloud run deploy "${API_SERVICE}" \
             --image="${IMAGE}" \
             --region="${REGION}" \
             --platform=managed \
             --allow-unauthenticated \
-            --set-env-vars="NODE_ENV=production,ACTIVE_NETWORK=PAPER,MAINNET_EXECUTION_LOCK=true,GCP_REGION=${REGION},FIREBASE_PROJECT_ID=${{ vars.GCP_PROJECT_ID }}" \
+            --add-cloudsql-instances="${CLOUDSQL_CONN}" \
+            --set-env-vars="NODE_ENV=production,ACTIVE_NETWORK=PAPER,MAINNET_EXECUTION_LOCK=true,WORKER_ROLE=API_SERVICE,REQUIRE_POSTGRES=true,GCP_REGION=${REGION},GOOGLE_CLOUD_PROJECT=${PROJECT},FIREBASE_PROJECT_ID=${PROJECT},SQL_HOST=/cloudsql/${CLOUDSQL_CONN},SQL_SSL=true,FIREBASE_APP_CHECK_ENFORCED=${APP_CHECK_ENFORCED}" \
             --quiet
-          URL=$(gcloud run services describe "${SERVICE}" --region="${REGION}" --format='value(status.url)')
+
+          # Protected internal worker service (no public unauthenticated access; requires OIDC SA invocation)
+          gcloud run deploy "${WORKER_SERVICE}" \
+            --image="${IMAGE}" \
+            --region="${REGION}" \
+            --platform=managed \
+            --no-allow-unauthenticated \
+            --add-cloudsql-instances="${CLOUDSQL_CONN}" \
+            --set-env-vars="NODE_ENV=production,ACTIVE_NETWORK=PAPER,MAINNET_EXECUTION_LOCK=true,WORKER_ROLE=EXECUTION_WORKER,REQUIRE_POSTGRES=true,GCP_REGION=${REGION},GOOGLE_CLOUD_PROJECT=${PROJECT},FIREBASE_PROJECT_ID=${PROJECT},SQL_HOST=/cloudsql/${CLOUDSQL_CONN},SQL_SSL=true" \
+            --quiet
+
+          URL=$(gcloud run services describe "${API_SERVICE}" --region="${REGION}" --format='value(status.url)')
           echo "CLOUD_RUN_URL=${URL}" >> "$GITHUB_ENV"
 
-      - name: Verify live Cloud Run health & readiness
+      - name: Verify live Cloud Run health, readiness & GCP status
         if: ${{ inputs.deploy_cloud_run }}
         run: |
           curl -fsS "${CLOUD_RUN_URL}/api/health" | grep -q '"mainnetLock":true'
           curl -fsS "${CLOUD_RUN_URL}/api/ready" | grep -q '"ready":true'
           curl -fsS "${CLOUD_RUN_URL}/api/gcp/status" | grep -q '"mainnetLock":true'
+          curl -fsS "${CLOUD_RUN_URL}/api/gcp/status" | grep -q '"region":"us-west1"'
 
       - name: Build & deploy Firebase Hosting (preview channel for dev/staging; live for owner-approved prod)
         if: ${{ inputs.deploy_hosting }}
         run: |
+          PROJECT="${{ vars.GCP_PROJECT_ID || 'flowing-camera-sskhn' }}"
           bun install --frozen-lockfile
           bun run build
           if [ "${{ inputs.environment }}" = "production" ]; then
-            npx firebase-tools deploy --only hosting --project "${{ vars.GCP_PROJECT_ID }}" --non-interactive
+            npx firebase-tools deploy --only hosting --project "${PROJECT}" --non-interactive
           else
-            npx firebase-tools hosting:channel:deploy "${{ inputs.environment }}" --project "${{ vars.GCP_PROJECT_ID }}" --expires 14d --non-interactive
+            npx firebase-tools hosting:channel:deploy "${{ inputs.environment }}" --project "${PROJECT}" --expires 14d --non-interactive
           fi

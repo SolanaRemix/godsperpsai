@@ -33,3 +33,21 @@
   - Workspace has no `.git` directory (`git` commit SHA/branch/PR not fabricated).
   - `docker` CLI is not installed in the AI Studio container sandbox; container build was not executed locally (verified statically and via CI workflow).
   - `MAINNET_EXECUTION_LOCK=true` remains active; live real-money Jupiter execution has **not** been enabled or faked.
+
+---
+
+## V1.5.2 Acceptance Evidence (2026-12-25)
+- **Live Cloud SQL & Runtime Endpoints**:
+  - Cloud SQL instance `ai-studio-fb7fe249` (`flowing-camera-sskhn`, `us-west1`, `cloud_sql_development_database`) verified healthy with `39/39` PostgreSQL tables (`GET /api/db/health`).
+  - Transient idle socket drops fixed in `server/db.ts` and `src/db/index.ts` via TCP keepalives + `idleTimeoutMillis: 10000` + `maxUses: 500` + 1-retry health probe.
+- **V1.5.2 Regression Tests (`tests/engine.test.ts`)**:
+  - Verifies `.dockerignore` excludes heavy/sensitive paths (`node_modules`, `.git`, `data`, `backups`, `.env.*`) while retaining `!.env*.example`.
+  - Verifies `.env.example`, `.env.development.example`, `.env.production.example` have zero secrets, `MAINNET_EXECUTION_LOCK=true`, and zero `us-central1` defaults across active code/config/workflows.
+  - Verifies full `NativeSolanaWalletProvider` + `SmartWalletService` Cloud KMS envelope lifecycle (creation, delegated signing, primary withdrawal signing, fail-closed rejection on KMS failure, and recovery backup/restore) using mock `KmsEnvelopeTransport`.
+  - Verifies `validateEnvironment()` with `REQUIRE_POSTGRES=true` fail-closed behavior and `server.ts` `/api/health` version `1.5.2`.
+- **Production Build & Runtime Verification**:
+  - Verified `bun install --frozen-lockfile`, `bun run lint`, `bun run test`, `bun run build`, `NODE_ENV=production bun server.ts` startup (`/api/health` `version: "1.5.2"`, `/api/ready` `200`), and fail-closed `REQUIRE_POSTGRES=true` exit when PostgreSQL is absent.
+- **Honest Verification Boundaries (V1.5.2)**:
+  - `.git`, `gh`, `docker`, and `gcloud` CLIs are absent in this container; git branch creation (`feat/v1-5-2-final-production`), push, PR creation, Docker daemon runtime execution, and remote GitHub Actions logs remain to be run from a connected environment.
+  - Live GCP KMS key (`GCP_KMS_KEY_RESOURCE`) requires owner provisioning in `us-west1`; unit/integration tests verify the full envelope pipeline using mock transport.
+

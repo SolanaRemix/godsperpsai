@@ -1,0 +1,29 @@
+# Dependencies & build caches (rebuilt cleanly inside container)
+node_modules
+dist
+build
+.vite
+coverage
+test-results
+
+# Git & CI metadata
+.git
+.github
+
+# Local secrets & runtime state (keep non-secret example templates)
+.env
+.env.*
+!.env.example
+!.env.development.example
+!.env.production.example
+
+# Ephemeral runtime WAL, backups, DB dumps & logs
+data
+backups
+*.state.json
+*.log
+npm-debug.log*
+bun-debug.log*
+drizzle
+tmp
+.DS_Store

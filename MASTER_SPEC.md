@@ -13,5 +13,13 @@
 ---
 
 ## V1.5 Master Architecture Summary
-- **Platform**: Google Cloud Run (Bun container, role-separated workers), Firebase Hosting (SPA + `/api/**` rewrite), Firebase Authentication + App Check, Cloud SQL for PostgreSQL (39 tables, double-entry ledger, RLS), Firebase SQL Connect (read-only views), Cloud Scheduler, Secret Manager, Cloud KMS, Cloud Storage verified backups.
+- **Platform**: Google Cloud Run (Bun container, role-separated workers), Firebase Hosting (SPA + `/api/**` rewrite in `us-west1`), Firebase Authentication + App Check, Cloud SQL for PostgreSQL (39 tables, double-entry ledger, RLS), Firebase SQL Connect (read-only views), Cloud Scheduler, Secret Manager, Cloud KMS, Cloud Storage verified backups.
 - **Trading Safety**: `MAX_NOTIONAL_USD=10000`, `MAX_LEVERAGE=5`, `DEFAULT_LEVERAGE=2`, `X250=false`, `RISK_PER_TRADE=0.25%`, `MAX_AGGREGATE_RISK=0.50%`, `MAX_DAILY_LOSS=1.50%`, `MAX_DRAWDOWN=5.00%`, `MAINNET_EXECUTION_LOCK=true`, `PAPER` runs zero-cost without paid services.
+
+---
+
+## V1.5.2 Final Production Release Addendum (2026-12-25)
+- **Single Authoritative Region**: Standardized to **`us-west1`** (`flowing-camera-sskhn`, Cloud SQL `ai-studio-fb7fe249`) across server config, Firebase Hosting, Data Connect, GCP Cloud Run/Scheduler templates, `.env*.example`, and CI/CD.
+- **Fail-Closed PostgreSQL & Resilient Pooling**: Added `REQUIRE_POSTGRES=true` production boot enforcement (`server.ts`, `server/env.ts`) plus TCP keepalives, bounded idle recycling, and transient disconnect retry (`server/db.ts`, `src/db/index.ts`).
+- **Docker & CI Determinism**: Added `.dockerignore` and bounded 30s `/api/health` + `/api/ready` runtime checks (`ci.yml`, `release.yml`), plus separated protected Cloud Run worker deployment (`--no-allow-unauthenticated`).
+- **Canonical KMS Lifecycle**: Integrated `GCP_KMS_ENVELOPE` into wallet creation, delegated/withdrawal signing, and recovery backup/restore (`walletProvider.ts`, `walletService.ts`, `walletVault.ts`).

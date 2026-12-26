@@ -14,6 +14,7 @@ import {
   MAX_NOTIONAL_USD,
   NetworkMode,
 } from './types.ts';
+import { getCloudKmsKeyResourceName } from './gcpKms.ts';
 import {
   ALLOWED_DELEGATED_ACTIONS,
   DelegatedAllowedAction,
@@ -28,8 +29,10 @@ import {
 } from './walletTypes.ts';
 import {
   encryptSecretKeyToVaultRecord,
+  encryptSecretKeyWithCloudKmsEnvelope,
   generateNativeSolanaKeypair,
   getWalletEncryptionVersion,
+  KmsEnvelopeTransport,
   parseWalletMasterKey,
   signSolanaTransactionWithVaultKey,
   zeroBuffer,
@@ -379,11 +382,13 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
   private masterKeyOverride?: string;
   private encryptionVersionOverride?: number;
   private simulator: SolanaTransactionSimulator;
+  private kmsTransport?: KmsEnvelopeTransport;
 
-  constructor(options?: NativeWalletProviderOptions) {
+  constructor(options?: NativeWalletProviderOptions & { kmsTransport?: KmsEnvelopeTransport }) {
     this.masterKeyOverride = options?.masterKeyOverride;
     this.encryptionVersionOverride = options?.encryptionVersionOverride;
     this.simulator = options?.simulator ?? defaultSolanaTransactionSimulator;
+    this.kmsTransport = options?.kmsTransport;
   }
 
   private resolveMasterKey() {
@@ -399,15 +404,21 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
     return getWalletEncryptionVersion();
   }
 
+  private hasCloudKmsEnvelopeConfigured(): boolean {
+    return Boolean(this.kmsTransport || getCloudKmsKeyResourceName());
+  }
+
   getHealth(): WalletProviderHealth {
     const mk = this.resolveMasterKey();
-    const configured = mk.ok;
+    const kmsConfigured = this.hasCloudKmsEnvelopeConfigured();
+    const configured = kmsConfigured || mk.ok;
     const fp = mk.fingerprint ?? null;
     if (mk.key) zeroBuffer(mk.key);
 
     const encVersion = this.resolveEncryptionVersion();
     const configuredEnvVars: string[] = [];
-    if (configured) configuredEnvVars.push('WALLET_MASTER_KEY');
+    if (kmsConfigured) configuredEnvVars.push('GCP_KMS_KEY_RESOURCE');
+    if (mk.ok) configuredEnvVars.push('WALLET_MASTER_KEY');
     if ((process.env.WALLET_ENCRYPTION_VERSION ?? '').trim()) {
       configuredEnvVars.push('WALLET_ENCRYPTION_VERSION');
     }
@@ -416,7 +427,9 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
       selectedProvider: 'NATIVE',
       configured,
       status: configured ? 'READY' : 'NOT_CONFIGURED',
-      endpoint: 'native://self-hosted-aes-256-gcm-vault',
+      endpoint: kmsConfigured
+        ? 'gcp-kms://envelope-aes-256-gcm-vault'
+        : 'native://self-hosted-aes-256-gcm-vault',
       enclaveIsolation: false,
       solanaPolicyEngine: true,
       softwareKeyFallbackAllowed: false,
@@ -424,15 +437,17 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
       autoKeyGenerationAllowed: false,
       encryptionAlgorithm: 'AES-256-GCM',
       encryptionVersion: encVersion,
-      masterKeyConfigured: configured,
+      masterKeyConfigured: mk.ok,
       masterKeyFingerprint: fp,
       externalProviderDependencies: [] as const,
       mainnetExecutionLock: true,
       reason: configured
-        ? `Native self-hosted AES-256-GCM wallet vault is active (v${encVersion}, key fp ${fp}). Dual-keypair isolation (Primary Custody + Restricted Trading Authority) enabled with zero external wallet providers. MAINNET_EXECUTION_LOCK=true.`
+        ? kmsConfigured
+          ? `Native Cloud KMS envelope AES-256-GCM vault is active (v${encVersion}). Dual-keypair isolation (Primary Custody + Restricted Trading Authority) enabled with Workload Identity. MAINNET_EXECUTION_LOCK=true.`
+          : `Native self-hosted AES-256-GCM wallet vault is active (v${encVersion}, key fp ${fp}). Dual-keypair isolation (Primary Custody + Restricted Trading Authority) enabled with zero external wallet providers. MAINNET_EXECUTION_LOCK=true.`
         : mk.error ??
-          'WALLET_MASTER_KEY is not configured. PAPER wallets work without it; DEVNET/MAINNET wallet creation and signing fail closed with zero silent key generation and zero plaintext fallback.',
-      requiredEnvVars: ['WALLET_MASTER_KEY'],
+          'WALLET_MASTER_KEY or GCP_KMS_KEY_RESOURCE is not configured. PAPER wallets work without it; DEVNET/MAINNET wallet creation and signing fail closed with zero silent key generation and zero plaintext fallback.',
+      requiredEnvVars: ['GCP_KMS_KEY_RESOURCE or WALLET_MASTER_KEY'],
       configuredEnvVars,
     };
   }
@@ -453,16 +468,17 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
       };
     }
 
-    const mk = this.resolveMasterKey();
-    if (!mk.ok || !mk.key) {
+    const useKms = this.hasCloudKmsEnvelopeConfigured();
+    const mk = useKms ? null : this.resolveMasterKey();
+    if (!useKms && (!mk || !mk.ok || !mk.key)) {
       return {
         ok: false,
         status: 'BLOCKED',
         provider: 'NATIVE',
-        code: mk.code ?? 'WALLET_MASTER_KEY_MISSING',
+        code: mk?.code ?? 'WALLET_MASTER_KEY_MISSING',
         error:
-          mk.error ??
-          'WALLET_MASTER_KEY is required for native encrypted wallet creation on DEVNET/MAINNET.',
+          mk?.error ??
+          'GCP_KMS_KEY_RESOURCE or WALLET_MASTER_KEY is required for native encrypted wallet creation on DEVNET/MAINNET.',
       };
     }
 
@@ -478,33 +494,55 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
         throw new Error('Primary custody keypair and trading authority keypair collided unexpectedly.');
       }
 
-      const primaryRecord = encryptSecretKeyToVaultRecord({
-        secretKey: primaryKp.secretKey,
-        publicKey: primaryKp.publicKey,
-        userId: params.userId,
-        walletId: params.walletId,
-        network: params.network,
-        keyRole: 'PRIMARY_OWNER',
-        masterKey: mk.key,
-        version,
-      });
+      const primaryRecord = useKms
+        ? await encryptSecretKeyWithCloudKmsEnvelope({
+            secretKey: primaryKp.secretKey,
+            publicKey: primaryKp.publicKey,
+            userId: params.userId,
+            walletId: params.walletId,
+            network: params.network,
+            keyRole: 'PRIMARY_OWNER',
+            version,
+            transport: this.kmsTransport,
+          })
+        : encryptSecretKeyToVaultRecord({
+            secretKey: primaryKp.secretKey,
+            publicKey: primaryKp.publicKey,
+            userId: params.userId,
+            walletId: params.walletId,
+            network: params.network,
+            keyRole: 'PRIMARY_OWNER',
+            masterKey: mk!.key!,
+            version,
+          });
 
-      const tradingRecord = encryptSecretKeyToVaultRecord({
-        secretKey: tradingKp.secretKey,
-        publicKey: tradingKp.publicKey,
-        userId: params.userId,
-        walletId: params.walletId,
-        network: params.network,
-        keyRole: 'TRADING_AUTHORITY',
-        masterKey: mk.key,
-        version,
-      });
+      const tradingRecord = useKms
+        ? await encryptSecretKeyWithCloudKmsEnvelope({
+            secretKey: tradingKp.secretKey,
+            publicKey: tradingKp.publicKey,
+            userId: params.userId,
+            walletId: params.walletId,
+            network: params.network,
+            keyRole: 'TRADING_AUTHORITY',
+            version,
+            transport: this.kmsTransport,
+          })
+        : encryptSecretKeyToVaultRecord({
+            secretKey: tradingKp.secretKey,
+            publicKey: tradingKp.publicKey,
+            userId: params.userId,
+            walletId: params.walletId,
+            network: params.network,
+            keyRole: 'TRADING_AUTHORITY',
+            masterKey: mk!.key!,
+            version,
+          });
 
       return {
         ok: true,
         status: 'CREATED',
         provider: 'NATIVE',
-        providerSubOrgId: `native-vault-${params.network.toLowerCase()}-${params.userId}`,
+        providerSubOrgId: `${useKms ? 'kms-vault' : 'native-vault'}-${params.network.toLowerCase()}-${params.userId}`,
         providerWalletId: params.walletId,
         publicKey: primaryKp.publicKey,
         tradingAuthorityPublicKey: tradingKp.publicKey,
@@ -517,11 +555,11 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
         ok: false,
         status: 'FAILED',
         provider: 'NATIVE',
-        code: 'NATIVE_WALLET_GENERATION_FAILED',
+        code: useKms ? 'KMS_WALLET_GENERATION_FAILED' : 'NATIVE_WALLET_GENERATION_FAILED',
         error: err instanceof Error ? err.message : 'Failed to generate encrypted native Solana wallet.',
       };
     } finally {
-      zeroBuffer(mk.key);
+      if (mk?.key) zeroBuffer(mk.key);
       if (primaryKp) zeroBuffer(primaryKp.secretKey);
       if (tradingKp) zeroBuffer(tradingKp.secretKey);
     }
@@ -541,16 +579,17 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
       };
     }
 
-    const mk = this.resolveMasterKey();
-    if (!mk.ok) {
+    const kmsConfigured = this.hasCloudKmsEnvelopeConfigured();
+    const mk = kmsConfigured ? null : this.resolveMasterKey();
+    if (!kmsConfigured && (!mk || !mk.ok)) {
       return {
         ok: false,
         status: 'BLOCKED',
-        code: mk.code ?? 'WALLET_MASTER_KEY_MISSING',
-        error: mk.error ?? 'WALLET_MASTER_KEY is required to enforce native vault policies.',
+        code: mk?.code ?? 'WALLET_MASTER_KEY_MISSING',
+        error: mk?.error ?? 'GCP_KMS_KEY_RESOURCE or WALLET_MASTER_KEY is required to enforce native vault policies.',
       };
     }
-    if (mk.key) zeroBuffer(mk.key);
+    if (mk?.key) zeroBuffer(mk.key);
 
     return {
       ok: true,
@@ -616,25 +655,27 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
       };
     }
 
-    const mk = this.resolveMasterKey();
-    if (!mk.ok || !mk.key) {
+    const isKmsRecord = params.tradingAuthorityKeyRecord.envelopeMode === 'GCP_KMS_ENVELOPE';
+    const mk = isKmsRecord ? null : this.resolveMasterKey();
+    if (!isKmsRecord && (!mk || !mk.ok || !mk.key)) {
       return {
         ok: false,
         status: 'BLOCKED',
-        code: mk.code ?? 'WALLET_MASTER_KEY_MISSING',
-        error: mk.error ?? 'WALLET_MASTER_KEY is required for native transaction signing.',
+        code: mk?.code ?? 'WALLET_MASTER_KEY_MISSING',
+        error: mk?.error ?? 'WALLET_MASTER_KEY is required for native transaction signing.',
       };
     }
 
     try {
       const signed = await signSolanaTransactionWithVaultKey({
         record: params.tradingAuthorityKeyRecord,
-        masterKey: mk.key,
+        masterKey: mk?.key,
         serializedTxBase64: params.serializedTxBase64,
         expectedUserId: params.userId,
         expectedWalletId: params.walletId,
         expectedNetwork: params.network,
         expectedKeyRole: 'TRADING_AUTHORITY',
+        kmsTransport: this.kmsTransport,
       });
 
       let simulation: TransactionSimulationResult | undefined;
@@ -670,7 +711,7 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
         error: err instanceof Error ? err.message : 'Native vault signing failed.',
       };
     } finally {
-      zeroBuffer(mk.key);
+      if (mk?.key) zeroBuffer(mk.key);
     }
   }
 
@@ -715,25 +756,27 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
       };
     }
 
-    const mk = this.resolveMasterKey();
-    if (!mk.ok || !mk.key) {
+    const isKmsRecord = params.primaryOwnerKeyRecord.envelopeMode === 'GCP_KMS_ENVELOPE';
+    const mk = isKmsRecord ? null : this.resolveMasterKey();
+    if (!isKmsRecord && (!mk || !mk.ok || !mk.key)) {
       return {
         ok: false,
         status: 'BLOCKED',
-        code: mk.code ?? 'WALLET_MASTER_KEY_MISSING',
-        error: mk.error ?? 'WALLET_MASTER_KEY is required to sign withdrawal transactions.',
+        code: mk?.code ?? 'WALLET_MASTER_KEY_MISSING',
+        error: mk?.error ?? 'WALLET_MASTER_KEY is required to sign withdrawal transactions.',
       };
     }
 
     try {
       const signed = await signSolanaTransactionWithVaultKey({
         record: params.primaryOwnerKeyRecord,
-        masterKey: mk.key,
+        masterKey: mk?.key,
         serializedTxBase64: params.serializedTxBase64,
         expectedUserId: params.userId,
         expectedWalletId: params.walletId,
         expectedNetwork: params.network,
         expectedKeyRole: 'PRIMARY_OWNER',
+        kmsTransport: this.kmsTransport,
       });
 
       return {
@@ -751,7 +794,7 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
         error: err instanceof Error ? err.message : 'Native vault withdrawal signing failed.',
       };
     } finally {
-      zeroBuffer(mk.key);
+      if (mk?.key) zeroBuffer(mk.key);
     }
   }
 }

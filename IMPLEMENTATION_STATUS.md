@@ -45,3 +45,20 @@
 | `Dockerfile`, `package.json`, CI/CD, & GCP templates | **REPAIRED** | `Dockerfile` copies `src/` and `firebase-applet-config.json`, pinned Bun `1.4.5` across workflows, `package.json` updated to `gods-perps-ai@1.5.1`, OIDC Scheduler & parameterized Cloud Run templates |
 | Risk engine, signer allowlist & worker regressions | **VERIFIED** | `tests/engine.test.ts` extended for App Check forgery, SQL Connect scoping, KMS envelope AAD, kill switch, drawdown halt, loss cooldown, duplicate idempotency, and worker restart recovery |
 | Live Mainnet Jupiter execution | **LOCKED BY POLICY** | `MAINNET_EXECUTION_LOCK=true` enforced everywhere until owner provisions KMS, completes independent audit, Devnet verification, and canary checklist |
+
+---
+
+## V1.5.2 Final Production Release Candidate Status (2026-12-25)
+
+| Area | Status | Notes |
+|---|---|---|
+| Docker context & CI runtime probe (`ci.yml`, `release.yml`, `.dockerignore`) | **INTEGRATED & STATIC-VERIFIED** | Added `.dockerignore` excluding `node_modules` (518MB), `dist`, `.git`, `data`, `backups`, local `.env*`; replaced fixed `sleep 4` with bounded 30s health/readiness loop & log capture (`docker` daemon absent in sandbox) |
+| Separated Cloud Run API + Workers (`deploy-gcp.yml`, `cloudrun-service.yaml`) | **INTEGRATED** | Deploys `gods-perps-api` (`API_SERVICE`) and protected `gods-perps-workers` (`EXECUTION_WORKER`, `--no-allow-unauthenticated`) in `us-west1` with `REQUIRE_POSTGRES=true` |
+| Environment preset templates & canonical inventory | **VERIFIED** | `.env.example`, `.env.development.example`, `.env.production.example` aligned with `us-west1`, `flowing-camera-sskhn`, `REQUIRE_POSTGRES`, `GCP_KMS_KEY_RESOURCE`, and zero secrets |
+| Region standardization (`us-west1`) | **VERIFIED** | Eliminated `us-central1` mismatches across `server/env.ts`, `server/gcpKms.ts`, `firebase.json`, `dataconnect/dataconnect.yaml`, `.github/workflows/`, and deployment docs |
+| PostgreSQL pool resilience & fail-closed boot guard | **TESTED & VERIFIED** | Added TCP keepalive, idle connection recycling, transient disconnect retry (`server/db.ts`, `src/db/index.ts`), and `REQUIRE_POSTGRES=true` fail-closed exit (`server.ts`) |
+| Cloud KMS envelope wallet lifecycle (`walletProvider.ts`, `walletService.ts`, `walletVault.ts`) | **INTEGRATED & TESTED** | Wired `GCP_KMS_ENVELOPE` through wallet creation, delegated signing, primary withdrawal signing, and passphrase recovery backup/restore (verified via mock `KmsEnvelopeTransport`; live GCP KMS key pending owner creation) |
+| Dead file cleanup | **VERIFIED** | Removed unreferenced `src/middleware/auth.ts`; unused `framer-motion` / `autoprefixer` documented without altering `bun.lock` |
+| Comprehensive documentation (`README.md` & specs) | **VERIFIED** | Root `README.md` covers all 30 operational, architectural, security, GCP, Firebase, wallet, migration, and release gates |
+| Git branch / push / remote CI execution | **BLOCKED (SANDBOX)** | Workspace lacks `.git`, `gh`, `docker`, and `gcloud`; branch/PR/remote CI must be executed from owner's git-connected environment |
+

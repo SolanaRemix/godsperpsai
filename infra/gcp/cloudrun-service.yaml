@@ -1,4 +1,4 @@
-# GODS PERPS AI V1.5.1 — Google Cloud Run Service Specification Template (Knative / Cloud Run v2)
+# GODS PERPS AI V1.5.2 — Google Cloud Run Service Specification Template (Knative / Cloud Run v2)
 # Substitute placeholders before applying:
 #   __GCP_PROJECT_ID__  e.g. flowing-camera-sskhn
 #   __GCP_REGION__      e.g. us-west1
@@ -41,8 +41,12 @@ spec:
               value: "PAPER"
             - name: MAINNET_EXECUTION_LOCK
               value: "true"
+            - name: REQUIRE_POSTGRES
+              value: "true"
             - name: WORKER_ROLE
               value: "API_SERVICE"
+            - name: GOOGLE_CLOUD_PROJECT
+              value: "__GCP_PROJECT_ID__"
             - name: GCP_REGION
               value: "__GCP_REGION__"
             - name: FIREBASE_PROJECT_ID

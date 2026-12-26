@@ -30,3 +30,12 @@ GODS PERPS AI's native self-hosted Solana Smart Wallet encrypts user keypairs at
 1. **Cryptographic App Check Verification**: `verifyAppCheckToken()` verifies tokens through `firebase-admin/app-check` (`adminAppCheck.verifyToken`) instead of structural header decoding, failing closed on missing, malformed, unsigned, forged, or expired tokens when `FIREBASE_APP_CHECK_ENFORCED=true`.
 2. **Tenant-Locked SQL Connect**: All read-only queries in `dataconnect/connector/queries.gql` remove client-supplied `$userId` parameters and bind strictly to the authenticated caller via `user: { firebaseUid: { eq_expr: "auth.uid" } }`.
 3. **Cloud KMS Envelope Helpers**: `server/walletVault.ts` wraps per-wallet AES-256-GCM DEKs via Cloud KMS with strict AAD binding (`version`, `userId`, `walletId`, `network`, `keyRole`, `publicKey`) and fails closed when KMS is unreachable or metadata mismatches.
+
+---
+
+## V1.5.2 Security & Deployment Hardening
+1. **End-to-End KMS Wallet Lifecycle**: `NativeSolanaWalletProvider` and `SmartWalletService` now route wallet key creation, delegated trading signature decryption, primary withdrawal signature decryption, and recovery restoration through `GCP_KMS_ENVELOPE` whenever `GCP_KMS_KEY_RESOURCE` is active.
+2. **PostgreSQL Fail-Closed Enforcement**: Setting `REQUIRE_POSTGRES=true` (enforced in Cloud Run production and `.env.production.example`) prevents silent downgrade to local JSON WAL if Cloud SQL is misconfigured or unreachable.
+3. **Unauthenticated Worker Isolation**: `.github/workflows/deploy-gcp.yml` deploys `gods-perps-workers` with `--no-allow-unauthenticated`, while Cloud Scheduler dispatches internal ticks using OIDC + constant-time `X-Worker-Secret` verification.
+4. **Zero-Leak Build Context**: `.dockerignore` excludes `.env*` (except `.env*.example`), `data/`, `backups/`, `.git`, and `node_modules` from container images.
+

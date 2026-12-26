@@ -13,6 +13,7 @@ import {
   resolveNetworkRpcUrl,
   SOLANA_GENESIS_HASHES,
 } from './env.ts';
+import { getCloudKmsKeyResourceName } from './gcpKms.ts';
 import { ALLOWED_SOLANA_PROGRAM_IDS } from './signer.ts';
 import { createEmptyMultiUserWalletState, DurableStore, getTodayUtcKey, redactSecrets } from './store.ts';
 import {
@@ -2298,45 +2299,52 @@ export class SmartWalletService {
       return { ok: true, status: 201, recovery: event };
     }
 
-    const mk = parseWalletMasterKey(params.masterKeyOverride ?? process.env.WALLET_MASTER_KEY);
-    if (!mk.ok || !mk.key) {
+    const ws = this.getWalletState();
+    const primaryRecord = (ws.encryptedKeys ?? []).find(
+      (k) =>
+        k.walletId === wallet.id &&
+        k.userId === actor.id &&
+        k.network === params.network &&
+        k.keyRole === 'PRIMARY_OWNER'
+    );
+    const tradingRecord = (ws.encryptedKeys ?? []).find(
+      (k) =>
+        k.walletId === wallet.id &&
+        k.userId === actor.id &&
+        k.network === params.network &&
+        k.keyRole === 'TRADING_AUTHORITY'
+    );
+    if (!primaryRecord || !tradingRecord) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'VAULT_KEYS_NOT_FOUND',
+        error: 'Encrypted vault key records not found for this wallet.',
+      };
+    }
+
+    const usesKms =
+      primaryRecord.envelopeMode === 'GCP_KMS_ENVELOPE' &&
+      tradingRecord.envelopeMode === 'GCP_KMS_ENVELOPE';
+    const mk = usesKms
+      ? null
+      : parseWalletMasterKey(params.masterKeyOverride ?? process.env.WALLET_MASTER_KEY);
+    if (!usesKms && (!mk || !mk.ok || !mk.key)) {
       return {
         ok: false,
         status: 503,
-        code: mk.code ?? 'WALLET_MASTER_KEY_MISSING',
-        error: mk.error ?? 'WALLET_MASTER_KEY is required to create an authenticated recovery backup.',
+        code: mk?.code ?? 'WALLET_MASTER_KEY_MISSING',
+        error:
+          mk?.error ??
+          'WALLET_MASTER_KEY is required to create an authenticated recovery backup.',
       };
     }
 
     try {
-      const ws = this.getWalletState();
-      const primaryRecord = (ws.encryptedKeys ?? []).find(
-        (k) =>
-          k.walletId === wallet.id &&
-          k.userId === actor.id &&
-          k.network === params.network &&
-          k.keyRole === 'PRIMARY_OWNER'
-      );
-      const tradingRecord = (ws.encryptedKeys ?? []).find(
-        (k) =>
-          k.walletId === wallet.id &&
-          k.userId === actor.id &&
-          k.network === params.network &&
-          k.keyRole === 'TRADING_AUTHORITY'
-      );
-      if (!primaryRecord || !tradingRecord) {
-        return {
-          ok: false,
-          status: 404,
-          code: 'VAULT_KEYS_NOT_FOUND',
-          error: 'Encrypted vault key records not found for this wallet.',
-        };
-      }
-
       const bundle = await createAuthenticatedRecoveryBackup({
         primaryRecord,
         tradingRecord,
-        masterKey: mk.key,
+        masterKey: mk?.key,
         userPassphrase: params.recoveryPassphrase,
       });
 
@@ -2347,7 +2355,7 @@ export class SmartWalletService {
         network: params.network,
         provider: 'NATIVE',
         providerActivityId: `native-bkp-${crypto.randomBytes(4).toString('hex')}`,
-        recoveryMethod: 'NATIVE_VAULT_PASSPHRASE_BACKUP',
+        recoveryMethod: usesKms ? 'GCP_KMS_PASSPHRASE_BACKUP' : 'NATIVE_VAULT_PASSPHRASE_BACKUP',
         status: 'COMPLETED',
         reason: (params.reason || 'Authenticated encrypted recovery backup created').slice(0, 200),
         sessionsRevokedCount: revRes.revokedCount ?? 0,
@@ -2378,7 +2386,7 @@ export class SmartWalletService {
         error: err instanceof Error ? err.message : 'Unable to create encrypted recovery backup.',
       };
     } finally {
-      zeroBuffer(mk.key);
+      if (mk?.key) zeroBuffer(mk.key);
     }
   }
 
@@ -2416,13 +2424,18 @@ export class SmartWalletService {
       return { ok: false, status: 404, code: 'WALLET_NOT_FOUND', error: `No ${params.network} Smart Wallet found.` };
     }
 
-    const mk = parseWalletMasterKey(params.targetMasterKeyOverride ?? process.env.WALLET_MASTER_KEY);
-    if (!mk.ok || !mk.key) {
+    const useKms = Boolean(getCloudKmsKeyResourceName());
+    const mk = useKms
+      ? null
+      : parseWalletMasterKey(params.targetMasterKeyOverride ?? process.env.WALLET_MASTER_KEY);
+    if (!useKms && (!mk || !mk.ok || !mk.key)) {
       return {
         ok: false,
         status: 503,
-        code: mk.code ?? 'WALLET_MASTER_KEY_MISSING',
-        error: mk.error ?? 'WALLET_MASTER_KEY is required to restore encrypted vault keys.',
+        code: mk?.code ?? 'WALLET_MASTER_KEY_MISSING',
+        error:
+          mk?.error ??
+          'GCP_KMS_KEY_RESOURCE or WALLET_MASTER_KEY is required to restore encrypted vault keys.',
       };
     }
 
@@ -2430,7 +2443,8 @@ export class SmartWalletService {
       const restored = await restoreVaultKeysFromRecoveryBackup({
         bundle: params.bundle,
         userPassphrase: params.recoveryPassphrase,
-        targetMasterKey: mk.key,
+        targetMasterKey: mk?.key,
+        useCloudKmsEnvelope: useKms,
         expectedUserId: actor.id,
         expectedWalletId: wallet.id,
         expectedNetwork: params.network,
@@ -2490,7 +2504,7 @@ export class SmartWalletService {
         error: err instanceof Error ? err.message : 'Wallet recovery restoration failed.',
       };
     } finally {
-      zeroBuffer(mk.key);
+      if (mk?.key) zeroBuffer(mk.key);
     }
   }
 

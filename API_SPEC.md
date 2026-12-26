@@ -35,3 +35,11 @@ All authentication routes are protected by sliding-window rate limiting (returni
 - `POST /api/profitability/ev-preview` — Computes exact 6-cost Net PnL, Expected Value (EV), Market Regime, and Strategy Degradation status.
 - `POST /api/backtest/walk-forward` (`OPERATOR`+) — Runs strictly chronological zero-lookahead In-Sample / Out-of-Sample Walk-Forward validation.
 - `POST /api/internal/workers/:task` (`market-tick` | `execution-tick` | `reconcile-tick`) — Protected by constant-time `X-Worker-Secret` or `ADMIN`/`OWNER` auth + PostgreSQL distributed lock (`worker_execution_locks`).
+
+---
+
+## V1.5.2 Health & Readiness Contract
+- `GET /api/health` returns `{ ok: true, version: "1.5.2", region: "us-west1", workerRole, mainnetLock: true, mode, workerId, tickCount, postgresConfigured }`.
+- `GET /api/ready` checks graceful drain state and PostgreSQL availability (enforced whenever PostgreSQL is configured or `REQUIRE_POSTGRES=true`), returning `HTTP 200 { ok: true, ready: true, version: "1.5.2", region: "us-west1", database }` or `HTTP 503` when unready.
+- `GET /api/gcp/status` reports `region: "us-west1"`, Cloud SQL, Firebase Auth/App Check, KMS key presence (`GCP_KMS_KEY_RESOURCE` / `ENCRYPTED_SIGNER_KEYREF`), Secret Manager readiness, and Starter monthly cost estimate.
+

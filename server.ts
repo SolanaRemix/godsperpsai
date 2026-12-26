@@ -151,6 +151,25 @@ async function bootstrap() {
 
   const store = new DurableStore();
   const db = new PostgresRepository();
+  if (envReport.requirePostgres) {
+    if (!db.isConfigured()) {
+      logStructured('error', 'postgres_required_but_unconfigured', {
+        nodeEnv: envReport.nodeEnv,
+      });
+      throw new Error(
+        'REQUIRE_POSTGRES=true requires Cloud SQL / PostgreSQL credentials (refusing silent JSON WAL fallback).'
+      );
+    }
+    const bootDbHealth = await db.checkHealth();
+    if (!bootDbHealth.postgresConnected) {
+      logStructured('error', 'postgres_required_boot_unreachable', {
+        error: bootDbHealth.error ?? 'Connection check failed',
+      });
+      throw new Error(
+        bootDbHealth.error ?? 'REQUIRE_POSTGRES=true failed PostgreSQL readiness check on boot.'
+      );
+    }
+  }
   const auth = new AuthService(store);
   const networkCtrl = new NetworkController(store);
   if (db.isConfigured()) {
@@ -270,7 +289,7 @@ async function bootstrap() {
     const s = store.getState();
     res.json({
       ok: !shuttingDown,
-      version: '1.5.0',
+      version: '1.5.2',
       workerRole,
       mainnetLock: true,
       mode: networkCtrl.getActiveNetwork(),
@@ -287,13 +306,16 @@ async function bootstrap() {
       return;
     }
     const dbHealth = db.isConfigured() ? await db.checkHealth() : db.getCachedHealth();
-    const ready = !db.isConfigured() || dbHealth.postgresConnected;
+    const ready = envReport.requirePostgres
+      ? db.isConfigured() && dbHealth.postgresConnected
+      : !db.isConfigured() || dbHealth.postgresConnected;
     res.status(ready ? 200 : 503).json({
       ready,
       workerRole,
       mainnetLock: true,
       activeNetwork: networkCtrl.getActiveNetwork(),
       persistenceMode: dbHealth.mode,
+      requirePostgres: envReport.requirePostgres,
       firebaseAuth: getFirebaseAuthStatus(),
       checkedAt: Date.now(),
     });

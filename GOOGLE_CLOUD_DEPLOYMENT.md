@@ -1,11 +1,11 @@
-# GODS PERPS AI V1.5 — Google Cloud Deployment Guide
+# GODS PERPS AI V1.5.2 — Google Cloud Deployment Guide
 
 ## 1. Architecture Overview
-- **Frontend**: Firebase Hosting (`firebase.json`) serving the Vite/React production bundle (`dist/`) over HTTPS with SPA fallback and `/api/**` rewrite to Cloud Run (`gods-perps-api`).
-- **Backend**: Google Cloud Run (`infra/gcp/cloudrun-service.yaml`, `Dockerfile` built on `oven/bun:1.4-alpine` with `bun install --frozen-lockfile`, copying `src/` and `firebase-applet-config.json`).
-- **Authoritative Financial Database**: Google Cloud SQL for PostgreSQL (`ai-studio-fb7fe249` in `us-west1`, `migrations/001_init.sql` through `migrations/007_v1_5_gcp_firebase_production.sql`, 39 tables, double-entry ledger, Row-Level Security).
-- **Typed Read Views**: Firebase SQL Connect (`dataconnect/dataconnect.yaml`, `dataconnect/schema/schema.gql`, `dataconnect/connector/queries.gql`) — strictly read-only `@auth(level: USER)` scoped to `auth.uid` (zero client `$userId` arguments).
-- **Durable Scheduling**: Google Cloud Scheduler (`infra/gcp/cloud-scheduler.yaml`) invoking `/api/internal/workers/{market-tick|execution-tick|reconcile-tick}` authenticated via OIDC service account tokens and guarded by PostgreSQL distributed locks (`worker_execution_locks`).
+- **Frontend**: Firebase Hosting (`firebase.json`, `us-west1`) serving the Vite/React production bundle (`dist/`) over HTTPS with SPA fallback and `/api/**` rewrite to Cloud Run (`gods-perps-api`).
+- **Backend**: Google Cloud Run (`infra/gcp/cloudrun-service.yaml`, `Dockerfile` built on `oven/bun:1.4-alpine` with `.dockerignore` and `bun install --frozen-lockfile`, copying `src/` and `firebase-applet-config.json`). API (`WORKER_ROLE=API_SERVICE`) is public-facing with auth/OIDC checks; background execution (`gods-perps-workers`, `WORKER_ROLE=EXECUTION_WORKER`) deploys with `--no-allow-unauthenticated` and `REQUIRE_POSTGRES=true`.
+- **Authoritative Financial Database**: Google Cloud SQL for PostgreSQL (`ai-studio-fb7fe249` in `us-west1`, `cloud_sql_development_database`, `migrations/001_init.sql` through `migrations/007_v1_5_gcp_firebase_production.sql`, 39 tables, double-entry ledger, Row-Level Security).
+- **Typed Read Views**: Firebase SQL Connect (`dataconnect/dataconnect.yaml` in `us-west1`, `dataconnect/schema/schema.gql`, `dataconnect/connector/queries.gql`) — strictly read-only `@auth(level: USER)` scoped to `auth.uid` (zero client `$userId` arguments).
+- **Durable Scheduling**: Google Cloud Scheduler (`infra/gcp/cloud-scheduler.yaml`) invoking `/api/internal/workers/{market-tick|execution-tick|reconcile-tick}` authenticated via OIDC service account tokens + `X-Worker-Secret` and guarded by PostgreSQL distributed locks (`worker_execution_locks`).
 - **Secrets & Keys**: Google Secret Manager + Google Cloud KMS (`server/gcpKms.ts`, `server/walletVault.ts`) accessed via Cloud Run Workload Identity (zero service-account JSON keys).
 
 ## 2. Estimated Monthly Infrastructure Costs (Owner Approval Required Before Provisioning)
@@ -25,9 +25,10 @@
 
 ## 3. Exact Step-by-Step Deployment Commands
 ```bash
-# 1. Authenticate & set GCP project (single compatible region: us-central1)
+# 1. Authenticate & set GCP project (single authoritative region: us-west1)
 gcloud auth login
-gcloud config set project YOUR_GCP_PROJECT_ID
+gcloud config set project flowing-camera-sskhn
+gcloud config set compute/region us-west1
 
 # 2. Enable required Google Cloud APIs
 gcloud services enable \
@@ -39,10 +40,10 @@ gcloud services enable \
   cloudscheduler.googleapis.com \
   dataconnect.googleapis.com
 
-# 3. Create Artifact Registry repository
+# 3. Create Artifact Registry repository in us-west1
 gcloud artifacts repositories create gods-perps \
   --repository-format=docker \
-  --location=us-central1
+  --location=us-west1
 
 # 4. Provision secrets in Secret Manager (never invent or commit secrets)
 openssl rand -hex 32 | gcloud secrets create gods-perps-session-secret --data-file=-
@@ -57,5 +58,5 @@ openssl rand -hex 32 | gcloud secrets create gods-perps-worker-dispatch-secret -
 ```
 
 ## 4. Mandatory Release Safety Lock
-- `MAINNET_EXECUTION_LOCK="true"` and `ACTIVE_NETWORK="PAPER"` are enforced in `Dockerfile`, `infra/gcp/cloudrun-service.yaml`, and `.github/workflows/deploy-gcp.yml`.
+- `MAINNET_EXECUTION_LOCK="true"` and `ACTIVE_NETWORK="PAPER"` are enforced in `Dockerfile`, `infra/gcp/cloudrun-service.yaml`, `.env*.example`, and `.github/workflows/deploy-gcp.yml`.
 - Live Mainnet execution is NEVER enabled automatically during deployment.

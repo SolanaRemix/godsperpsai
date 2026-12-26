@@ -1,13 +1,13 @@
 specVersion: "v1beta"
 serviceId: "gods-perps-sql-connect"
-location: "us-central1"
+location: "us-west1"
 schema:
   source: "./schema"
   datasource:
     postgresql:
-      database: "godsperps"
+      database: "cloud_sql_development_database"
       cloudSql:
-        instanceId: "gods-perps-pg"
+        instanceId: "ai-studio-fb7fe249"
       # Never drop/overwrite production financial tables via Data Connect schema push;
       # all DDL is managed strictly via forward-only migrations/001..007.sql
       schemaValidation: "COMPATIBLE"

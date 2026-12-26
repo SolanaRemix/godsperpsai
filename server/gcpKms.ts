@@ -189,7 +189,7 @@ export async function detectGcpRuntimeMetadata(force = false): Promise<GcpDetect
   logStructured('info', 'gcp_runtime_auto_detected', {
     onCloudRun,
     metadataReachable: detectedRuntimeCache.metadataReachable,
-    region: metadataRegion ?? process.env.GCP_REGION ?? 'us-central1',
+    region: metadataRegion ?? process.env.GCP_REGION ?? 'us-west1',
     workloadIdentityActive: detectedRuntimeCache.workloadIdentityActive,
     firebaseConfigPresent: fbCfg.present,
   });
@@ -511,7 +511,7 @@ export function getGcpInfrastructureStatus(postgresConfigured: boolean): GcpInfr
     ? 'GCP_METADATA'
     : 'UNSET';
 
-  const region = envRegion || runtime.metadataRegion || 'us-central1';
+  const region = envRegion || runtime.metadataRegion || 'us-west1';
   const regionSource: GcpInfrastructureStatus['regionSource'] = envRegion
     ? 'ENV'
     : runtime.metadataRegion

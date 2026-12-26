@@ -12,6 +12,6 @@ Because this AI Studio workspace is standalone (no `.git` remote connected to `h
 
 ## Release Workflow Policy (PAPER vs Live Authorization)
 - `.github/workflows/release.yml` is strictly manual (`workflow_dispatch`) and refuses to run unless `release_type == 'PAPER_CERTIFICATION'` and `confirm_mainnet_locked == true`.
-- **PAPER Release Certification** (`v1.0.x` tags): certifies deterministic risk enforcement (`MAX_LEVERAGE = 5`, X250 disabled, `0.25%` / `0.50%` stop-loss-risk-first sizing), Smart Money provider integrity, and paper monitoring.
-- **Live Trading Authorization**: completely separate governance gate requiring all 12 release gates in `ACCEPTANCE_EVIDENCE.md`, external KMS/HSM security review, verified dedicated RPC & isolated wallets, and explicit owner authorization.
-- Never merge automatically; never commit `data/` runtime state, `backups/`, or `.env` files.
+- **PAPER Release Certification** (`v1.5.x` / `1.5.2` tags): verifies `package.json` version alignment, Docker runtime health/readiness (`version: "1.5.2"`, `mainnetLock: true`, `ready: true`), deterministic risk enforcement (`MAX_LEVERAGE = 5`, X250 disabled, `0.25%` / `0.50%` stop-loss-risk-first sizing), Smart Money provider integrity, and Cloud SQL schema readiness.
+- **Live Trading Authorization**: completely separate governance gate requiring all release gates in `ACCEPTANCE_EVIDENCE.md`, live Cloud KMS provisioning (`GCP_KMS_KEY_RESOURCE`), external security review, verified dedicated RPC & isolated Devnet execution/reconciliation, and explicit owner authorization.
+- Never merge automatically; never commit `data/` runtime state, `backups/`, or real `.env` secret files.

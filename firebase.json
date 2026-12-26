@@ -28,7 +28,7 @@
         "source": "/api/**",
         "run": {
           "serviceId": "gods-perps-api",
-          "region": "us-central1"
+          "region": "us-west1"
         }
       },
       {

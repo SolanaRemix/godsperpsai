@@ -293,14 +293,25 @@ export function encryptSecretKeyToVaultRecord(params: {
  */
 export async function decryptVaultRecordToSecretKey(params: {
   record: EncryptedWalletKeyRecord;
-  masterKey: Buffer;
+  masterKey?: Buffer;
   expectedUserId?: string;
   expectedWalletId?: string;
   expectedNetwork?: NetworkMode;
   expectedKeyRole?: WalletKeyRole;
+  kmsTransport?: KmsEnvelopeTransport;
 }): Promise<Uint8Array> {
   const { record, masterKey } = params;
-  if (masterKey.length !== MASTER_KEY_BYTES) {
+  if (record.envelopeMode === 'GCP_KMS_ENVELOPE') {
+    return decryptCloudKmsEnvelopeRecordToSecretKey({
+      record,
+      expectedUserId: params.expectedUserId,
+      expectedWalletId: params.expectedWalletId,
+      expectedNetwork: params.expectedNetwork,
+      expectedKeyRole: params.expectedKeyRole,
+      transport: params.kmsTransport,
+    });
+  }
+  if (!masterKey || masterKey.length !== MASTER_KEY_BYTES) {
     throw new Error('VAULT_DECRYPT_FAILED: Invalid WALLET_MASTER_KEY length.');
   }
   if (record.algorithm !== 'AES-256-GCM') {
@@ -403,11 +414,12 @@ export async function decryptVaultRecordToSecretKey(params: {
 export async function withDecryptedVaultKeypair<T>(
   params: {
     record: EncryptedWalletKeyRecord;
-    masterKey: Buffer;
+    masterKey?: Buffer;
     expectedUserId?: string;
     expectedWalletId?: string;
     expectedNetwork?: NetworkMode;
     expectedKeyRole?: WalletKeyRole;
+    kmsTransport?: KmsEnvelopeTransport;
   },
   fn: (keypair: Keypair) => Promise<T>
 ): Promise<T> {
@@ -434,12 +446,13 @@ export async function withDecryptedVaultKeypair<T>(
  */
 export async function signSolanaTransactionWithVaultKey(params: {
   record: EncryptedWalletKeyRecord;
-  masterKey: Buffer;
+  masterKey?: Buffer;
   serializedTxBase64: string;
   expectedUserId: string;
   expectedWalletId: string;
   expectedNetwork: NetworkMode;
   expectedKeyRole: WalletKeyRole;
+  kmsTransport?: KmsEnvelopeTransport;
 }): Promise<NativeTransactionSignResult> {
   const raw = Buffer.from(params.serializedTxBase64.trim(), 'base64');
   if (raw.length < 32) {
@@ -454,6 +467,7 @@ export async function signSolanaTransactionWithVaultKey(params: {
       expectedWalletId: params.expectedWalletId,
       expectedNetwork: params.expectedNetwork,
       expectedKeyRole: params.expectedKeyRole,
+      kmsTransport: params.kmsTransport,
     },
     async (kp) => {
       // Try VersionedTransaction first (handles both v0 and legacy message formats cleanly in web3.js)
@@ -533,8 +547,9 @@ export async function rotateVaultKeyRecord(params: {
 export async function createAuthenticatedRecoveryBackup(params: {
   primaryRecord: EncryptedWalletKeyRecord;
   tradingRecord: EncryptedWalletKeyRecord;
-  masterKey: Buffer;
+  masterKey?: Buffer;
   userPassphrase: string;
+  kmsTransport?: KmsEnvelopeTransport;
 }): Promise<AuthenticatedRecoveryBundle> {
   if (!params.userPassphrase || params.userPassphrase.length < 10) {
     throw new Error('Recovery passphrase must be at least 10 characters.');
@@ -551,6 +566,7 @@ export async function createAuthenticatedRecoveryBackup(params: {
     record: params.primaryRecord,
     masterKey: params.masterKey,
     expectedKeyRole: 'PRIMARY_OWNER',
+    kmsTransport: params.kmsTransport,
   });
   let tradingSec: Uint8Array | null = null;
   let recoveryKey: Buffer | null = null;
@@ -560,6 +576,7 @@ export async function createAuthenticatedRecoveryBackup(params: {
       record: params.tradingRecord,
       masterKey: params.masterKey,
       expectedKeyRole: 'TRADING_AUTHORITY',
+      kmsTransport: params.kmsTransport,
     });
 
     const salt = crypto.randomBytes(SALT_BYTES);
@@ -625,7 +642,9 @@ export async function createAuthenticatedRecoveryBackup(params: {
 export async function restoreVaultKeysFromRecoveryBackup(params: {
   bundle: AuthenticatedRecoveryBundle;
   userPassphrase: string;
-  targetMasterKey: Buffer;
+  targetMasterKey?: Buffer;
+  useCloudKmsEnvelope?: boolean;
+  kmsTransport?: KmsEnvelopeTransport;
   expectedUserId: string;
   expectedWalletId: string;
   expectedNetwork: NetworkMode;
@@ -644,6 +663,9 @@ export async function restoreVaultKeysFromRecoveryBackup(params: {
     bundle.network !== params.expectedNetwork
   ) {
     throw new Error('RECOVERY_FAILED: Recovery bundle does not match authenticated user/wallet/network.');
+  }
+  if (!params.useCloudKmsEnvelope && (!params.targetMasterKey || params.targetMasterKey.length !== MASTER_KEY_BYTES)) {
+    throw new Error('RECOVERY_FAILED: Either WALLET_MASTER_KEY or Cloud KMS envelope is required.');
   }
 
   const salt = Buffer.from(bundle.saltB64, 'base64');
@@ -710,6 +732,30 @@ export async function restoreVaultKeysFromRecoveryBackup(params: {
 
     const version = params.targetVersion ?? getWalletEncryptionVersion();
     const now = Date.now();
+    if (params.useCloudKmsEnvelope) {
+      const primaryRecord = await encryptSecretKeyWithCloudKmsEnvelope({
+        secretKey: primarySec,
+        publicKey: primaryPub,
+        userId: bundle.userId,
+        walletId: bundle.walletId,
+        network: bundle.network,
+        keyRole: 'PRIMARY_OWNER',
+        version,
+        transport: params.kmsTransport,
+      });
+      const tradingRecord = await encryptSecretKeyWithCloudKmsEnvelope({
+        secretKey: tradingSec,
+        publicKey: tradingPub,
+        userId: bundle.userId,
+        walletId: bundle.walletId,
+        network: bundle.network,
+        keyRole: 'TRADING_AUTHORITY',
+        version,
+        transport: params.kmsTransport,
+      });
+      return { primaryRecord, tradingRecord };
+    }
+
     const primaryRecord = encryptSecretKeyToVaultRecord({
       secretKey: primarySec,
       publicKey: primaryPub,
@@ -717,7 +763,7 @@ export async function restoreVaultKeysFromRecoveryBackup(params: {
       walletId: bundle.walletId,
       network: bundle.network,
       keyRole: 'PRIMARY_OWNER',
-      masterKey: params.targetMasterKey,
+      masterKey: params.targetMasterKey!,
       version,
       createdAt: now,
       rotatedAt: now,
@@ -729,7 +775,7 @@ export async function restoreVaultKeysFromRecoveryBackup(params: {
       walletId: bundle.walletId,
       network: bundle.network,
       keyRole: 'TRADING_AUTHORITY',
-      masterKey: params.targetMasterKey,
+      masterKey: params.targetMasterKey!,
       version,
       createdAt: now,
       rotatedAt: now,

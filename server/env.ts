@@ -66,6 +66,7 @@ export interface EnvValidationReport {
   devnetWalletConfigured: boolean;
   kmsKeyRefConfigured: boolean;
   postgresConfigured: boolean;
+  requirePostgres: boolean;
   postgresPartialConfig: boolean;
   sqlPort: number;
   sqlPortValid: boolean;
@@ -274,7 +275,7 @@ export function validateEnvironment(): EnvValidationReport {
     gcpRuntime.metadataProjectId ||
     '';
   const gcpRegionDetected =
-    (process.env.GCP_REGION ?? '').trim() || gcpRuntime.metadataRegion || 'us-central1';
+    (process.env.GCP_REGION ?? '').trim() || gcpRuntime.metadataRegion || 'us-west1';
   const firebaseProjectId =
     (process.env.FIREBASE_PROJECT_ID ?? '').trim() || gcpRuntime.firebaseConfigProjectId || '';
   const firebaseAppId =
@@ -293,6 +294,7 @@ export function validateEnvironment(): EnvValidationReport {
   const sqlDbSet = isNonPlaceholder(process.env.SQL_DB_NAME);
   const sqlSetCount = [sqlHostSet, sqlUserSet, sqlPassSet, sqlDbSet].filter(Boolean).length;
   const postgresConfigured = databaseUrlValid || sqlSetCount === 4;
+  const requirePostgres = (process.env.REQUIRE_POSTGRES ?? '').trim().toLowerCase() === 'true';
   const postgresPartialConfig =
     databaseUrlInvalid || (!databaseUrlValid && sqlSetCount > 0 && sqlSetCount < 4);
 
@@ -331,6 +333,10 @@ export function validateEnvironment(): EnvValidationReport {
   if (postgresPartialConfig) {
     warnings.push(
       'Incomplete PostgreSQL SQL_* configuration — set all of SQL_HOST, SQL_USER, SQL_PASSWORD, SQL_DB_NAME or leave all unset to use JSON WAL.'
+    );
+  } else if (requirePostgres && !postgresConfigured) {
+    warnings.push(
+      'REQUIRE_POSTGRES=true is enabled but PostgreSQL is unconfigured — server startup will fail closed until DATABASE_URL or complete SQL_* credentials are provided.'
     );
   } else if (!postgresConfigured) {
     warnings.push(
@@ -618,6 +624,7 @@ export function validateEnvironment(): EnvValidationReport {
     devnetWalletConfigured,
     kmsKeyRefConfigured,
     postgresConfigured,
+    requirePostgres,
     postgresPartialConfig,
     sqlPort: portParsed.port,
     sqlPortValid: portParsed.valid,

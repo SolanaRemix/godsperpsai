@@ -1,4 +1,4 @@
-name: GODS PERPS AI V1.5.1 CI
+name: GODS PERPS AI V1.5.2 CI
 
 on:
   push:
@@ -65,12 +65,57 @@ jobs:
       - name: Production Vite build
         run: bun run build
 
-      - name: Docker container build & health verification
+      - name: Docker container build & runtime health verification
         run: |
+          set -euo pipefail
+          CONTAINER_NAME="gods-ci-test"
+          cleanup() {
+            docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
           docker build -t gods-perps-ai:ci .
-          docker run -d --name gods-ci-test -p 8080:8080 -e ACTIVE_NETWORK=PAPER -e MAINNET_EXECUTION_LOCK=true gods-perps-ai:ci
-          sleep 4
-          curl -fsS http://127.0.0.1:8080/api/health | grep -q '"mainnetLock":true'
-          curl -fsS http://127.0.0.1:8080/api/ready | grep -q '"ready":true'
-          curl -fsS http://127.0.0.1:8080/api/gcp/status | grep -q '"mainnetLock":true'
-          docker rm -f gods-ci-test
+          docker run -d --name "${CONTAINER_NAME}" -p 8080:8080 \
+            -e NODE_ENV=production \
+            -e PORT=8080 \
+            -e ACTIVE_NETWORK=PAPER \
+            -e MAINNET_EXECUTION_LOCK=true \
+            -e GCP_REGION=us-west1 \
+            gods-perps-ai:ci
+
+          READY=0
+          for i in $(seq 1 30); do
+            STATUS=$(docker inspect -f '{{.State.Status}}' "${CONTAINER_NAME}" 2>/dev/null || echo "missing")
+            if [ "${STATUS}" != "running" ]; then
+              echo "ERROR: Container exited early (status=${STATUS})"
+              docker inspect -f 'ExitCode={{.State.ExitCode}} Error={{.State.Error}} Health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${CONTAINER_NAME}" || true
+              docker logs "${CONTAINER_NAME}" || true
+              exit 1
+            fi
+            if curl -fsS http://127.0.0.1:8080/api/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:8080/api/ready >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "${READY}" -ne 1 ]; then
+            echo "ERROR: Container failed bounded readiness polling after 30s"
+            docker inspect -f 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} Health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${CONTAINER_NAME}" || true
+            docker logs "${CONTAINER_NAME}" || true
+            exit 1
+          fi
+
+          HEALTH_JSON=$(curl -fsS http://127.0.0.1:8080/api/health)
+          READY_JSON=$(curl -fsS http://127.0.0.1:8080/api/ready)
+          GCP_JSON=$(curl -fsS http://127.0.0.1:8080/api/gcp/status)
+
+          echo "HEALTH=${HEALTH_JSON}"
+          echo "READY=${READY_JSON}"
+          echo "GCP=${GCP_JSON}"
+
+          echo "${HEALTH_JSON}" | grep -q '"mainnetLock":true'
+          echo "${HEALTH_JSON}" | grep -q '"version":"1.5.2"'
+          echo "${READY_JSON}" | grep -q '"ready":true'
+          echo "${GCP_JSON}" | grep -q '"mainnetLock":true'
+          echo "${GCP_JSON}" | grep -q '"region":"us-west1"'
