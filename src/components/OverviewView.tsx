@@ -14,6 +14,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api, fmtPrice, fmtTime, fmtUsd } from '../lib/api';
+import { RiskProtectionGauges } from './LiveTickerAndRiskBar';
 import {
   AssetSymbol,
   AutomationDurationHours,
@@ -624,6 +625,13 @@ export function OverviewView({
           </div>
         </div>
       </section>
+
+      <RiskProtectionGauges
+        state={state}
+        onState={onState}
+        onNotify={onNotify}
+        onNavigate={(tab) => onNavigate(tab)}
+      />
 
       {/* Cooldown notice if active */}
       {(cooldownActive || capital.consecutiveLosses >= config.risk.maxConsecutiveLosses) && (

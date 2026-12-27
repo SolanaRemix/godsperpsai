@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Pencil, RotateCcw, X } from 'lucide-react';
+import { Check, Pencil, RefreshCw, RotateCcw, ShieldCheck, X } from 'lucide-react';
 import { api, fmtDateTime, fmtPrice, fmtUsd } from '../lib/api';
 import { DashboardState, Position } from '../types';
 
@@ -75,6 +75,22 @@ export function PositionsView({ state, onState, onNotify }: PositionsViewProps) 
       onNotify('Position closed and recorded.', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Close failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReconcileWorker() {
+    setBusy(true);
+    try {
+      const res = await api.reconcileWorker();
+      onState(res.state);
+      onNotify(
+        `Jupiter reconciliation ${res.report.error ? 'errored' : 'complete'}: ${res.report.matchedCount} matched, ${res.report.discrepancies.length} discrepancies.`,
+        res.report.discrepancies.length > 0 || res.report.error ? 'warn' : 'info'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Reconciliation failed', 'error');
     } finally {
       setBusy(false);
     }
@@ -166,9 +182,26 @@ export function PositionsView({ state, onState, onNotify }: PositionsViewProps) 
 
       {/* Open Positions */}
       <section className="glass-panel rounded-2xl p-5 sm:p-6">
-        <h3 className="text-base font-semibold text-white pb-3 border-b border-white/10">
-          Open Positions ({openPositions.length})
-        </h3>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-white/10">
+          <div>
+            <h3 className="text-base font-semibold text-white">
+              Open Positions ({openPositions.length})
+            </h3>
+            <p className="text-xs font-mono-tabular text-slate-400 mt-0.5">
+              Worker State: {state.worker.lifecycleState} · Reconcile: {state.worker.reconciliationStatus ?? 'IDLE'}
+              {state.worker.reconciliationSummary ? ` (${state.worker.reconciliationSummary})` : ''}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleReconcileWorker}
+            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap self-start sm:self-auto"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-amber-400 ${busy ? 'animate-spin' : ''}`} />
+            Reconcile On-Chain
+          </button>
+        </div>
 
         {openPositions.length === 0 ? (
           <p className="text-sm text-slate-400 py-8 text-center">
@@ -205,7 +238,13 @@ export function PositionsView({ state, onState, onNotify }: PositionsViewProps) 
                         </span>
                         <span className="text-white font-medium">{pos.asset}</span>
                       </td>
-                      <td className="py-3 px-3 text-slate-400">{pos.mode}</td>
+                      <td className="py-3 px-3 text-slate-400">
+                        <div>{pos.mode}</div>
+                        <div className="inline-flex items-center gap-1 text-[10px] text-slate-500">
+                          <ShieldCheck className={`w-3 h-3 ${pos.onChainVerified ? 'text-emerald-400' : 'text-slate-500'}`} />
+                          {pos.onChainVerified ? 'On-Chain Readback' : pos.lifecycleState}
+                        </div>
+                      </td>
                       <td className="py-3 px-3 text-right text-slate-200">
                         {fmtPrice(pos.entryPrice, pos.asset)}
                       </td>

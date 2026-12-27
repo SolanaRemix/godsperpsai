@@ -391,18 +391,31 @@ export function MarketsView({
                 <span className="text-amber-300">{fmtPrice(estLiqPrice, selectedAsset)}</span>
               </div>
             </div>
+
+            {state.riskTelemetry?.anyRiskBrakeActive && (
+              <div className="rounded-xl bg-red-500/10 border border-red-400/35 p-3 text-xs space-y-1">
+                <div className="font-semibold text-red-200">
+                  Risk Brake Active — New Entries Blocked
+                </div>
+                <p className="text-red-200/85 font-mono-tabular">
+                  {state.riskTelemetry.activeBlockers.join(' · ')}
+                </p>
+              </div>
+            )}
           </div>
 
           <button
             type="submit"
-            disabled={busy || !snap || snap.price <= 0}
+            disabled={busy || !snap || snap.price <= 0 || Boolean(state.riskTelemetry?.anyRiskBrakeActive)}
             className={`w-full min-h-[46px] rounded-xl font-semibold text-sm cursor-pointer disabled:opacity-40 transition-colors ${
               side === 'LONG'
                 ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
                 : 'bg-red-500 hover:bg-red-400 text-white'
             }`}
           >
-            Submit Paper {side} {selectedAsset}
+            {state.riskTelemetry?.anyRiskBrakeActive
+              ? 'Entry Blocked by Risk Engine'
+              : `Submit Paper ${side} ${selectedAsset}`}
           </button>
         </form>
       </div>

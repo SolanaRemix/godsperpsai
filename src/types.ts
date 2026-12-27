@@ -350,6 +350,36 @@ export interface WorkerHealth {
   lastReconciledAt?: number | null;
   reconciliationStatus?: 'IDLE' | 'MATCHED' | 'DISCREPANCY' | 'ERROR';
   reconciliationSummary?: string | null;
+  rpcConsecutiveFailures?: number;
+  rpcCircuitOpen?: boolean;
+  rpcIdentityVerified?: boolean;
+}
+
+export interface RiskTelemetrySnapshot {
+  dailyLossUsd: number;
+  dailyLossPct: number;
+  maxDailyLossPct: number;
+  dailyLossRemainingPct: number;
+  dailyLossBreached: boolean;
+  drawdownPct: number;
+  maxDrawdownPct: number;
+  consecutiveLosses: number;
+  maxConsecutiveLosses: number;
+  consecutiveLossBreached: boolean;
+  cooldownActive: boolean;
+  cooldownRemainingMs: number;
+  dailyNotionalUsedUsd: number;
+  dailySpendingLimitUsd: number;
+  dailyTxCount: number;
+  dailyTxLimit: number;
+  rpcHealthy: boolean;
+  rpcCircuitOpen: boolean;
+  rpcConsecutiveFailures: number;
+  rpcProtectionEngaged: boolean;
+  killSwitchActive: boolean;
+  signerRevoked: boolean;
+  anyRiskBrakeActive: boolean;
+  activeBlockers: string[];
 }
 
 export interface SmartMoneySignalPublic {
@@ -723,6 +753,7 @@ export interface DashboardState {
   smartMoney?: SmartMoneyStatusPublic;
   backtestRuns: BacktestRunResult[];
   automationSession?: AutomationSessionState | null;
+  riskTelemetry?: RiskTelemetrySnapshot;
   updatedAt: number;
 }
 

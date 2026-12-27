@@ -179,6 +179,22 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
     }
   }
 
+  async function handleReconcileWorker() {
+    setBusy(true);
+    try {
+      const res = await api.reconcileWorker();
+      onState(res.state);
+      onNotify(
+        `Worker reconciled: ${res.report.matchedCount} matched, ${res.report.discrepancies.length} discrepancies.`,
+        res.report.discrepancies.length > 0 || res.report.error ? 'warn' : 'info'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Reconciliation failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleToggleRevoke() {
     setBusy(true);
     try {
@@ -381,6 +397,14 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
               >
                 Check Mainnet
               </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleReconcileWorker}
+                className="min-h-[34px] px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/30 text-[11px] font-medium text-amber-200 cursor-pointer whitespace-nowrap"
+              >
+                Reconcile
+              </button>
             </div>
           </div>
           <dl className="space-y-2.5 text-xs">
@@ -399,7 +423,19 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
               }
               mono
             />
-            <Row k="Worker ID" v={worker.workerId} mono />
+            <Row
+              k="RPC Protection Circuit"
+              v={
+                worker.rpcCircuitOpen
+                  ? `TRIPPED (${worker.rpcConsecutiveFailures ?? 3}/3 fails)`
+                  : worker.rpcHealthy
+                  ? `HEALTHY (${worker.rpcLatencyMs ?? 0}ms · cluster verified: ${worker.rpcIdentityVerified ? 'YES' : 'NO'})`
+                  : `UNVERIFIED (${worker.rpcConsecutiveFailures ?? 0}/3 fails)`
+              }
+              mono
+            />
+            <Row k="Worker ID & State" v={`${worker.workerId} · ${worker.lifecycleState}`} mono />
+            <Row k="Reconciliation" v={`${worker.reconciliationStatus ?? 'IDLE'}${worker.reconciliationSummary ? ` (${worker.reconciliationSummary})` : ''}`} mono />
             <Row k="Heartbeat / Ticks" v={`${fmtDateTime(worker.lastHeartbeatAt)} · ${worker.tickCount} ticks`} mono />
             <Row k="Restarts Recovered" v={`${worker.restartCount} (${worker.recoveredFromRestart ? 'recovered' : 'fresh'})`} mono />
             <Row k="Idempotency Keys" v={`${worker.processedIdempotencyKeysCount} stored`} mono />
@@ -711,11 +747,18 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
 
       {/* 12 Mainnet Release Gates */}
       <section className="glass-panel rounded-2xl p-5 sm:p-6">
-        <div className="flex items-center gap-2 pb-3 border-b border-white/10">
-          <ShieldAlert className="w-4 h-4 text-amber-400" />
-          <h3 className="text-base font-semibold text-white">
-            Mainnet Release Gates ({releaseGates.length})
-          </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/10">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 text-amber-400" />
+            <h3 className="text-base font-semibold text-white">
+              Mainnet Release Gates ({releaseGates.length})
+            </h3>
+          </div>
+          {state.riskTelemetry && (
+            <span className="text-xs font-mono-tabular text-slate-300">
+              Live Risk Checks: Daily Loss {state.riskTelemetry.dailyLossPct.toFixed(2)}%/{state.riskTelemetry.maxDailyLossPct}% · Streak {state.riskTelemetry.consecutiveLosses}/{state.riskTelemetry.maxConsecutiveLosses} · RPC {state.riskTelemetry.rpcCircuitOpen ? 'TRIPPED' : state.riskTelemetry.rpcHealthy ? 'OK' : 'UNCHECKED'} · Kill Switch {state.riskTelemetry.killSwitchActive ? 'ACTIVE' : 'ARMED'}
+            </span>
+          )}
         </div>
         <div className="divide-y divide-white/10 mt-1">
           {releaseGates.map((gate) => (

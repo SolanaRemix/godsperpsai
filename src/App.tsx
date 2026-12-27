@@ -27,6 +27,7 @@ import { SmartWalletView } from './components/SmartWalletView';
 import { AuthModal } from './components/AuthModal';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { NetworkBadge } from './components/NetworkBadge';
+import { LiveMarketRiskTicker } from './components/LiveTickerAndRiskBar';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; shortLabel: string; icon: typeof LayoutDashboard }> = [
   { id: 'overview', label: 'Autopilot Overview', shortLabel: 'Overview', icon: LayoutDashboard },
@@ -270,6 +271,14 @@ export default function App() {
             </button>
           </div>
         </header>
+
+        {state && (
+          <LiveMarketRiskTicker
+            state={state}
+            onSelectMarket={(asset) => handleNavigate('markets', asset)}
+            onNavigate={(tab) => handleNavigate(tab)}
+          />
+        )}
 
         <main className="flex-1 w-full max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 pb-24 lg:pb-10">
           {loadError && !state ? (

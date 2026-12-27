@@ -30,6 +30,7 @@ import {
   evaluateExpectedValueGate,
   runWalkForwardValidation,
 } from './server/profitability.ts';
+import { computeRiskTelemetry } from './server/risk.ts';
 import { getSignerStatus } from './server/signer.ts';
 import { JupiterSmartMoneyProvider } from './server/smartMoney.ts';
 import { DurableStore } from './server/store.ts';
@@ -122,24 +123,35 @@ const mainnetAttemptSchema = z.object({
   sizeUsd: z.number().positive().max(10_000_000),
 });
 
-async function bootstrap() {
+export interface ServerRuntimeOptions {
+  stateFile?: string;
+  persistEnabled?: boolean;
+  skipVite?: boolean;
+  skipPostgres?: boolean;
+  skipLoops?: boolean;
+  port?: number;
+}
+
+export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
   const envReport = validateEnvironment();
-  logStructured('info', 'startup_env_validated', {
-    nodeEnv: envReport.nodeEnv,
-    port: envReport.port,
-    activeNetworkRequested: envReport.activeNetworkRequested,
-    activeNetworkEffective: envReport.activeNetworkEffective,
-    paperReady: envReport.paperReady,
-    jupiterPerpsApiOrigin: envReport.jupiterPerpsApiOrigin,
-    devnetRpcSource: envReport.solanaDevnetRpc.source,
-    mainnetRpcSource: envReport.solanaMainnetRpc.source,
-    geminiConfigured: envReport.geminiConfigured,
-    postgresConfigured: envReport.postgresConfigured,
-    mainnetLock: true,
-    warnings: envReport.warnings.length,
-  });
-  for (const w of envReport.warnings) {
-    logStructured('warn', 'env_notice', { message: w });
+  if (!opts.skipLoops) {
+    logStructured('info', 'startup_env_validated', {
+      nodeEnv: envReport.nodeEnv,
+      port: opts.port ?? envReport.port,
+      activeNetworkRequested: envReport.activeNetworkRequested,
+      activeNetworkEffective: envReport.activeNetworkEffective,
+      paperReady: envReport.paperReady,
+      jupiterPerpsApiOrigin: envReport.jupiterPerpsApiOrigin,
+      devnetRpcSource: envReport.solanaDevnetRpc.source,
+      mainnetRpcSource: envReport.solanaMainnetRpc.source,
+      geminiConfigured: envReport.geminiConfigured,
+      postgresConfigured: envReport.postgresConfigured,
+      mainnetLock: true,
+      warnings: envReport.warnings.length,
+    });
+    for (const w of envReport.warnings) {
+      logStructured('warn', 'env_notice', { message: w });
+    }
   }
 
   const app = express();
@@ -150,9 +162,9 @@ async function bootstrap() {
   const workerRole = resolveWorkerRole();
   let shuttingDown = false;
 
-  const store = new DurableStore();
+  const store = new DurableStore(opts.stateFile, opts.persistEnabled ?? true);
   const db = new PostgresRepository();
-  if (envReport.requirePostgres) {
+  if (!opts.skipPostgres && envReport.requirePostgres) {
     if (!db.isConfigured()) {
       logStructured('error', 'postgres_required_but_unconfigured', {
         nodeEnv: envReport.nodeEnv,
@@ -173,7 +185,7 @@ async function bootstrap() {
   }
   const auth = new AuthService(store);
   const networkCtrl = new NetworkController(store);
-  if (db.isConfigured()) {
+  if (!opts.skipPostgres && db.isConfigured()) {
     const checkpoint = await db.loadExecutionCheckpoint(networkCtrl.getActiveNetwork());
     store.hydrateFromCheckpoint(checkpoint);
     store.setAuditListener((event) => {
@@ -198,33 +210,35 @@ async function bootstrap() {
     },
   });
   const worker = new AutopilotWorker(store, market, jupiter, undefined, alerts, smartMoney, {
-    db,
+    db: opts.skipPostgres ? undefined : db,
     workerRole,
     headlessMode: false,
     walletPubkeyResolver: (net) => networkCtrl.getWalletPubkeyForNetwork(net) || null,
   });
-  if (workerRole === 'ALL' || workerRole === 'MARKET_WORKER') {
-    market.startStream();
-    smartMoney.startLoop();
-  }
-  if (workerRole === 'ALL' || workerRole === 'EXECUTION_WORKER') {
-    worker.startLoop();
-  } else if (workerRole === 'RECONCILIATION_WORKER') {
-    void worker.recoverAndResumeOnStartup().catch(() => {});
-  }
+  if (!opts.skipLoops) {
+    if (workerRole === 'ALL' || workerRole === 'MARKET_WORKER') {
+      market.startStream();
+      smartMoney.startLoop();
+    }
+    if (workerRole === 'ALL' || workerRole === 'EXECUTION_WORKER') {
+      worker.startLoop();
+    } else if (workerRole === 'RECONCILIATION_WORKER') {
+      void worker.recoverAndResumeOnStartup().catch(() => {});
+    }
 
-  // Auto-detect Cloud Run Managed Service Identity metadata (non-blocking)
-  void detectGcpRuntimeMetadata().catch(() => {});
+    // Auto-detect Cloud Run Managed Service Identity metadata (non-blocking)
+    void detectGcpRuntimeMetadata().catch(() => {});
 
-  // Check Solana Devnet Jupiter program executability once in background (non-blocking)
-  void jupiter.checkRpcHealth('DEVNET').then((res) => {
-    networkCtrl.setDevnetProgramExecutable(res.programAccountExists);
-    logStructured('info', 'devnet_program_checked', {
-      healthy: res.healthy,
-      programAccountExists: res.programAccountExists,
-      programOwner: res.programOwner,
-    });
-  }).catch(() => {});
+    // Check Solana Devnet Jupiter program executability once in background (non-blocking)
+    void jupiter.checkRpcHealth('DEVNET').then((res) => {
+      networkCtrl.setDevnetProgramExecutable(res.programAccountExists);
+      logStructured('info', 'devnet_program_checked', {
+        healthy: res.healthy,
+        programAccountExists: res.programAccountExists,
+        programOwner: res.programOwner,
+      });
+    }).catch(() => {});
+  }
 
   app.use(auth.attachAuthUser);
 
@@ -250,6 +264,13 @@ async function bootstrap() {
     const state = store.getState();
     const activeNetwork = networkCtrl.getActiveNetwork();
     const liveEnv = validateEnvironment();
+    const riskTelemetry = computeRiskTelemetry({
+      config: state.config,
+      capital: state.capital,
+      worker: state.worker,
+      dailyTxCount: state.dailyTxCount ?? 0,
+      activeNetwork,
+    });
     return {
       mainnetLock: state.mainnetLock,
       ownerApprovedMainnet: state.ownerApprovedMainnet,
@@ -290,6 +311,7 @@ async function bootstrap() {
       smartMoney: smartMoney.getStatus(),
       backtestRuns: (state.backtestRuns ?? []).slice(0, 12),
       automationSession: state.automationSession ?? null,
+      riskTelemetry,
       updatedAt: state.updatedAt,
     };
   }
@@ -1296,6 +1318,11 @@ async function bootstrap() {
     });
   });
 
+  app.post('/api/worker/reconcile', rateLimit, auth.requireRole('OPERATOR'), async (req: AuthedRequest, res) => {
+    const report = await worker.reconcileWithJupiterOnChain('MANUAL');
+    res.json({ ok: true, report, state: buildDashboardPayload(req) });
+  });
+
   app.post('/api/jupiter/rpc-check', rateLimit, async (req: AuthedRequest, res) => {
     const parsedNet = z.enum(['DEVNET', 'MAINNET']).safeParse(req.body?.network ?? 'MAINNET');
     if (!parsedNet.success) {
@@ -1303,16 +1330,9 @@ async function bootstrap() {
       return;
     }
     const checkNet = parsedNet.data;
-    const health = await jupiter.checkRpcHealth(checkNet);
+    const health = await worker.checkRpc(checkNet);
     if (checkNet === 'DEVNET') {
       networkCtrl.setDevnetProgramExecutable(health.programAccountExists);
-    } else {
-      store.mutate((s) => {
-        s.worker.rpcHealthy = health.healthy;
-        s.worker.rpcLatencyMs = health.latencyMs;
-        s.worker.rpcLastCheckedAt = health.checkedAt;
-        s.worker.rpcError = health.error;
-      });
     }
     const pubkey = networkCtrl.getWalletPubkeyForNetwork(checkNet);
     const onChain = pubkey
@@ -1968,44 +1988,70 @@ async function bootstrap() {
   });
 
   // ===== Vite dev middleware (with DISABLE_HMR WebSocket fix) vs Production static =====
-  if (!isProd) {
-    const hmrDisabled = process.env.DISABLE_HMR === 'true';
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        ...(hmrDisabled ? { hmr: false, ws: false } : {}),
-      },
-      plugins: hmrDisabled
-        ? [
-            {
-              name: 'disable-hmr-client-connect',
-              enforce: 'post',
-              transform(code, id) {
-                if (id.includes('vite/dist/client/client.mjs')) {
-                  return code.replace(
-                    'transport.connect(createHMRHandler(handleMessage));',
-                    '/* HMR disabled via DISABLE_HMR=true */'
-                  );
-                }
+  if (!opts.skipVite) {
+    if (!isProd) {
+      const hmrDisabled = process.env.DISABLE_HMR === 'true';
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          ...(hmrDisabled ? { hmr: false, ws: false } : {}),
+        },
+        plugins: hmrDisabled
+          ? [
+              {
+                name: 'disable-hmr-client-connect',
+                enforce: 'post',
+                transform(code, id) {
+                  if (id.includes('vite/dist/client/client.mjs')) {
+                    return code.replace(
+                      'transport.connect(createHMRHandler(handleMessage));',
+                      '/* HMR disabled via DISABLE_HMR=true */'
+                    );
+                  }
+                },
               },
-            },
-          ]
-        : [],
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.use((_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+            ]
+          : [],
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distDir));
+      app.use((_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
   }
 
-  const server = app.listen(envReport.port, '0.0.0.0', () => {
+  return {
+    app,
+    store,
+    db,
+    auth,
+    networkCtrl,
+    market,
+    jupiter,
+    worker,
+    envReport,
+    stop: async () => {
+      shuttingDown = true;
+      await worker.stopLoopAndDrain(5_000);
+      market.stopStream();
+      smartMoney.stopLoop();
+      await db.close();
+    },
+  };
+}
+
+async function bootstrap() {
+  const runtime = await createServerRuntime();
+  let shuttingDown = false;
+
+  const server = runtime.app.listen(runtime.envReport.port, '0.0.0.0', () => {
     logStructured('info', 'server_listening', {
-      port: envReport.port,
-      activeNetwork: networkCtrl.getActiveNetwork(),
+      port: runtime.envReport.port,
+      activeNetwork: runtime.networkCtrl.getActiveNetwork(),
       mainnetLock: true,
     });
   });
@@ -2014,11 +2060,8 @@ async function bootstrap() {
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    logStructured('info', 'graceful_shutdown_started', { signal, workerRole });
-    await worker.stopLoopAndDrain(7_000);
-    market.stopStream();
-    smartMoney.stopLoop();
-    await db.close();
+    logStructured('info', 'graceful_shutdown_started', { signal, workerRole: resolveWorkerRole() });
+    await runtime.stop();
     server.close(() => {
       logStructured('info', 'graceful_shutdown_complete', { signal });
       process.exit(0);
@@ -2029,9 +2072,11 @@ async function bootstrap() {
   process.on('SIGINT', () => void shutdown('SIGINT'));
 }
 
-bootstrap().catch((err) => {
-  logStructured('error', 'fatal_boot_error', {
-    message: err instanceof Error ? err.message : 'Unknown boot error',
+if (process.env.GODS_SKIP_AUTO_BOOT !== 'true') {
+  bootstrap().catch((err) => {
+    logStructured('error', 'fatal_boot_error', {
+      message: err instanceof Error ? err.message : 'Unknown boot error',
+    });
+    process.exit(1);
   });
-  process.exit(1);
-});
+}

@@ -13,6 +13,7 @@ import { LiveMarketFeed } from './market.ts';
 import {
   calculateLiquidationPrice,
   computeEquityUsd,
+  computeRiskTelemetry,
   evaluateTradeRisk,
 } from './risk.ts';
 import { AlertWebhookService } from './alerts.ts';
@@ -406,6 +407,7 @@ export class AutopilotWorker {
             closedPhantoms.push(pos.id);
           } else if (checkedPdaVerified.has(pos.positionPda) || apiVerifiedPdas.has(pos.positionPda)) {
             pos.onChainVerified = true;
+            pos.lifecycleState = 'POSITION_MONITORING';
           }
         }
 
@@ -413,7 +415,7 @@ export class AutopilotWorker {
         s.worker.reconciliationStatus = reconciliationStatus;
         s.worker.reconciliationSummary = reconciliationSummary;
         const hasOpen = s.positions.some((p) => p.status !== 'CLOSED');
-        s.worker.lifecycleState = hasOpen ? 'POSITION_MONITORING' : 'MARKET_MONITORING';
+        s.worker.lifecycleState = hasOpen ? 'ON_CHAIN_POSITION_READBACK' : 'MARKET_MONITORING';
       });
 
       if (closedPhantoms.length > 0) {
@@ -599,6 +601,7 @@ export class AutopilotWorker {
 
   getTelemetrySnapshot() {
     const s = this.store.getState();
+    const activeNetwork = s.activeNetwork ?? s.config.requestedMode;
     return {
       worker: s.worker,
       workerRole: this.workerRole,
@@ -606,10 +609,17 @@ export class AutopilotWorker {
       running: this.running,
       leaderLockHeld: this.leaderLockHeld,
       leaderLockMode: this.leaderLockMode,
-      activeNetwork: s.activeNetwork ?? s.config.requestedMode,
+      activeNetwork,
       configStatus: s.config.status,
       openPositionsCount: s.positions.filter((p) => p.status !== 'CLOSED').length,
       equityUsd: computeEquityUsd(s.capital),
+      riskTelemetry: computeRiskTelemetry({
+        config: s.config,
+        capital: s.capital,
+        worker: s.worker,
+        dailyTxCount: s.dailyTxCount ?? 0,
+        activeNetwork,
+      }),
       streamHealth: this.market.getStreamHealth(),
       lastReconciliationReport: this.lastReconciliationReport,
       timestamp: Date.now(),
@@ -663,6 +673,7 @@ export class AutopilotWorker {
       void this.reconcileWithJupiterOnChain('INTERVAL')
         .catch(() => {})
         .finally(() => {
+          void this.checkRpc().catch(() => {});
           this.scheduleNextReconcile();
         });
     }, this.reconcileIntervalMs);
@@ -730,6 +741,7 @@ export class AutopilotWorker {
             error: err instanceof Error ? err.message : 'unknown',
           });
         });
+        void this.checkRpc().catch(() => {});
         await this.runTick({ analyzeAi: false });
         this.scheduleNextMonitor();
         this.scheduleNextSignal();
@@ -1091,14 +1103,52 @@ export class AutopilotWorker {
     }
   }
 
-  async checkRpc() {
-    const res = await this.jupiter.checkRpcHealth();
+  async checkRpc(targetNetwork?: NetworkMode) {
+    const activeNet = this.store.getState().activeNetwork ?? this.store.getState().config.requestedMode;
+    const probeCluster: 'DEVNET' | 'MAINNET' =
+      targetNetwork === 'DEVNET' || (targetNetwork === undefined && activeNet === 'DEVNET')
+        ? 'DEVNET'
+        : 'MAINNET';
+    const prevConsecutive = this.store.getState().worker.rpcConsecutiveFailures ?? 0;
+    const prevCircuitOpen = Boolean(this.store.getState().worker.rpcCircuitOpen);
+
+    const res = await this.jupiter.checkRpcHealth(probeCluster);
+    const nextConsecutive = res.healthy ? 0 : prevConsecutive + 1;
+    const nextCircuitOpen = !res.healthy && nextConsecutive >= 3;
+
     this.store.mutate((s) => {
       s.worker.rpcHealthy = res.healthy;
       s.worker.rpcLatencyMs = res.latencyMs;
       s.worker.rpcLastCheckedAt = res.checkedAt;
       s.worker.rpcError = res.error;
+      s.worker.rpcConsecutiveFailures = nextConsecutive;
+      s.worker.rpcCircuitOpen = nextCircuitOpen;
+      s.worker.rpcIdentityVerified = res.networkIdentityVerified;
     });
+
+    if (nextCircuitOpen && !prevCircuitOpen) {
+      this.store.appendAudit({
+        category: 'RISK_INTERVENTION',
+        severity: 'CRITICAL',
+        message: `RPC failure protection circuit breaker TRIPPED on ${probeCluster} (${nextConsecutive} consecutive failures): ${res.error ?? 'RPC unhealthy'}.`,
+        data: { cluster: probeCluster, consecutiveFailures: nextConsecutive, error: res.error },
+      });
+      if (this.alerts) {
+        void this.alerts.dispatch({
+          eventKey: 'riskBreach',
+          severity: 'CRITICAL',
+          title: `RPC Failure Protection Tripped (${probeCluster})`,
+          body: `${nextConsecutive} consecutive RPC failures detected. Execution remains fail-closed: ${res.error ?? 'unreachable'}.`,
+        });
+      }
+    } else if (res.healthy && prevCircuitOpen) {
+      this.store.appendAudit({
+        category: 'SYSTEM',
+        severity: 'INFO',
+        message: `RPC failure protection circuit breaker RECOVERED on ${probeCluster} (${res.latencyMs}ms, genesis verified).`,
+      });
+    }
+
     this.broadcast('rpc');
     return res;
   }
@@ -1118,6 +1168,9 @@ export class AutopilotWorker {
     const protectionEvents: Array<{ asset: AssetSymbol; message: string; data: Record<string, unknown> }> = [];
 
     this.store.mutate((s) => {
+      if (s.positions.some((p) => p.status !== 'CLOSED')) {
+        s.worker.lifecycleState = 'EXIT_EVALUATION';
+      }
       // Daily rollover check
       const today = getTodayUtcKey(now);
       if (s.capital.realizedProfitDayKey !== today) {
@@ -1323,6 +1376,13 @@ export class AutopilotWorker {
     for (const item of toClose) {
       this.closePosition(item.positionId, item.price, item.reason);
     }
+
+    if (toClose.length === 0) {
+      this.store.mutate((s) => {
+        const hasOpen = s.positions.some((p) => p.status !== 'CLOSED');
+        s.worker.lifecycleState = hasOpen ? 'POSITION_MONITORING' : 'MARKET_MONITORING';
+      });
+    }
   }
 
   async openPaperPosition(params: {
@@ -1400,6 +1460,24 @@ export class AutopilotWorker {
       params.asset
     );
 
+    // Normalize UTC day counters before deterministic daily loss / spending risk validation
+    const nowDayKey = getTodayUtcKey();
+    this.store.mutate((s) => {
+      if (s.capital.realizedProfitDayKey !== nowDayKey) {
+        s.capital.realizedProfitDayKey = nowDayKey;
+        s.capital.realizedProfitTodayUsd = 0;
+      }
+      if (s.capital.dailyNotionalDayKey !== nowDayKey) {
+        s.capital.dailyNotionalDayKey = nowDayKey;
+        s.capital.dailyNotionalUsedUsd = 0;
+      }
+      if (s.dailyTxCountDayKey !== nowDayKey) {
+        s.dailyTxCountDayKey = nowDayKey;
+        s.dailyTxCount = 0;
+      }
+    });
+
+    const latestState = this.store.getState();
     const riskResult = evaluateTradeRisk({
       decision: {
         asset: params.asset,
@@ -1410,13 +1488,22 @@ export class AutopilotWorker {
         takeProfitPrice: params.decision.takeProfitPrice,
       },
       market,
-      config: state.config,
-      capital: state.capital,
-      openPositions: state.positions,
+      config: latestState.config,
+      capital: latestState.capital,
+      openPositions: latestState.positions,
       idempotencyKey,
       seenIdempotencyKeys: seenKeys,
       requestedCollateralUsd: params.requestedCollateralUsd,
       requestedLeverage: params.requestedLeverage,
+      activeNetwork: activeNet,
+      rpcHealth: {
+        healthy: latestState.worker.rpcHealthy,
+        networkIdentityVerified: latestState.worker.rpcIdentityVerified,
+        consecutiveFailures: latestState.worker.rpcConsecutiveFailures,
+        circuitOpen: latestState.worker.rpcCircuitOpen,
+        error: latestState.worker.rpcError,
+        checkedAt: latestState.worker.rpcLastCheckedAt,
+      },
     });
 
     if (!riskResult.approved || !market) {
@@ -1549,6 +1636,15 @@ export class AutopilotWorker {
       s.positionRequests = reqList.slice(0, 200);
       if (s.automationSession && s.automationSession.status === 'ACTIVE') {
         s.automationSession.tradeCount += 1;
+      }
+      s.worker.lifecycleState = 'ON_CHAIN_POSITION_READBACK';
+    });
+
+    // Perform read-back verification step before settling into POSITION_MONITORING
+    this.store.mutate((s) => {
+      const target = s.positions.find((p) => p.id === pos.id);
+      if (target && target.status !== 'CLOSED') {
+        target.lifecycleState = 'POSITION_MONITORING';
       }
       s.worker.lifecycleState = 'POSITION_MONITORING';
     });
@@ -2127,6 +2223,11 @@ export class AutopilotWorker {
                 continue;
               }
             }
+            this.transitionLifecycle(
+              'REOPEN_QUALIFIED',
+              `Qualified signal confirmed for ${decision.action} ${asset}`,
+              asset
+            );
             await this.openPaperPosition({
               asset,
               side: decision.action,

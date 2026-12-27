@@ -322,6 +322,27 @@ export const api = {
       body: JSON.stringify({ network }),
     }),
 
+  reconcileWorker: () =>
+    requestJson<{
+      ok: boolean;
+      report: {
+        checkedAt: number;
+        network: NetworkMode;
+        walletPubkey: string | null;
+        onChainVerified: boolean;
+        apiVerified: boolean;
+        pdaPositionsFound: number;
+        apiPositionsFound: number;
+        matchedCount: number;
+        paperPositionsCount: number;
+        discrepancies: Array<{ kind: string; detail: string }>;
+        error: string | null;
+      };
+      state: DashboardState;
+    }>('/api/worker/reconcile', {
+      method: 'POST',
+    }),
+
   verifyAuditChain: () =>
     requestJson<{
       valid: boolean;

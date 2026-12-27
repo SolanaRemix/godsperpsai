@@ -7,10 +7,13 @@ import {
   MarketSnapshot,
   MAX_LEVERAGE,
   MAX_NOTIONAL_USD,
+  NetworkMode,
   Position,
   RiskEvaluationResult,
+  RiskTelemetrySnapshot,
   TARGET_NOTIONAL_USD,
   TradeSide,
+  WorkerHealth,
 } from './types.ts';
 
 export function getMaxLeverageForSize(asset: AssetSymbol, sizeUsd: number): number {
@@ -63,6 +66,15 @@ export function computeVerifiedRealizedEquityUsd(capital: CapitalState): number 
   return capital.availableCollateralUsd + capital.lockedCollateralUsd;
 }
 
+export interface RpcProtectionInput {
+  healthy: boolean;
+  networkIdentityVerified?: boolean;
+  consecutiveFailures?: number;
+  circuitOpen?: boolean;
+  error?: string | null;
+  checkedAt?: number | null;
+}
+
 export interface RiskCheckInput {
   decision: Pick<
     AIDecision,
@@ -77,6 +89,9 @@ export interface RiskCheckInput {
   requestedCollateralUsd?: number;
   requestedLeverage?: number;
   now?: number;
+  activeNetwork?: NetworkMode;
+  requireHealthyRpc?: boolean;
+  rpcHealth?: RpcProtectionInput;
   /**
    * Strictly for historical backtesting simulation (never pass on live/paper execution paths).
    * Reports costSource as 'BASELINE_ESTIMATE' while keeping all leverage/drawdown/MMR/R:R checks active.
@@ -85,6 +100,109 @@ export interface RiskCheckInput {
     openFeeBps: number;
     borrowBpsPerHr: number;
     slippageBps: number;
+  };
+}
+
+export function computeRiskTelemetry(params: {
+  config: AutopilotConfig;
+  capital: CapitalState;
+  worker: Pick<
+    WorkerHealth,
+    'rpcHealthy' | 'rpcCircuitOpen' | 'rpcConsecutiveFailures' | 'rpcIdentityVerified' | 'rpcError'
+  >;
+  dailyTxCount: number;
+  activeNetwork: NetworkMode;
+  now?: number;
+}): RiskTelemetrySnapshot {
+  const { config, capital, worker, dailyTxCount, activeNetwork, now = Date.now() } = params;
+  const risk = config.risk;
+  const realizedBase = Math.max(1, capital.initialCapitalUsd);
+  const dailyLossUsd =
+    capital.realizedProfitTodayUsd < 0
+      ? Number(Math.abs(capital.realizedProfitTodayUsd).toFixed(2))
+      : 0;
+  const dailyLossPct = Number(((dailyLossUsd / realizedBase) * 100).toFixed(2));
+  const maxDailyLossPct = risk.maxDailyLossPct;
+  const dailyLossRemainingPct = Number(Math.max(0, maxDailyLossPct - dailyLossPct).toFixed(2));
+  const dailyLossBreached = dailyLossPct >= maxDailyLossPct;
+
+  const equity = computeEquityUsd(capital);
+  const drawdownPct =
+    capital.peakEquityUsd > 0
+      ? Number(
+          Math.max(0, ((capital.peakEquityUsd - equity) / capital.peakEquityUsd) * 100).toFixed(2)
+        )
+      : 0;
+  const maxDrawdownPct = risk.maxAccountDrawdownPct;
+
+  const consecutiveLosses = capital.consecutiveLosses ?? 0;
+  const maxConsecutiveLosses = risk.maxConsecutiveLosses;
+  const consecutiveLossBreached = consecutiveLosses >= maxConsecutiveLosses;
+  const cooldownRemainingMs =
+    capital.cooldownUntil && capital.cooldownUntil > now ? capital.cooldownUntil - now : 0;
+  const cooldownActive = cooldownRemainingMs > 0;
+
+  const rpcHealthy = Boolean(worker.rpcHealthy);
+  const rpcConsecutiveFailures = worker.rpcConsecutiveFailures ?? 0;
+  const rpcCircuitOpen = Boolean(worker.rpcCircuitOpen || rpcConsecutiveFailures >= 3);
+  const rpcProtectionEngaged =
+    rpcCircuitOpen || (activeNetwork !== 'PAPER' && (!rpcHealthy || worker.rpcIdentityVerified === false));
+
+  const activeBlockers: string[] = [];
+  if (config.killSwitchActive) {
+    activeBlockers.push(`Kill switch active: ${config.killSwitchReason ?? 'Emergency halt'}`);
+  }
+  if (config.signerRevoked) {
+    activeBlockers.push('Isolated signer revoked');
+  }
+  if (dailyLossBreached) {
+    activeBlockers.push(`Daily loss limit hit (${dailyLossPct.toFixed(2)}% / ${maxDailyLossPct}%)`);
+  }
+  if (drawdownPct >= maxDrawdownPct) {
+    activeBlockers.push(`Max drawdown reached (${drawdownPct.toFixed(2)}% / ${maxDrawdownPct}%)`);
+  }
+  if (consecutiveLossBreached) {
+    activeBlockers.push(`Consecutive loss limit hit (${consecutiveLosses}/${maxConsecutiveLosses})`);
+  }
+  if (cooldownActive) {
+    activeBlockers.push(`Cooldown active (${Math.ceil(cooldownRemainingMs / 60_000)}m remaining)`);
+  }
+  if (rpcProtectionEngaged) {
+    activeBlockers.push(
+      `RPC failure protection (${worker.rpcError ?? 'cluster RPC health unverified / circuit open'})`
+    );
+  }
+  if (capital.dailyNotionalUsedUsd >= risk.dailySpendingLimitUsd) {
+    activeBlockers.push(
+      `Daily notional limit reached ($${capital.dailyNotionalUsedUsd.toFixed(0)} / $${risk.dailySpendingLimitUsd.toFixed(0)})`
+    );
+  }
+
+  return {
+    dailyLossUsd,
+    dailyLossPct,
+    maxDailyLossPct,
+    dailyLossRemainingPct,
+    dailyLossBreached,
+    drawdownPct,
+    maxDrawdownPct,
+    consecutiveLosses,
+    maxConsecutiveLosses,
+    consecutiveLossBreached,
+    cooldownActive,
+    cooldownRemainingMs,
+    dailyNotionalUsedUsd: capital.dailyNotionalUsedUsd,
+    dailySpendingLimitUsd: risk.dailySpendingLimitUsd,
+    dailyTxCount,
+    dailyTxLimit: 25,
+    rpcHealthy,
+    rpcCircuitOpen,
+    rpcConsecutiveFailures,
+    rpcProtectionEngaged,
+    killSwitchActive: config.killSwitchActive,
+    signerRevoked: config.signerRevoked,
+    anyRiskBrakeActive: activeBlockers.length > 0,
+    activeBlockers,
   };
 }
 
@@ -104,6 +222,9 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     requestedCollateralUsd,
     requestedLeverage,
     now = Date.now(),
+    activeNetwork,
+    requireHealthyRpc,
+    rpcHealth,
     historicalBacktestCosts,
   } = input;
   const reasons: string[] = [];
@@ -184,6 +305,32 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
           `Insufficient Jupiter ${side} pool liquidity ($${availLiq.toFixed(0)} < $10,000 minimum).`
         );
       }
+    }
+  }
+
+  // 4b. RPC failure protection (fail-closed on unhealthy/mismatched cluster or tripped circuit breaker)
+  const enforceRpcProtection =
+    requireHealthyRpc === true ||
+    activeNetwork === 'DEVNET' ||
+    activeNetwork === 'MAINNET' ||
+    Boolean(rpcHealth?.circuitOpen) ||
+    (rpcHealth?.consecutiveFailures ?? 0) >= 3;
+  if (enforceRpcProtection && !historicalBacktestCosts) {
+    if (!rpcHealth || !rpcHealth.healthy) {
+      reasons.push(
+        `RPC failure protection active: Solana cluster RPC unavailable or unhealthy (fail-closed)${
+          rpcHealth?.error ? `: ${rpcHealth.error}` : '.'
+        }`
+      );
+    } else if (rpcHealth.networkIdentityVerified === false) {
+      reasons.push(
+        'RPC failure protection active: Solana cluster genesis hash identity unverified or mismatched.'
+      );
+    }
+    if (rpcHealth?.circuitOpen || (rpcHealth?.consecutiveFailures ?? 0) >= 3) {
+      reasons.push(
+        `RPC failure protection circuit breaker tripped (${rpcHealth?.consecutiveFailures ?? 3} consecutive RPC failures).`
+      );
     }
   }
 
