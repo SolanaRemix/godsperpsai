@@ -1,19 +1,21 @@
-name: GODS PERPS AI Release Gate
+name: GODS PERPS AI V1.6 Release Certification
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release version tag (e.g. v1.5.2)"
+        description: "Release version tag (e.g. v1.6.0-rc.1)"
         required: true
+        default: "v1.6.0-rc.1"
         type: string
-      release_type:
-        description: "Release certification scope (PAPER only until live execution audit)"
+      target_network:
+        description: "Target verification network (DEVNET triggers GitHub manual approval gate)"
         required: true
         type: choice
         options:
-          - PAPER_CERTIFICATION
-        default: PAPER_CERTIFICATION
+          - PAPER
+          - DEVNET
+        default: PAPER
       confirm_mainnet_locked:
         description: "Confirm MAINNET_EXECUTION_LOCK remains true"
         required: true
@@ -24,17 +26,17 @@ permissions:
   contents: read
 
 jobs:
-  release-audit:
+  certify:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Enforce Mainnet Lock & PAPER-Only Certification Gate
-        if: ${{ inputs.confirm_mainnet_locked != true || inputs.release_type != 'PAPER_CERTIFICATION' }}
+      - name: Enforce Mainnet Lock Gate
+        if: ${{ inputs.confirm_mainnet_locked != true }}
         run: |
-          echo "ERROR: Automated release workflow certifies PAPER releases only and cannot unlock Mainnet."
+          echo "ERROR: Automated release workflow cannot certify a release with MAINNET_EXECUTION_LOCK disabled."
           exit 1
 
       - name: Setup Node.js 22
@@ -47,36 +49,36 @@ jobs:
         with:
           bun-version: "1.4.5"
 
-      - name: Verify package.json release version
+      - name: Verify package.json release version & preset locks
         run: |
-          node -e 'const pkg = require("./package.json"); if (pkg.version !== "1.5.2") { throw new Error("Expected version 1.5.2, got " + pkg.version); }'
+          node -e 'const pkg = require("./package.json"); if (pkg.version !== "1.6.0-rc.1") { throw new Error("Expected version 1.6.0-rc.1, got " + pkg.version); }'
+          for f in infra/gcp/presets/*.env.yaml; do
+            grep -q 'MAINNET_EXECUTION_LOCK: "true"' "$f"
+          done
 
       - name: Install dependencies (frozen lockfile)
         run: bun install --frozen-lockfile
 
-      - name: TypeScript typecheck
-        run: bun run lint
-
-      - name: Unit & security tests
+      - name: Run full certification suite (lint + tests + network preset assertions)
         env:
           MAINNET_EXECUTION_LOCK: "true"
-          ACTIVE_NETWORK: "PAPER"
-        run: bun run test
+          ACTIVE_NETWORK: ${{ inputs.target_network }}
+        run: bun run certify
 
       - name: Production build
         run: bun run build
 
-      - name: Verify Docker build & runtime healthcheck
+      - name: Docker build, runtime health & network status probe
         run: |
           set -euo pipefail
-          CONTAINER_NAME="gods-release-test"
+          CONTAINER_NAME="gods-release-certify"
           cleanup() {
             docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
           docker build -t gods-perps-ai:release .
           docker run -d --name "${CONTAINER_NAME}" -p 8080:8080 \
-            -e NODE_ENV=production -e PORT=8080 -e ACTIVE_NETWORK=PAPER -e MAINNET_EXECUTION_LOCK=true -e GCP_REGION=us-west1 \
+            -e NODE_ENV=production -e PORT=8080 -e ACTIVE_NETWORK="${{ inputs.target_network }}" -e MAINNET_EXECUTION_LOCK=true -e GCP_REGION=us-west1 \
             gods-perps-ai:release
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8080/api/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:8080/api/ready >/dev/null 2>&1; then
@@ -84,16 +86,36 @@ jobs:
             fi
             sleep 1
           done
-          curl -fsS http://127.0.0.1:8080/api/health | grep -q '"mainnetLock":true'
-          curl -fsS http://127.0.0.1:8080/api/ready | grep -q '"ready":true'
-          curl -fsS http://127.0.0.1:8080/api/gcp/status | grep -q '"region":"us-west1"'
+          HEALTH_JSON=$(curl -fsS http://127.0.0.1:8080/api/health)
+          READY_JSON=$(curl -fsS http://127.0.0.1:8080/api/ready)
+          GCP_JSON=$(curl -fsS http://127.0.0.1:8080/api/gcp/status)
+          NET_JSON=$(curl -fsS http://127.0.0.1:8080/api/network/status)
 
-      - name: Emit release audit summary
+          echo "${HEALTH_JSON}" | grep -q '"version":"1.6.0-rc.1"'
+          echo "${HEALTH_JSON}" | grep -q '"mainnetLock":true'
+          echo "${READY_JSON}" | grep -q '"ready":true'
+          echo "${GCP_JSON}" | grep -q '"region":"us-west1"'
+          echo "${NET_JSON}" | grep -q '"mainnetLock":true'
+          node -e 'const s = JSON.parse(process.argv[1]); if (!s.presets || s.presets.MAINNET.executionAllowed !== false) { throw new Error("MAINNET must remain locked in presets"); }' "${NET_JSON}"
+
+      - name: Emit release certification summary
         run: |
-          echo "### PAPER Release Certification Passed for ${{ inputs.release_tag }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Release scope: \`${{ inputs.release_type }}\` (NOT live Mainnet trading authorization)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Version: \`1.5.2\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Lockfile verified via \`bun install --frozen-lockfile\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Certification Passed for ${{ inputs.release_tag }} (${{ inputs.target_network }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version: \`1.6.0-rc.1\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Target verification network: \`${{ inputs.target_network }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- \`MAINNET_EXECUTION_LOCK\` remains \`true\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- \`MAX_LEVERAGE\` enforced at \`5x\` (X250 disabled)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Real-money Mainnet execution requires independent audit, KMS/HSM review, all 12 gates, and explicit owner approval." >> "$GITHUB_STEP_SUMMARY"
+          echo "- All 12 gates documented in \`docs/PRODUCTION_RELEASE_CHECKLIST.md\`" >> "$GITHUB_STEP_SUMMARY"
+
+  devnet_approval_gate:
+    name: Manual Owner Approval Gate (ACTIVE_NETWORK=DEVNET)
+    needs: certify
+    if: ${{ inputs.target_network == 'DEVNET' }}
+    runs-on: ubuntu-latest
+    # Configure required reviewers in GitHub Settings -> Environments -> devnet-verification
+    environment: devnet-verification
+    steps:
+      - name: Confirm owner sign-off for DEVNET verification release
+        run: |
+          echo "Owner approval verified for DEVNET verification release (${{ inputs.release_tag }})."
+          echo "MAINNET_EXECUTION_LOCK remains strictly true."
+

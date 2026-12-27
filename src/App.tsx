@@ -26,6 +26,7 @@ import { SecurityView } from './components/SecurityView';
 import { SmartWalletView } from './components/SmartWalletView';
 import { AuthModal } from './components/AuthModal';
 import { OnboardingWizard } from './components/OnboardingWizard';
+import { NetworkBadge } from './components/NetworkBadge';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; shortLabel: string; icon: typeof LayoutDashboard }> = [
   { id: 'overview', label: 'Autopilot Overview', shortLabel: 'Overview', icon: LayoutDashboard },
@@ -222,34 +223,12 @@ export default function App() {
 
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             {state && (
-              <div
-                className="inline-flex items-center rounded-xl bg-black/50 border border-white/10 p-0.5 shrink-0"
-                role="group"
-                aria-label="Active network mode"
-              >
-                {(['PAPER', 'DEVNET', 'MAINNET'] as NetworkMode[]).map((net) => {
-                  const active = state.activeNetwork === net;
-                  return (
-                    <button
-                      key={net}
-                      type="button"
-                      disabled={netBusy}
-                      onClick={() => handleSwitchNetwork(net)}
-                      className={`min-h-[34px] px-2 sm:px-2.5 rounded-lg text-[10px] sm:text-[11px] font-mono-tabular font-semibold cursor-pointer whitespace-nowrap transition-colors ${
-                        active
-                          ? net === 'MAINNET'
-                            ? 'bg-red-500/30 text-red-200 border border-red-400/40'
-                            : net === 'DEVNET'
-                            ? 'bg-sky-500/25 text-sky-200 border border-sky-400/35'
-                            : 'bg-amber-500 text-slate-950'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {net === 'PAPER' ? 'PAPER' : net === 'DEVNET' ? 'DEV' : 'MAIN'}
-                    </button>
-                  );
-                })}
-              </div>
+              <NetworkBadge
+                activeNetwork={state.activeNetwork}
+                networkStatus={state.network}
+                busy={netBusy}
+                onSelectNetwork={handleSwitchNetwork}
+              />
             )}
 
             {state && (

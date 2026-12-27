@@ -23,3 +23,14 @@
 - **Fail-Closed PostgreSQL & Resilient Pooling**: Added `REQUIRE_POSTGRES=true` production boot enforcement (`server.ts`, `server/env.ts`) plus TCP keepalives, bounded idle recycling, and transient disconnect retry (`server/db.ts`, `src/db/index.ts`).
 - **Docker & CI Determinism**: Added `.dockerignore` and bounded 30s `/api/health` + `/api/ready` runtime checks (`ci.yml`, `release.yml`), plus separated protected Cloud Run worker deployment (`--no-allow-unauthenticated`).
 - **Canonical KMS Lifecycle**: Integrated `GCP_KMS_ENVELOPE` into wallet creation, delegated/withdrawal signing, and recovery backup/restore (`walletProvider.ts`, `walletService.ts`, `walletVault.ts`).
+
+---
+
+## V1.6 Production Certification & 3-Network Operating Model (2026-12-26)
+
+1. **Authoritative `NETWORK_PRESETS` Contract (`server/env.ts`, `server/network.ts`)**:
+   - **`PAPER` (Zero-Cost)**: Off-chain simulation with live Jupiter Perps telemetry, isolated `PAPER` equity bucket, zero paid keys/RPC required.
+   - **`DEVNET` (Verification)**: Uses `SOLANA_DEVNET_RPC_URL` (`https://api.devnet.solana.com`), enforces live `verifyClusterGenesisHash` (`EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG`) prior to any `simulateTransaction`, and isolates `DEVNET_SIGNER_PUBKEY` from Mainnet keys.
+   - **`MAINNET` (Locked)**: Enforces `MAINNET_EXECUTION_LOCK=true` (`HTTP 403` across API and `walletProvider.ts`), genesis-hash lock (`5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`), and all 12 production release gates.
+2. **Infrastructure & Release Hardening**: Added 3-network Cloud Run env presets (`infra/gcp/presets/`), idempotent Cloud KMS provisioning (`scripts/provision-kms.ts`), `/api/internal/kms/health` live envelope verification, Devnet verification test suite (`tests/devnet-verification.test.ts`), and 12-gate release checklist (`docs/PRODUCTION_RELEASE_CHECKLIST.md`).
+

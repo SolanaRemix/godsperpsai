@@ -1,4 +1,4 @@
-name: GODS PERPS AI V1.5.2 CI
+name: GODS PERPS AI V1.6 CI
 
 on:
   push:
@@ -109,13 +109,16 @@ jobs:
           HEALTH_JSON=$(curl -fsS http://127.0.0.1:8080/api/health)
           READY_JSON=$(curl -fsS http://127.0.0.1:8080/api/ready)
           GCP_JSON=$(curl -fsS http://127.0.0.1:8080/api/gcp/status)
+          NET_JSON=$(curl -fsS http://127.0.0.1:8080/api/network/status)
 
           echo "HEALTH=${HEALTH_JSON}"
           echo "READY=${READY_JSON}"
           echo "GCP=${GCP_JSON}"
+          echo "NET=${NET_JSON}"
 
           echo "${HEALTH_JSON}" | grep -q '"mainnetLock":true'
-          echo "${HEALTH_JSON}" | grep -q '"version":"1.5.2"'
+          echo "${HEALTH_JSON}" | grep -q '"version":"1.6.0-rc.1"'
           echo "${READY_JSON}" | grep -q '"ready":true'
           echo "${GCP_JSON}" | grep -q '"mainnetLock":true'
           echo "${GCP_JSON}" | grep -q '"region":"us-west1"'
+          echo "${NET_JSON}" | grep -q '"mainnetLock":true'

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { getDetectedGcpRuntimeSync, getCloudKmsKeyResourceName, resolveWorkerRole } from './gcpKms.ts';
-import { NetworkMode } from './types.ts';
+import { NetworkMode, NetworkPresetSpec } from './types.ts';
 
 export const DEFAULT_SOLANA_DEVNET_RPC_URL = 'https://api.devnet.solana.com';
 export const DEFAULT_SOLANA_MAINNET_RPC_URL = 'https://api.mainnet-beta.solana.com';
@@ -13,6 +13,54 @@ export const DEFAULT_JUPITER_PERPS_API_ORIGIN = 'https://perps-api.jup.ag';
 export const SOLANA_GENESIS_HASHES: Record<'MAINNET' | 'DEVNET', string> = {
   MAINNET: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
   DEVNET: 'EtWTRABZaYq6iMfeYKouRu166VU2xqaWoxPkrZBG',
+};
+
+/**
+ * Explicit 3-network operating presets shared by runtime, API status, and UI controls.
+ */
+export const NETWORK_PRESETS: Record<NetworkMode, NetworkPresetSpec> = {
+  PAPER: {
+    mode: 'PAPER',
+    label: 'Paper',
+    rpcDefault: DEFAULT_JUPITER_PERPS_API_ORIGIN,
+    expectedGenesisHash: null,
+    available: true,
+    executionAllowed: true,
+    walletIsolationRule:
+      'Simulated ledger bucket only; zero real private keys or on-chain signing permitted.',
+    requiredEnv: [],
+    lockReason: null,
+  },
+  DEVNET: {
+    mode: 'DEVNET',
+    label: 'Devnet',
+    rpcDefault: DEFAULT_SOLANA_DEVNET_RPC_URL,
+    expectedGenesisHash: SOLANA_GENESIS_HASHES.DEVNET,
+    available: true,
+    executionAllowed: false,
+    walletIsolationRule:
+      'Dedicated DEVNET wallets only (separate from MAINNET); simulation requires verified Devnet genesis hash.',
+    requiredEnv: ['GCP_KMS_KEY_RESOURCE or WALLET_MASTER_KEY'],
+    lockReason: 'Simulation & program probe only unless Jupiter Perps is executable on Devnet.',
+  },
+  MAINNET: {
+    mode: 'MAINNET',
+    label: 'Mainnet',
+    rpcDefault: DEFAULT_SOLANA_MAINNET_RPC_URL,
+    expectedGenesisHash: SOLANA_GENESIS_HASHES.MAINNET,
+    available: false,
+    executionAllowed: false,
+    walletIsolationRule:
+      'Strictly isolated Mainnet custody & KMS-backed signing; Devnet wallets permanently forbidden.',
+    requiredEnv: [
+      'MAINNET_EXECUTION_LOCK=false (owner-gated)',
+      'GCP_KMS_KEY_RESOURCE',
+      'SOLANA_RPC_URL',
+      'DATABASE_URL or SQL_* (REQUIRE_POSTGRES=true)',
+      'FIREBASE_APP_CHECK_ENFORCED=true',
+    ],
+    lockReason: 'Locked — 12 gates required (MAINNET_EXECUTION_LOCK=true).',
+  },
 };
 
 export type EnvItemStatus =

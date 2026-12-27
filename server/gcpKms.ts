@@ -444,6 +444,128 @@ export async function gcpKmsDecrypt(
   }
 }
 
+export interface KmsHealthProbeResult {
+  ok: boolean;
+  configured: boolean;
+  status: 'HEALTHY' | 'FAILED' | 'NOT_CONFIGURED';
+  keyResourceMasked: string | null;
+  keyVersion: string | null;
+  roundTripVerified: boolean;
+  latencyMs: number | null;
+  checkedAt: number;
+  error: string | null;
+}
+
+export async function runCloudKmsHealthProbe(transport?: {
+  encrypt: typeof gcpKmsEncrypt;
+  decrypt: typeof gcpKmsDecrypt;
+}): Promise<KmsHealthProbeResult> {
+  const checkedAt = Date.now();
+  const rawResource = (process.env.GCP_KMS_KEY_RESOURCE ?? process.env.ENCRYPTED_SIGNER_KEYREF ?? '').trim();
+  const keyName = getCloudKmsKeyResourceName();
+
+  if (rawResource && !keyName && !transport) {
+    return {
+      ok: false,
+      configured: true,
+      status: 'FAILED',
+      keyResourceMasked: `${rawResource.slice(0, 16)}…`,
+      keyVersion: null,
+      roundTripVerified: false,
+      latencyMs: null,
+      checkedAt,
+      error: 'GCP_KMS_KEY_RESOURCE format is invalid (expected projects/.../locations/.../keyRings/.../cryptoKeys/...).',
+    };
+  }
+
+  if (!keyName && !transport) {
+    return {
+      ok: false,
+      configured: false,
+      status: 'NOT_CONFIGURED',
+      keyResourceMasked: null,
+      keyVersion: null,
+      roundTripVerified: false,
+      latencyMs: null,
+      checkedAt,
+      error: 'GCP_KMS_KEY_RESOURCE is not configured.',
+    };
+  }
+
+  const keyResourceMasked = keyName
+    ? `${keyName.split('/').slice(0, 4).join('/')}/…/${keyName.split('/').pop()}`
+    : 'custom-kms-transport';
+
+  const cryptoMod = await import('node:crypto');
+  const challenge = cryptoMod.randomBytes(32);
+  const aad = Buffer.from(`gods-perps-kms-health|${checkedAt}|${cryptoMod.randomBytes(8).toString('hex')}`, 'utf8');
+  const started = Date.now();
+  const encFn = transport?.encrypt ?? gcpKmsEncrypt;
+  const decFn = transport?.decrypt ?? gcpKmsDecrypt;
+
+  let unwrapped: Buffer | undefined;
+  try {
+    const enc = await encFn(challenge, aad);
+    if (!enc.ok || !enc.ciphertextBase64) {
+      return {
+        ok: false,
+        configured: true,
+        status: 'FAILED',
+        keyResourceMasked,
+        keyVersion: enc.keyVersion ?? null,
+        roundTripVerified: false,
+        latencyMs: Date.now() - started,
+        checkedAt,
+        error: enc.error ?? 'Cloud KMS encrypt round-trip failed.',
+      };
+    }
+
+    const dec = await decFn(enc.ciphertextBase64, aad);
+    unwrapped = dec.plaintext;
+    if (!dec.ok || !unwrapped || unwrapped.length !== challenge.length) {
+      return {
+        ok: false,
+        configured: true,
+        status: 'FAILED',
+        keyResourceMasked,
+        keyVersion: enc.keyVersion ?? null,
+        roundTripVerified: false,
+        latencyMs: Date.now() - started,
+        checkedAt,
+        error: dec.error ?? 'Cloud KMS decrypt round-trip returned invalid length.',
+      };
+    }
+
+    const matches = cryptoMod.timingSafeEqual(challenge, unwrapped);
+    return {
+      ok: matches,
+      configured: true,
+      status: matches ? 'HEALTHY' : 'FAILED',
+      keyResourceMasked,
+      keyVersion: enc.keyVersion ?? null,
+      roundTripVerified: matches,
+      latencyMs: Date.now() - started,
+      checkedAt,
+      error: matches ? null : 'Cloud KMS round-trip plaintext mismatch.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: true,
+      status: 'FAILED',
+      keyResourceMasked,
+      keyVersion: null,
+      roundTripVerified: false,
+      latencyMs: Date.now() - started,
+      checkedAt,
+      error: err instanceof Error ? err.message : 'Cloud KMS health probe threw unexpectedly.',
+    };
+  } finally {
+    challenge.fill(0);
+    if (unwrapped) unwrapped.fill(0);
+  }
+}
+
 /**
  * Reads a secret version from Google Secret Manager via Cloud Run Workload Identity.
  * Never logs the returned secret value.

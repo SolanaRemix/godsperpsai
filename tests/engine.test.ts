@@ -834,7 +834,7 @@ describe('GODS PERPS AI V1.5.1 Complete Repair & Security Regressions', () => {
       version: string;
     };
     assert.equal(pkg.name, 'gods-perps-ai');
-    assert.equal(pkg.version, '1.5.2');
+    assert.equal(pkg.version, '1.6.0-rc.1');
 
     const ci = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/ci.yml'), 'utf8');
     const release = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/release.yml'), 'utf8');
@@ -1035,14 +1035,14 @@ describe('GODS PERPS AI V1.5.2 — Release Hardening, KMS Wallet Lifecycle & Env
     // 4. Dead file src/middleware/auth.ts is removed and README.md exists with core sections
     assert.equal(fs.existsSync(path.join(root, 'src/middleware/auth.ts')), false);
     const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
-    assert.ok(readme.includes('GODS PERPS AI V1.5.2'));
+    assert.ok(readme.includes('GODS PERPS AI V1.6'));
     assert.ok(readme.includes('Environment Variable Inventory'));
     assert.ok(readme.includes('MAINNET_EXECUTION_LOCK=true'));
     assert.ok(readme.includes('ai-studio-fb7fe249'));
 
-    // 5. server.ts reports 1.5.2 and checks requirePostgres on boot
+    // 5. server.ts reports 1.6.0-rc.1 and checks requirePostgres on boot
     const serverSrc = fs.readFileSync(path.join(root, 'server.ts'), 'utf8');
-    assert.ok(serverSrc.includes("version: '1.5.2'"));
+    assert.ok(serverSrc.includes("version: '1.6.0-rc.1'"));
     assert.ok(serverSrc.includes('REQUIRE_POSTGRES=true'));
   });
 

@@ -5,7 +5,13 @@ import {
   Transaction,
   VersionedTransaction,
 } from '@solana/web3.js';
-import { gcpKmsDecrypt, gcpKmsEncrypt, getCloudKmsKeyResourceName } from './gcpKms.ts';
+import {
+  gcpKmsDecrypt,
+  gcpKmsEncrypt,
+  getCloudKmsKeyResourceName,
+  KmsHealthProbeResult,
+  runCloudKmsHealthProbe,
+} from './gcpKms.ts';
 import { NetworkMode } from './types.ts';
 import {
   AuthenticatedRecoveryBundle,
@@ -985,5 +991,76 @@ export async function decryptCloudKmsEnvelopeRecordToSecretKey(params: {
   } catch (err) {
     zeroBuffer(secretCopy);
     throw err;
+  }
+}
+
+/**
+ * Verifies live Cloud KMS + AES-256-GCM wallet vault envelope encrypt/decrypt round-trip.
+ * Fails closed when GCP_KMS_KEY_RESOURCE is configured (or custom transport provided) and any step fails.
+ */
+export async function verifyWalletVaultKmsHealth(
+  transport?: KmsEnvelopeTransport
+): Promise<KmsHealthProbeResult> {
+  const baseProbe = await runCloudKmsHealthProbe(transport);
+  if (!baseProbe.configured || !baseProbe.ok) {
+    return baseProbe;
+  }
+
+  const started = Date.now();
+  let ephemeralSecret: Uint8Array | null = null;
+  let decryptedSecret: Uint8Array | null = null;
+  try {
+    const generated = await generateNativeSolanaKeypair();
+    ephemeralSecret = generated.secretKey;
+    const envelopeRecord = await encryptSecretKeyWithCloudKmsEnvelope({
+      secretKey: ephemeralSecret,
+      publicKey: generated.publicKey,
+      userId: 'kms-health-probe',
+      walletId: 'kms-health-wallet',
+      network: 'DEVNET',
+      keyRole: 'TRADING_AUTHORITY',
+      transport,
+    });
+    decryptedSecret = await decryptCloudKmsEnvelopeRecordToSecretKey({
+      record: envelopeRecord,
+      expectedUserId: 'kms-health-probe',
+      expectedWalletId: 'kms-health-wallet',
+      expectedNetwork: 'DEVNET',
+      expectedKeyRole: 'TRADING_AUTHORITY',
+      transport,
+    });
+    const exactMatch =
+      decryptedSecret.length === ephemeralSecret.length &&
+      crypto.timingSafeEqual(Buffer.from(ephemeralSecret), Buffer.from(decryptedSecret));
+    if (!exactMatch) {
+      return {
+        ...baseProbe,
+        ok: false,
+        status: 'FAILED',
+        roundTripVerified: false,
+        latencyMs: Date.now() - started,
+        error: 'Wallet vault KMS envelope round-trip decrypted key bytes did not match.',
+      };
+    }
+    return {
+      ...baseProbe,
+      ok: true,
+      status: 'HEALTHY',
+      roundTripVerified: true,
+      latencyMs: Date.now() - started,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      ...baseProbe,
+      ok: false,
+      status: 'FAILED',
+      roundTripVerified: false,
+      latencyMs: Date.now() - started,
+      error: err instanceof Error ? err.message : 'Wallet vault KMS envelope round-trip failed.',
+    };
+  } finally {
+    zeroBuffer(ephemeralSecret);
+    zeroBuffer(decryptedSecret);
   }
 }

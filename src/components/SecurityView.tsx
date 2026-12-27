@@ -246,6 +246,74 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
         )}
       </section>
 
+      {/* Network Inspector (PAPER / DEVNET / MAINNET) */}
+      <section className="glass-panel rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+          <div className="flex items-center gap-2">
+            <Radio className="w-4 h-4 text-sky-400" />
+            <h3 className="text-base font-semibold text-white">3-Network Inspector</h3>
+          </div>
+          <span className="text-[11px] font-mono-tabular text-slate-300">
+            Active: <strong className="text-white">{network.activeNetwork}</strong> · Switch:{' '}
+            {network.canSwitchNetwork ? 'READY' : 'PAUSED/BLOCKED'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          {network.networks.map((item) => {
+            const isActive = network.activeNetwork === item.mode;
+            const preset = network.presets?.[item.mode];
+            const rpcDefault = item.rpcDefault ?? preset?.rpcDefault ?? '—';
+            const genesis = item.expectedGenesisHash ?? preset?.expectedGenesisHash ?? 'None (off-chain sim)';
+            const isolationRule = item.walletIsolationRule ?? preset?.walletIsolationRule ?? 'Isolated';
+            const reqEnv = item.requiredEnv ?? preset?.requiredEnv ?? [];
+
+            return (
+              <div
+                key={item.mode}
+                className={`p-3.5 rounded-xl border space-y-2 ${
+                  isActive
+                    ? item.mode === 'DEVNET'
+                      ? 'bg-sky-500/10 border-sky-400/35'
+                      : item.mode === 'MAINNET'
+                      ? 'bg-red-500/10 border-red-400/35'
+                      : 'bg-amber-500/10 border-amber-400/35'
+                    : 'bg-black/30 border-white/10'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono-tabular font-semibold text-white">{item.mode}</span>
+                  <span
+                    className={`text-[10px] font-mono-tabular font-semibold px-2 py-0.5 rounded-md border ${
+                      item.executionAllowed
+                        ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+                        : item.mode === 'MAINNET'
+                        ? 'bg-red-500/15 border-red-400/30 text-red-300'
+                        : 'bg-amber-500/15 border-amber-400/30 text-amber-200'
+                    }`}
+                  >
+                    {item.executionAllowed ? 'EXEC ALLOWED' : item.mode === 'MAINNET' ? 'LOCKED' : 'PROBE ONLY'}
+                  </span>
+                </div>
+                <dl className="space-y-1 text-[11px]">
+                  <Row k="Wallet Key" v={item.walletConfigured ? 'Configured' : item.mode === 'PAPER' ? 'Not needed' : 'Not configured'} />
+                  <Row k="RPC Default" v={rpcDefault} mono />
+                  <Row
+                    k="Genesis Hash"
+                    v={genesis.length > 20 ? `${genesis.slice(0, 8)}…${genesis.slice(-6)}` : genesis}
+                    mono
+                  />
+                  <Row k="Required Env" v={reqEnv.length > 0 ? reqEnv.join(', ') : 'None (zero-cost)'} mono />
+                </dl>
+                <p className="text-[11px] text-slate-400 leading-relaxed pt-1 border-t border-white/10">
+                  {item.lockReason ?? isolationRule}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
       {/* Signer & Worker Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <section className="glass-panel rounded-2xl p-5 space-y-4">

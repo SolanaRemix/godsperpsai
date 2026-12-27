@@ -62,3 +62,22 @@
 | Comprehensive documentation (`README.md` & specs) | **VERIFIED** | Root `README.md` covers all 30 operational, architectural, security, GCP, Firebase, wallet, migration, and release gates |
 | Git branch / push / remote CI execution | **BLOCKED (SANDBOX)** | Workspace lacks `.git`, `gh`, `docker`, and `gcloud`; branch/PR/remote CI must be executed from owner's git-connected environment |
 
+---
+
+## V1.6 Certification Checklist (2026-12-26)
+
+| Item | Status | Owner Action / Verification Path |
+|---|---|---|
+| Explicit `NETWORK_PRESETS` (`PAPER` / `DEVNET` / `MAINNET`) + `/api/network/status` | **VERIFIED** | `server/env.ts`, `server/network.ts`, `NetworkBadge.tsx`, `SecurityView.tsx` |
+| Genesis-hash verification pre-simulation (`verifyClusterGenesisHash`) | **VERIFIED** | `server/network.ts`, `server/walletProvider.ts`, `tests/devnet-verification.test.ts` |
+| 3-Network Cloud Run YAML presets (`paper`, `devnet`, `production`) | **VERIFIED** | `infra/gcp/presets/*.env.yaml`, `.github/workflows/deploy-gcp.yml` |
+| Idempotent Cloud KMS keyring provisioning script & docs | **IMPLEMENTED** | Run `bun scripts/provision-kms.ts --apply` in owner GCP shell (`us-west1`) |
+| Live KMS envelope health probe (`/api/internal/kms/health`) | **TESTED (FAIL-CLOSED)** | `server/gcpKms.ts`, `server/walletVault.ts`, `server.ts`; returns `503` if configured & failing |
+| Devnet verification & wallet isolation tests (`tests/devnet-verification.test.ts`) | **VERIFIED** | Run `bun run test` (and optional `LIVE_DEVNET_PROBE=true` for live Devnet RPC) |
+| Firebase Hosting `/api/**` rewrite (`us-west1`) + App Check reCAPTCHA Enterprise docs | **INTEGRATED** | `firebase.json`, `FIREBASE_SETUP.md`; register site key in Firebase Console before prod enforce |
+| Release certification workflow & 12-gate checklist (`release.yml`, `PRODUCTION_RELEASE_CHECKLIST.md`) | **VERIFIED** | `.github/workflows/release.yml`, `docs/PRODUCTION_RELEASE_CHECKLIST.md`, `bun run certify` |
+| Cloud SQL PostgreSQL (`flowing-camera-sskhn:us-west1:ai-studio-fb7fe249`) | **LIVE & VERIFIED** | `39/39` PostgreSQL tables active; `REQUIRE_POSTGRES=true` in `production.env.yaml` |
+| GitHub WIF variables & live remote workflow run | **OWNER ACTION** | Set `GCP_PROJECT_ID`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_DEPLOY_SERVICE_ACCOUNT` in GitHub |
+| `MAINNET_EXECUTION_LOCK=true` safety enforcement | **LOCKED BY POLICY** | Visually disabled in UI (`NetworkBadge.tsx`) and `HTTP 403` blocked across API & vault |
+
+

@@ -1,8 +1,12 @@
-# GODS PERPS AI V1.5.2 — Google Cloud Deployment Guide
+# GODS PERPS AI V1.6 — Google Cloud Deployment Guide
 
 ## 1. Architecture Overview
 - **Frontend**: Firebase Hosting (`firebase.json`, `us-west1`) serving the Vite/React production bundle (`dist/`) over HTTPS with SPA fallback and `/api/**` rewrite to Cloud Run (`gods-perps-api`).
 - **Backend**: Google Cloud Run (`infra/gcp/cloudrun-service.yaml`, `Dockerfile` built on `oven/bun:1.4-alpine` with `.dockerignore` and `bun install --frozen-lockfile`, copying `src/` and `firebase-applet-config.json`). API (`WORKER_ROLE=API_SERVICE`) is public-facing with auth/OIDC checks; background execution (`gods-perps-workers`, `WORKER_ROLE=EXECUTION_WORKER`) deploys with `--no-allow-unauthenticated` and `REQUIRE_POSTGRES=true`.
+- **3-Network Cloud Run Presets (`infra/gcp/presets/`)**:
+  - `paper.env.yaml`: Zero-cost `PAPER` simulation (`REQUIRE_POSTGRES=false`, `MAINNET_EXECUTION_LOCK=true`)
+  - `devnet.env.yaml`: `DEVNET` verification preset (`SOLANA_DEVNET_RPC_URL`, genesis verification enabled, `MAINNET_EXECUTION_LOCK=true`)
+  - `production.env.yaml`: Fail-closed Cloud SQL + Firebase App Check enforcement (`REQUIRE_POSTGRES=true`, `FIREBASE_APP_CHECK_ENFORCED=true`, `ACTIVE_NETWORK=PAPER`, `MAINNET_EXECUTION_LOCK=true`)
 - **Authoritative Financial Database**: Google Cloud SQL for PostgreSQL (`ai-studio-fb7fe249` in `us-west1`, `cloud_sql_development_database`, `migrations/001_init.sql` through `migrations/007_v1_5_gcp_firebase_production.sql`, 39 tables, double-entry ledger, Row-Level Security).
 - **Typed Read Views**: Firebase SQL Connect (`dataconnect/dataconnect.yaml` in `us-west1`, `dataconnect/schema/schema.gql`, `dataconnect/connector/queries.gql`) — strictly read-only `@auth(level: USER)` scoped to `auth.uid` (zero client `$userId` arguments).
 - **Durable Scheduling**: Google Cloud Scheduler (`infra/gcp/cloud-scheduler.yaml`) invoking `/api/internal/workers/{market-tick|execution-tick|reconcile-tick}` authenticated via OIDC service account tokens + `X-Worker-Secret` and guarded by PostgreSQL distributed locks (`worker_execution_locks`).
@@ -49,14 +53,27 @@ gcloud artifacts repositories create gods-perps \
 openssl rand -hex 32 | gcloud secrets create gods-perps-session-secret --data-file=-
 openssl rand -hex 32 | gcloud secrets create gods-perps-worker-dispatch-secret --data-file=-
 
-# 5. Apply forward-only SQL migrations against Cloud SQL PostgreSQL
+# 5. Idempotent Cloud KMS keyring + wallet-vault-kek setup (or run: bun scripts/provision-kms.ts --apply)
+gcloud kms keyrings describe gods-perps-keyring --location=us-west1 --project=flowing-camera-sskhn >/dev/null 2>&1 || \
+  gcloud kms keyrings create gods-perps-keyring --location=us-west1 --project=flowing-camera-sskhn
+gcloud kms keys describe wallet-vault-kek --keyring=gods-perps-keyring --location=us-west1 --project=flowing-camera-sskhn >/dev/null 2>&1 || \
+  gcloud kms keys create wallet-vault-kek --keyring=gods-perps-keyring --location=us-west1 --purpose=encryption --rotation-period=90d --next-rotation-time=+90d --project=flowing-camera-sskhn
+gcloud kms keys add-iam-policy-binding wallet-vault-kek \
+  --keyring=gods-perps-keyring --location=us-west1 --project=flowing-camera-sskhn \
+  --member=serviceAccount:gods-perps-api-sa@flowing-camera-sskhn.iam.gserviceaccount.com \
+  --role=roles/cloudkms.cryptoKeyEncrypterDecrypter
+# Result GCP_KMS_KEY_RESOURCE:
+# projects/flowing-camera-sskhn/locations/us-west1/keyRings/gods-perps-keyring/cryptoKeys/wallet-vault-kek
+
+# 6. Apply forward-only SQL migrations against Cloud SQL PostgreSQL
 #    (uses migrations/001..007 sequentially inside a transaction)
 # POST /api/db/migrate (OWNER role) OR psql -f migrations/001_init.sql ... 007_v1_5_gcp_firebase_production.sql
 
-# 6. Deploy via keyless GitHub Actions Workload Identity Federation
-#    Trigger .github/workflows/deploy-gcp.yml -> environment: development | staging | production
+# 7. Deploy via keyless GitHub Actions Workload Identity Federation
+#    Trigger .github/workflows/deploy-gcp.yml -> environment: development | staging | production + network_preset: PAPER | DEVNET | PRODUCTION
 ```
 
 ## 4. Mandatory Release Safety Lock
-- `MAINNET_EXECUTION_LOCK="true"` and `ACTIVE_NETWORK="PAPER"` are enforced in `Dockerfile`, `infra/gcp/cloudrun-service.yaml`, `.env*.example`, and `.github/workflows/deploy-gcp.yml`.
+- `MAINNET_EXECUTION_LOCK="true"` and `ACTIVE_NETWORK="PAPER"` are enforced in `Dockerfile`, `infra/gcp/cloudrun-service.yaml`, `infra/gcp/presets/*.env.yaml`, `.env*.example`, and `.github/workflows/deploy-gcp.yml`.
 - Live Mainnet execution is NEVER enabled automatically during deployment.
+

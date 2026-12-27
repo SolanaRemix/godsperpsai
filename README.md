@@ -1,6 +1,6 @@
-# GODS PERPS AI V1.5.2 — Enterprise Solana Perpetual Trading Platform
+# GODS PERPS AI V1.6 — Enterprise Solana Perpetual Trading Platform
 
-> **Release**: `1.5.2` · **Primary Region**: `us-west1` · **Mainnet Gate**: `MAINNET_EXECUTION_LOCK=true`  
+> **Release**: `1.6.0-rc.1` · **Primary Region**: `us-west1` · **Mainnet Gate**: `MAINNET_EXECUTION_LOCK=true`  
 > **Owner Email Bootstrap**: `gxqstudio@gmail.com` · **Platform**: Google Cloud + Firebase + Cloud SQL PostgreSQL + Solana + Jupiter Perpetuals
 
 ---
@@ -46,6 +46,18 @@
 - **PAPER Mode (`ACTIVE_NETWORK=PAPER`)**: Runs live against official Jupiter Perps market data with zero paid infrastructure required, isolated paper balances, and deterministic risk/fill accounting.
 - **DEVNET Mode (`ACTIVE_NETWORK=DEVNET`)**: Uses isolated Devnet Solana wallets, on-chain Devnet genesis-hash validation, simulation gating, and strict program allowlists.
 - **MAINNET Mode (`ACTIVE_NETWORK=MAINNET`)**: **Locked by policy (`MAINNET_EXECUTION_LOCK=true`)** across runtime, Dockerfiles, Cloud Run templates, and CI/CD until independent security review, live Cloud KMS provisioning, and full Devnet reconciliation sign-off.
+
+### 3-Network Operating Model
+
+Every environment preset (`NETWORK_PRESETS` in `server/env.ts` & `server/network.ts`) is strictly isolated at state-bucket, wallet-key, RPC-genesis, and execution layers:
+
+| Network | Execution Status | Default RPC & Genesis Guard | Wallet & Secrets Rule | Required Env |
+|---|---|---|---|---|
+| **`PAPER`** | Allowed (Off-chain deterministic ledger) | `https://perps-api.jup.ag` (live market telemetry, no chain signing) | Zero Solana keys permitted (`walletConfigured: false`); `JSON_WAL` fallback ready | None (zero-cost) |
+| **`DEVNET`** | Simulation & Probe Ready (Exec gated by `devnetProgramExecutable`) | `https://api.devnet.solana.com` (`EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG` verified pre-sim) | Isolated `DEVNET_SIGNER_PUBKEY` only; never permitted to sign Mainnet txs | `WALLET_MASTER_KEY` or `GCP_KMS_KEY_RESOURCE` |
+| **`MAINNET`** | **LOCKED** (`MAINNET_EXECUTION_LOCK=true`, `HTTP 403`) | `https://api.mainnet-beta.solana.com` (`5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`) | Isolated `TRADING_SIGNER_PUBKEY` + Cloud KMS; never mixed with Devnet keys | All 12 release gates + Owner sign-off |
+
+Preset environment manifests live under [`infra/gcp/presets/`](./infra/gcp/presets/) (`paper.env.yaml`, `devnet.env.yaml`, `production.env.yaml`). Live network metadata is exposed at `GET /api/network/status`.
 
 ---
 

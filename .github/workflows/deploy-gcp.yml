@@ -1,4 +1,4 @@
-name: GODS PERPS AI V1.5.2 — Google Cloud & Firebase Deploy
+name: GODS PERPS AI V1.6 — Google Cloud & Firebase Deploy
 
 on:
   workflow_dispatch:
@@ -12,6 +12,15 @@ on:
           - development
           - staging
           - production
+      network_preset:
+        description: "Runtime network preset (PAPER zero-cost, DEVNET verification, or PRODUCTION fail-closed PAPER)"
+        required: true
+        default: "PAPER"
+        type: choice
+        options:
+          - PAPER
+          - DEVNET
+          - PRODUCTION
       deploy_hosting:
         description: "Deploy Vite/React frontend to Firebase Hosting"
         required: false
@@ -55,7 +64,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate required repository variables
+      - name: Validate required repository variables & preset manifest
         run: |
           for v in GCP_PROJECT_ID GCP_WORKLOAD_IDENTITY_PROVIDER GCP_DEPLOY_SERVICE_ACCOUNT; do
             val=""
@@ -69,6 +78,25 @@ jobs:
               exit 1
             fi
           done
+
+          PRESET_KEY="${{ inputs.network_preset }}"
+          if [ "${{ inputs.environment }}" = "production" ] && [ "${PRESET_KEY}" != "PRODUCTION" ]; then
+            echo "Selecting fail-closed production.env.yaml for production environment."
+            PRESET_FILE="infra/gcp/presets/production.env.yaml"
+          else
+            case "${PRESET_KEY}" in
+              PAPER) PRESET_FILE="infra/gcp/presets/paper.env.yaml" ;;
+              DEVNET) PRESET_FILE="infra/gcp/presets/devnet.env.yaml" ;;
+              PRODUCTION) PRESET_FILE="infra/gcp/presets/production.env.yaml" ;;
+              *)
+                echo "ERROR: Unknown network_preset=${PRESET_KEY}"
+                exit 1
+                ;;
+            esac
+          fi
+          test -f "${PRESET_FILE}"
+          grep -q 'MAINNET_EXECUTION_LOCK: "true"' "${PRESET_FILE}"
+          echo "PRESET_FILE=${PRESET_FILE}" >> "$GITHUB_ENV"
 
       - name: Authenticate to Google Cloud via Workload Identity Federation (keyless)
         uses: google-github-actions/auth@v2
@@ -84,6 +112,10 @@ jobs:
         run: |
           REGION="${{ vars.GCP_REGION || 'us-west1' }}"
           PROJECT="${{ vars.GCP_PROJECT_ID || 'flowing-camera-sskhn' }}"
+          if [ "${REGION}" != "us-west1" ]; then
+            echo "ERROR: Authoritative GCP_REGION must be us-west1 (got ${REGION})"
+            exit 1
+          fi
           IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/gods-perps/api:${GITHUB_SHA::12}"
           gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
           docker build -t "${IMAGE}" .
@@ -98,21 +130,20 @@ jobs:
           CLOUDSQL_CONN="${{ vars.CLOUDSQL_INSTANCE_CONNECTION || 'flowing-camera-sskhn:us-west1:ai-studio-fb7fe249' }}"
           API_SERVICE="gods-perps-api-${{ inputs.environment }}"
           WORKER_SERVICE="gods-perps-workers-${{ inputs.environment }}"
-          APP_CHECK_ENFORCED="false"
           if [ "${{ inputs.environment }}" = "production" ]; then
             API_SERVICE="gods-perps-api"
             WORKER_SERVICE="gods-perps-workers"
-            APP_CHECK_ENFORCED="true"
           fi
 
-          # Public SPA/Hosting API service (WORKER_ROLE=API_SERVICE; Firebase Auth + App Check on mutations)
+          # Public SPA/Hosting API service (preset YAML + per-service role overrides)
           gcloud run deploy "${API_SERVICE}" \
             --image="${IMAGE}" \
             --region="${REGION}" \
             --platform=managed \
             --allow-unauthenticated \
             --add-cloudsql-instances="${CLOUDSQL_CONN}" \
-            --set-env-vars="NODE_ENV=production,ACTIVE_NETWORK=PAPER,MAINNET_EXECUTION_LOCK=true,WORKER_ROLE=API_SERVICE,REQUIRE_POSTGRES=true,GCP_REGION=${REGION},GOOGLE_CLOUD_PROJECT=${PROJECT},FIREBASE_PROJECT_ID=${PROJECT},SQL_HOST=/cloudsql/${CLOUDSQL_CONN},SQL_SSL=true,FIREBASE_APP_CHECK_ENFORCED=${APP_CHECK_ENFORCED}" \
+            --env-vars-file="${PRESET_FILE}" \
+            --update-env-vars="MAINNET_EXECUTION_LOCK=true,WORKER_ROLE=API_SERVICE,GCP_REGION=${REGION},GOOGLE_CLOUD_PROJECT=${PROJECT},FIREBASE_PROJECT_ID=${PROJECT},SQL_HOST=/cloudsql/${CLOUDSQL_CONN}" \
             --quiet
 
           # Protected internal worker service (no public unauthenticated access; requires OIDC SA invocation)
@@ -122,19 +153,22 @@ jobs:
             --platform=managed \
             --no-allow-unauthenticated \
             --add-cloudsql-instances="${CLOUDSQL_CONN}" \
-            --set-env-vars="NODE_ENV=production,ACTIVE_NETWORK=PAPER,MAINNET_EXECUTION_LOCK=true,WORKER_ROLE=EXECUTION_WORKER,REQUIRE_POSTGRES=true,GCP_REGION=${REGION},GOOGLE_CLOUD_PROJECT=${PROJECT},FIREBASE_PROJECT_ID=${PROJECT},SQL_HOST=/cloudsql/${CLOUDSQL_CONN},SQL_SSL=true" \
+            --env-vars-file="${PRESET_FILE}" \
+            --update-env-vars="MAINNET_EXECUTION_LOCK=true,WORKER_ROLE=EXECUTION_WORKER,FIREBASE_APP_CHECK_ENFORCED=false,GCP_REGION=${REGION},GOOGLE_CLOUD_PROJECT=${PROJECT},FIREBASE_PROJECT_ID=${PROJECT},SQL_HOST=/cloudsql/${CLOUDSQL_CONN}" \
             --quiet
 
           URL=$(gcloud run services describe "${API_SERVICE}" --region="${REGION}" --format='value(status.url)')
           echo "CLOUD_RUN_URL=${URL}" >> "$GITHUB_ENV"
 
-      - name: Verify live Cloud Run health, readiness & GCP status
+      - name: Verify live Cloud Run health, readiness, region & network status
         if: ${{ inputs.deploy_cloud_run }}
         run: |
           curl -fsS "${CLOUD_RUN_URL}/api/health" | grep -q '"mainnetLock":true'
           curl -fsS "${CLOUD_RUN_URL}/api/ready" | grep -q '"ready":true'
-          curl -fsS "${CLOUD_RUN_URL}/api/gcp/status" | grep -q '"mainnetLock":true'
-          curl -fsS "${CLOUD_RUN_URL}/api/gcp/status" | grep -q '"region":"us-west1"'
+          curl -fsS "${CLOUD_RUN_URL}/api/network/status" | grep -q '"mainnetLock":true'
+          GCP_JSON=$(curl -fsS "${CLOUD_RUN_URL}/api/gcp/status")
+          echo "${GCP_JSON}" | grep -q '"region":"us-west1"'
+          echo "${GCP_JSON}" | grep -q '"mainnetLock":true'
 
       - name: Build & deploy Firebase Hosting (preview channel for dev/staging; live for owner-approved prod)
         if: ${{ inputs.deploy_hosting }}
@@ -147,3 +181,4 @@ jobs:
           else
             npx firebase-tools hosting:channel:deploy "${{ inputs.environment }}" --project "${PROJECT}" --expires 14d --non-interactive
           fi
+

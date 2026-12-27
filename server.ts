@@ -41,6 +41,7 @@ import {
   MAX_NOTIONAL_USD,
 } from './server/types.ts';
 import { createWalletProviderFromEnv } from './server/walletProvider.ts';
+import { verifyWalletVaultKmsHealth } from './server/walletVault.ts';
 import { SmartWalletService } from './server/walletService.ts';
 import { AutopilotWorker } from './server/worker.ts';
 import { upsertFirebaseUserDrizzle } from './src/db/users.ts';
@@ -289,7 +290,7 @@ async function bootstrap() {
     const s = store.getState();
     res.json({
       ok: !shuttingDown,
-      version: '1.5.2',
+      version: '1.6.0-rc.1',
       workerRole,
       mainnetLock: true,
       mode: networkCtrl.getActiveNetwork(),
@@ -602,6 +603,42 @@ async function bootstrap() {
     } finally {
       await db.releaseDistributedLock(lockKey, workerId);
     }
+  });
+
+  app.all('/api/internal/kms/health', rateLimit, async (req: AuthedRequest, res) => {
+    const expectedSecret = (process.env.WORKER_DISPATCH_SECRET ?? '').trim();
+    const providedSecret = String(req.headers['x-worker-secret'] ?? '').trim();
+    let authorized = Boolean(req.authUser && ['OWNER', 'ADMIN'].includes(req.authUser.role));
+    if (!authorized && expectedSecret.length >= 16 && providedSecret.length === expectedSecret.length) {
+      authorized = crypto.timingSafeEqual(
+        Buffer.from(providedSecret, 'utf8'),
+        Buffer.from(expectedSecret, 'utf8')
+      );
+    }
+    if (!authorized) {
+      res.status(401).json({ error: 'Unauthorized internal KMS health check.' });
+      return;
+    }
+
+    const result = await verifyWalletVaultKmsHealth();
+    if (result.configured && !result.ok) {
+      store.appendAudit({
+        category: 'SYSTEM',
+        severity: 'WARN',
+        message: `Live Cloud KMS health probe FAILED (fail-closed): ${result.error ?? 'unknown error'}.`,
+      });
+      res.status(503).json(result);
+      return;
+    }
+
+    if (result.configured && result.ok) {
+      store.appendAudit({
+        category: 'SYSTEM',
+        severity: 'INFO',
+        message: `Live Cloud KMS envelope health verified (${result.latencyMs}ms).`,
+      });
+    }
+    res.json(result);
   });
 
   app.get('/api/network/status', (_req, res) => {

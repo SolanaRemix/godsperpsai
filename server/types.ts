@@ -609,9 +609,22 @@ export interface NetworkStateBucket {
   automationSession?: AutomationSessionState | null;
 }
 
+export interface NetworkPresetSpec {
+  mode: NetworkMode;
+  label: string;
+  rpcDefault: string;
+  expectedGenesisHash: string | null;
+  available: boolean;
+  executionAllowed: boolean;
+  walletIsolationRule: string;
+  requiredEnv: string[];
+  lockReason: string | null;
+}
+
 export interface NetworkStatusPublic {
   activeNetwork: NetworkMode;
   mainnetLock: true;
+  lockReason: string;
   devnetProgramExecutable: boolean | null;
   devnetRpcConfigured: boolean;
   devnetRpcSource: 'ENV' | 'PUBLIC_DEFAULT';
@@ -626,11 +639,18 @@ export interface NetworkStatusPublic {
   mainnetWalletMasked: string | null;
   canSwitchNetwork: boolean;
   switchBlockReason: string | null;
+  presets: Record<NetworkMode, NetworkPresetSpec>;
   networks: Array<{
     mode: NetworkMode;
     label: string;
     available: boolean;
     executionAllowed: boolean;
+    walletConfigured: boolean;
+    rpcDefault: string;
+    expectedGenesisHash: string | null;
+    walletIsolationRule: string;
+    requiredEnv: string[];
+    lockReason: string | null;
     note: string;
   }>;
 }

@@ -1,8 +1,11 @@
+import { Connection } from '@solana/web3.js';
 import {
   maskPubkey,
+  NETWORK_PRESETS,
   resolveActiveNetworkEnv,
   resolveJupiterPerpsApiBase,
   resolveNetworkRpcUrl,
+  SOLANA_GENESIS_HASHES,
 } from './env.ts';
 import { DurableStore, getTodayUtcKey } from './store.ts';
 import {
@@ -11,6 +14,70 @@ import {
   NetworkStateBucket,
   NetworkStatusPublic,
 } from './types.ts';
+
+export { NETWORK_PRESETS };
+
+export interface GenesisHashVerificationResult {
+  ok: boolean;
+  network: 'DEVNET' | 'MAINNET';
+  expectedGenesisHash: string;
+  genesisHash: string | null;
+  error?: string;
+}
+
+/**
+ * Verifies the live Solana RPC genesis hash before any Devnet/Mainnet transaction simulation.
+ * Fails closed on timeout, RPC error, or cluster mismatch.
+ */
+export async function verifyClusterGenesisHash(
+  network: 'DEVNET' | 'MAINNET',
+  rpcUrl?: string,
+  fetchGenesisHash?: () => Promise<string>
+): Promise<GenesisHashVerificationResult> {
+  const expectedGenesisHash = SOLANA_GENESIS_HASHES[network];
+  const resolved = rpcUrl ? { url: rpcUrl, valid: true } : resolveNetworkRpcUrl(network);
+  if (!fetchGenesisHash && (!resolved.valid || !resolved.url)) {
+    return {
+      ok: false,
+      network,
+      expectedGenesisHash,
+      genesisHash: null,
+      error: `Invalid ${network} RPC endpoint for genesis hash verification.`,
+    };
+  }
+  try {
+    const hashPromise = fetchGenesisHash
+      ? fetchGenesisHash()
+      : new Connection(resolved.url, 'confirmed').getGenesisHash();
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error(`${network} genesis hash check timed out (5s)`)), 5000)
+    );
+    const genesisHash = await Promise.race([hashPromise, timeoutPromise]);
+    if (genesisHash !== expectedGenesisHash) {
+      return {
+        ok: false,
+        network,
+        expectedGenesisHash,
+        genesisHash,
+        error: `GENESIS_HASH_MISMATCH: ${network} RPC returned ${genesisHash}, expected ${expectedGenesisHash}. Refusing simulation.`,
+      };
+    }
+    return {
+      ok: true,
+      network,
+      expectedGenesisHash,
+      genesisHash,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      network,
+      expectedGenesisHash,
+      genesisHash: null,
+      error: err instanceof Error ? err.message : `${network} genesis hash verification failed.`,
+    };
+  }
+}
 
 function createEmptyBucket(initialCapitalUsd = DEFAULT_PAPER_INITIAL_CAPITAL_USD): NetworkStateBucket {
   const dayKey = getTodayUtcKey();
@@ -206,9 +273,12 @@ export class NetworkController {
     const devnetWallet = (process.env.DEVNET_SIGNER_PUBKEY ?? '').trim();
     const mainnetWallet = (process.env.TRADING_SIGNER_PUBKEY ?? '').trim();
 
+    const devnetExecutable = this.devnetProgramExecutable === true;
+
     return {
       activeNetwork: active,
       mainnetLock: true,
+      lockReason: NETWORK_PRESETS.MAINNET.lockReason ?? 'Locked — 12 gates required.',
       devnetProgramExecutable: this.devnetProgramExecutable,
       devnetRpcConfigured: devnetRpc.source === 'ENV',
       devnetRpcSource: devnetRpc.source,
@@ -223,29 +293,27 @@ export class NetworkController {
       mainnetWalletMasked: maskPubkey(mainnetWallet),
       canSwitchNetwork: check.allowed,
       switchBlockReason: check.reason,
+      presets: structuredClone(NETWORK_PRESETS),
       networks: [
         {
-          mode: 'PAPER',
-          label: 'Paper',
-          available: true,
-          executionAllowed: true,
-          note: 'Runs without wallet, signer, paid RPC, DB, Gemini, or alert credentials.',
+          ...NETWORK_PRESETS.PAPER,
+          walletConfigured: false,
+          note: 'Zero-cost live-market simulation. Runs without wallet, signer, paid RPC, DB, or Gemini keys.',
         },
         {
-          mode: 'DEVNET',
-          label: 'Devnet',
-          available: true,
-          executionAllowed: false,
+          ...NETWORK_PRESETS.DEVNET,
+          executionAllowed: devnetExecutable,
+          walletConfigured: Boolean(devnetWallet),
           note:
             this.devnetProgramExecutable === false
               ? 'Public Devnet RPC verified: official Jupiter Perps program is NOT executable on Solana Devnet.'
+              : this.devnetProgramExecutable === true
+              ? 'Devnet Jupiter Perps program verified executable. Isolated Devnet simulation active.'
               : 'Uses free public Devnet RPC by default (or SOLANA_DEVNET_RPC_URL). Jupiter Perps execution disabled until verified executable on Devnet.',
         },
         {
-          mode: 'MAINNET',
-          label: 'Mainnet',
-          available: false,
-          executionAllowed: false,
+          ...NETWORK_PRESETS.MAINNET,
+          walletConfigured: Boolean(mainnetWallet),
           note: 'Strictly locked (MAINNET_EXECUTION_LOCK=true) until all 12 release gates pass and owner authorizes release.',
         },
       ],

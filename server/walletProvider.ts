@@ -15,6 +15,7 @@ import {
   NetworkMode,
 } from './types.ts';
 import { getCloudKmsKeyResourceName } from './gcpKms.ts';
+import { verifyClusterGenesisHash } from './network.ts';
 import {
   ALLOWED_DELEGATED_ACTIONS,
   DelegatedAllowedAction,
@@ -318,6 +319,18 @@ export async function defaultSolanaTransactionSimulator(params: {
       ? process.env.SOLANA_DEVNET_RPC_URL ?? DEFAULT_SOLANA_DEVNET_RPC_URL
       : process.env.SOLANA_RPC_URL ?? DEFAULT_SOLANA_MAINNET_RPC_URL;
   const resolved = resolveNetworkRpcUrl(params.network, rawRpc);
+  const genesisCheck = await verifyClusterGenesisHash(params.network, resolved.url);
+  if (!genesisCheck.ok) {
+    return {
+      ok: false,
+      err: 'GENESIS_HASH_VERIFICATION_FAILED',
+      unitsConsumed: null,
+      logs: [],
+      error:
+        genesisCheck.error ??
+        `Cluster genesis hash verification failed for ${params.network} RPC.`,
+    };
+  }
   const conn = new Connection(resolved.url, 'confirmed');
   const raw = Buffer.from(params.signedTransactionBase64, 'base64');
 
