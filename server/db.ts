@@ -4,7 +4,21 @@ import path from 'node:path';
 import pg from 'pg';
 import { logStructured, parseSqlPort, parseSqlSsl } from './env.ts';
 import { sanitizeRiskConfigFromDb } from './store.ts';
-import { AuditEvent, DbHealthStatus, NetworkMode, PersistedState, RiskConfig, UserRole } from './types.ts';
+import {
+  AuditEvent,
+  AutopilotStatus,
+  AutomationSessionState,
+  CapitalState,
+  DbHealthStatus,
+  DirectionMode,
+  LifecycleState,
+  NetworkMode,
+  PersistedState,
+  Position,
+  PositionRequestRecord,
+  RiskConfig,
+  UserRole,
+} from './types.ts';
 
 export const MIGRATION_FILES = [
   'migrations/001_init.sql',
@@ -304,6 +318,8 @@ export class PostgresRepository {
   private pool: pg.Pool | null = null;
   private configured: boolean;
   private lastHealth: DbHealthStatus | null = null;
+  private tableColumnsCache: Map<string, Set<string>> | null = null;
+  private tableColumnsInFlight: Promise<Map<string, Set<string>>> | null = null;
 
   constructor() {
     const cfg = readPgConfig();
@@ -319,6 +335,54 @@ export class PostgresRepository {
         logStructured('error', 'postgres_pool_error', { message });
       });
     }
+  }
+
+  private async getTableColumns(
+    queryable?: Pick<pg.PoolClient, 'query'> | Pick<pg.Pool, 'query'>
+  ): Promise<Map<string, Set<string>>> {
+    if (this.tableColumnsCache) return this.tableColumnsCache;
+    if (this.tableColumnsInFlight) return this.tableColumnsInFlight;
+    const runner = queryable ?? this.pool;
+    if (!runner) return new Map();
+
+    const tables = [
+      'worker_heartbeats',
+      'trading_strategies',
+      'trading_accounts',
+      'automation_sessions',
+      'idempotency_keys',
+      'positions',
+      'position_requests',
+    ];
+    this.tableColumnsInFlight = (async () => {
+      const res = await runner.query<{ table_name: string; column_name: string }>(
+        `SELECT table_name, column_name
+         FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
+        [tables]
+      );
+      const map = new Map<string, Set<string>>();
+      for (const row of res.rows) {
+        let set = map.get(row.table_name);
+        if (!set) {
+          set = new Set<string>();
+          map.set(row.table_name, set);
+        }
+        set.add(row.column_name);
+      }
+      if (map.size > 0) {
+        this.tableColumnsCache = map;
+      }
+      return map;
+    })().finally(() => {
+      this.tableColumnsInFlight = null;
+    });
+
+    return this.tableColumnsInFlight;
+  }
+
+  private hasCol(cols: Map<string, Set<string>>, table: string, col: string): boolean {
+    return cols.get(table)?.has(col) ?? false;
   }
 
   isConfigured(): boolean {
@@ -846,6 +910,973 @@ export class PostgresRepository {
       logStructured('warn', 'postgres_backup_manifest_failed', {
         message: err instanceof Error ? err.message : 'unknown',
       });
+    }
+  }
+
+  async upsertWorkerHeartbeat(params: {
+    workerId: string;
+    workerRole?: string;
+    network: NetworkMode;
+    lifecycleState: LifecycleState | string;
+    tickCount: number;
+    restartCount: number;
+    rpcHealthy: boolean;
+    rpcLatencyMs: number | null;
+    lastError: string | null;
+  }): Promise<void> {
+    if (!this.pool) return;
+    try {
+      const cols = await this.getTableColumns(this.pool);
+      const safeTicks = Math.min(2_147_483_647, Math.max(0, Math.floor(params.tickCount)));
+      if (this.hasCol(cols, 'worker_heartbeats', 'network')) {
+        await this.pool.query(
+          `INSERT INTO worker_heartbeats (
+             worker_id, network, lifecycle_state, tick_count, restart_count,
+             rpc_healthy, rpc_latency_ms, last_error, heartbeat_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+           ON CONFLICT (worker_id) DO UPDATE SET
+             network = EXCLUDED.network,
+             lifecycle_state = EXCLUDED.lifecycle_state,
+             tick_count = GREATEST(worker_heartbeats.tick_count, EXCLUDED.tick_count),
+             restart_count = GREATEST(worker_heartbeats.restart_count, EXCLUDED.restart_count),
+             rpc_healthy = EXCLUDED.rpc_healthy,
+             rpc_latency_ms = EXCLUDED.rpc_latency_ms,
+             last_error = EXCLUDED.last_error,
+             heartbeat_at = NOW()`,
+          [
+            params.workerId,
+            params.network,
+            params.lifecycleState,
+            safeTicks,
+            Math.max(0, Math.floor(params.restartCount)),
+            Boolean(params.rpcHealthy),
+            params.rpcLatencyMs !== null && Number.isFinite(params.rpcLatencyMs)
+              ? Math.round(params.rpcLatencyMs)
+              : null,
+            params.lastError ? params.lastError.slice(0, 500) : null,
+          ]
+        );
+      } else {
+        await this.pool.query(
+          `INSERT INTO worker_heartbeats (
+             worker_id, worker_role, tick_count, lifecycle_state, last_heartbeat_at
+           )
+           VALUES ($1, $2, $3, $4, NOW())
+           ON CONFLICT (worker_id) DO UPDATE SET
+             worker_role = EXCLUDED.worker_role,
+             tick_count = GREATEST(worker_heartbeats.tick_count, EXCLUDED.tick_count),
+             lifecycle_state = EXCLUDED.lifecycle_state,
+             last_heartbeat_at = NOW()`,
+          [
+            params.workerId,
+            params.workerRole ?? 'ALL',
+            safeTicks,
+            params.lifecycleState,
+          ]
+        );
+      }
+    } catch (err) {
+      logStructured('warn', 'postgres_worker_heartbeat_failed', {
+        message: err instanceof Error ? err.message : 'unknown',
+      });
+    }
+  }
+
+  async listWorkerHeartbeats(limit = 10): Promise<
+    Array<{
+      workerId: string;
+      workerRole?: string;
+      network: string;
+      lifecycleState: string;
+      tickCount: number;
+      restartCount: number;
+      rpcHealthy: boolean;
+      rpcLatencyMs: number | null;
+      lastError: string | null;
+      heartbeatAt: number;
+    }>
+  > {
+    if (!this.pool) return [];
+    try {
+      const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+      const cols = await this.getTableColumns(this.pool);
+      if (this.hasCol(cols, 'worker_heartbeats', 'network')) {
+        const res = await this.pool.query<Record<string, unknown>>(
+          `SELECT worker_id, network, lifecycle_state, tick_count, restart_count,
+                  rpc_healthy, rpc_latency_ms, last_error, heartbeat_at
+           FROM worker_heartbeats
+           ORDER BY heartbeat_at DESC
+           LIMIT $1`,
+          [safeLimit]
+        );
+        return res.rows.map((r) => ({
+          workerId: String(r.worker_id),
+          network: String(r.network),
+          lifecycleState: String(r.lifecycle_state),
+          tickCount: Number(r.tick_count ?? 0),
+          restartCount: Number(r.restart_count ?? 0),
+          rpcHealthy: Boolean(r.rpc_healthy),
+          rpcLatencyMs: r.rpc_latency_ms === null ? null : Number(r.rpc_latency_ms),
+          lastError: r.last_error ? String(r.last_error) : null,
+          heartbeatAt: new Date(String(r.heartbeat_at)).getTime(),
+        }));
+      }
+      const res = await this.pool.query<Record<string, unknown>>(
+        `SELECT worker_id, worker_role, tick_count, lifecycle_state, last_heartbeat_at
+         FROM worker_heartbeats
+         ORDER BY last_heartbeat_at DESC
+         LIMIT $1`,
+        [safeLimit]
+      );
+      return res.rows.map((r) => ({
+        workerId: String(r.worker_id),
+        workerRole: r.worker_role ? String(r.worker_role) : 'ALL',
+        network: 'ACTIVE',
+        lifecycleState: String(r.lifecycle_state),
+        tickCount: Number(r.tick_count ?? 0),
+        restartCount: 0,
+        rpcHealthy: true,
+        rpcLatencyMs: null,
+        lastError: null,
+        heartbeatAt: new Date(String(r.last_heartbeat_at)).getTime(),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Atomically persists autonomous trading state machine checkpoint to PostgreSQL
+   * (trading_strategies, trading_accounts, automation_sessions, idempotency_keys, positions, position_requests)
+   * using schema-aware queries compatible with both Drizzle Cloud SQL and SQL migrations.
+   */
+  async persistExecutionCheckpoint(
+    state: PersistedState,
+    network: NetworkMode
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!this.pool) return { ok: false, error: 'PostgreSQL not configured.' };
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT set_config('app.current_role', 'SYSTEM', true)`);
+
+      const cols = await this.getTableColumns(client);
+
+      const recentPositions = state.positions.slice(0, 100);
+      const recentRequests = (state.positionRequests ?? []).slice(0, 100);
+
+      if (this.hasCol(cols, 'trading_strategies', 'selected_assets')) {
+        await client.query(
+          `INSERT INTO trading_strategies (
+             id, name, direction_mode, selected_assets, use_gemini_analysis, active_status, updated_at
+           )
+           VALUES ('default', 'GODS_AUTOPILOT_V1', $1, $2::jsonb, $3, $4, NOW())
+           ON CONFLICT (id) DO UPDATE SET
+             direction_mode = EXCLUDED.direction_mode,
+             selected_assets = EXCLUDED.selected_assets,
+             use_gemini_analysis = EXCLUDED.use_gemini_analysis,
+             active_status = EXCLUDED.active_status,
+             updated_at = NOW()`,
+          [
+            state.config.directionMode,
+            JSON.stringify(state.config.selectedAssets),
+            Boolean(state.config.useGeminiAnalysis),
+            state.config.status,
+          ]
+        );
+      } else {
+        const positionExtras: Record<string, Record<string, unknown>> = {};
+        for (const pos of recentPositions) {
+          positionExtras[pos.id] = {
+            openFeeUsd: pos.openFeeUsd,
+            accumulatedBorrowFeeUsd: pos.accumulatedBorrowFeeUsd,
+            unrealizedPnlUsd: pos.unrealizedPnlUsd,
+            positionPda: pos.positionPda,
+            openTxSignature: pos.openTxSignature,
+            closeTxSignature: pos.closeTxSignature,
+            onChainVerified: pos.onChainVerified,
+            lifecycleState: pos.lifecycleState,
+            closeReason: pos.closeReason,
+            decisionId: pos.decisionId,
+          };
+        }
+        const requestExtras: Record<string, Record<string, unknown>> = {};
+        for (const req of recentRequests) {
+          requestExtras[req.id] = {
+            sizeUsdDelta: req.sizeUsdDelta,
+            triggerPriceUsd: req.triggerPriceUsd,
+            positionRequestPubkey: req.positionRequestPubkey,
+            error: req.error,
+            updatedAt: req.updatedAt,
+          };
+        }
+        const configJson = {
+          network,
+          selectedAssets: state.config.selectedAssets,
+          useGeminiAnalysis: Boolean(state.config.useGeminiAnalysis),
+          activeStatus: state.config.status,
+          restartCount: state.worker.restartCount,
+          tickCount: state.worker.tickCount,
+          dailyTxCount: state.dailyTxCount ?? 0,
+          capitalExtra: {
+            realizedProfitTodayUsd: state.capital.realizedProfitTodayUsd,
+            realizedProfitDayKey: state.capital.realizedProfitDayKey,
+            unrealizedPnlUsd: state.capital.unrealizedPnlUsd,
+            totalFeesPaidUsd: state.capital.totalFeesPaidUsd,
+            currentDrawdownPct: state.capital.currentDrawdownPct,
+            consecutiveLosses: state.capital.consecutiveLosses,
+            cooldownUntil: state.capital.cooldownUntil,
+            lastClosedAt: state.capital.lastClosedAt,
+            dailyNotionalUsedUsd: state.capital.dailyNotionalUsedUsd,
+            dailyNotionalDayKey: state.capital.dailyNotionalDayKey,
+          },
+          automationSession: state.automationSession ?? null,
+          positionExtras,
+          requestExtras,
+        };
+        await client.query(
+          `INSERT INTO trading_strategies (
+             id, name, version, direction_mode, active, config_json, updated_at
+           )
+           VALUES ($1, 'GODS_AUTOPILOT_V1', '1.6', $2, $3, $4::jsonb, NOW())
+           ON CONFLICT (id) DO UPDATE SET
+             direction_mode = EXCLUDED.direction_mode,
+             active = EXCLUDED.active,
+             config_json = EXCLUDED.config_json,
+             updated_at = NOW()`,
+          [
+            `default-${network.toLowerCase()}`,
+            state.config.directionMode,
+            state.config.status === 'RUNNING',
+            JSON.stringify(configJson),
+          ]
+        );
+      }
+
+      if (this.hasCol(cols, 'trading_accounts', 'realized_profit_day_key')) {
+        await client.query(
+          `INSERT INTO trading_accounts (
+             id, network, initial_capital_usd, available_collateral_usd, locked_collateral_usd,
+             realized_profit_total_usd, realized_profit_today_usd, realized_profit_day_key,
+             unrealized_pnl_usd, total_fees_paid_usd, peak_equity_usd, current_drawdown_pct,
+             consecutive_losses, cooldown_until, daily_notional_used_usd, daily_tx_count, updated_at
+           )
+           VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8::date, $9, $10, $11, $12, $13, $14, $15, $16, NOW()
+           )
+           ON CONFLICT (network) DO UPDATE SET
+             initial_capital_usd = EXCLUDED.initial_capital_usd,
+             available_collateral_usd = EXCLUDED.available_collateral_usd,
+             locked_collateral_usd = EXCLUDED.locked_collateral_usd,
+             realized_profit_total_usd = EXCLUDED.realized_profit_total_usd,
+             realized_profit_today_usd = EXCLUDED.realized_profit_today_usd,
+             realized_profit_day_key = EXCLUDED.realized_profit_day_key,
+             unrealized_pnl_usd = EXCLUDED.unrealized_pnl_usd,
+             total_fees_paid_usd = EXCLUDED.total_fees_paid_usd,
+             peak_equity_usd = EXCLUDED.peak_equity_usd,
+             current_drawdown_pct = EXCLUDED.current_drawdown_pct,
+             consecutive_losses = EXCLUDED.consecutive_losses,
+             cooldown_until = EXCLUDED.cooldown_until,
+             daily_notional_used_usd = EXCLUDED.daily_notional_used_usd,
+             daily_tx_count = EXCLUDED.daily_tx_count,
+             updated_at = NOW()`,
+          [
+            `acct-${network.toLowerCase()}`,
+            network,
+            state.capital.initialCapitalUsd,
+            state.capital.availableCollateralUsd,
+            state.capital.lockedCollateralUsd,
+            state.capital.realizedProfitTotalUsd,
+            state.capital.realizedProfitTodayUsd,
+            state.capital.realizedProfitDayKey,
+            state.capital.unrealizedPnlUsd,
+            state.capital.totalFeesPaidUsd,
+            state.capital.peakEquityUsd,
+            state.capital.currentDrawdownPct,
+            state.capital.consecutiveLosses,
+            state.capital.cooldownUntil ? new Date(state.capital.cooldownUntil) : null,
+            state.capital.dailyNotionalUsedUsd,
+            state.dailyTxCount ?? 0,
+          ]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO trading_accounts (
+             id, user_id, network, initial_capital_usd, available_collateral_usd,
+             locked_collateral_usd, realized_profit_total_usd, peak_equity_usd, updated_at
+           )
+           VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, NOW())
+           ON CONFLICT (id) DO UPDATE SET
+             initial_capital_usd = EXCLUDED.initial_capital_usd,
+             available_collateral_usd = EXCLUDED.available_collateral_usd,
+             locked_collateral_usd = EXCLUDED.locked_collateral_usd,
+             realized_profit_total_usd = EXCLUDED.realized_profit_total_usd,
+             peak_equity_usd = EXCLUDED.peak_equity_usd,
+             updated_at = NOW()`,
+          [
+            `acct-${network.toLowerCase()}`,
+            network,
+            state.capital.initialCapitalUsd,
+            state.capital.availableCollateralUsd,
+            state.capital.lockedCollateralUsd,
+            state.capital.realizedProfitTotalUsd,
+            state.capital.peakEquityUsd,
+          ]
+        );
+      }
+
+      if (state.automationSession) {
+        const ses = state.automationSession;
+        if (this.hasCol(cols, 'automation_sessions', 'username')) {
+          await client.query(
+            `INSERT INTO automation_sessions (
+               id, user_id, username, network, duration_hours, started_at, expires_at,
+               status, direction_mode, expiration_policy, max_notional_usd, max_leverage,
+               session_pnl_usd, trade_count, open_entries_blocked_at, stopped_at, updated_at
+             )
+             VALUES (
+               $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW()
+             )
+             ON CONFLICT (id) DO UPDATE SET
+               status = EXCLUDED.status,
+               direction_mode = EXCLUDED.direction_mode,
+               expiration_policy = EXCLUDED.expiration_policy,
+               session_pnl_usd = EXCLUDED.session_pnl_usd,
+               trade_count = EXCLUDED.trade_count,
+               open_entries_blocked_at = EXCLUDED.open_entries_blocked_at,
+               stopped_at = EXCLUDED.stopped_at,
+               updated_at = NOW()`,
+            [
+              ses.id,
+              ses.userId,
+              ses.username,
+              ses.network,
+              ses.durationHours,
+              new Date(ses.startedAt),
+              new Date(ses.expiresAt),
+              ses.status,
+              ses.directionMode,
+              ses.expirationPolicy,
+              Math.max(50, Math.min(10_000, ses.maxNotionalUsd)),
+              Math.max(1, Math.min(5, ses.maxLeverage)),
+              ses.sessionPnlUsd,
+              ses.tradeCount,
+              ses.openEntriesBlockedAt ? new Date(ses.openEntriesBlockedAt) : null,
+              ses.stoppedAt ? new Date(ses.stoppedAt) : null,
+            ]
+          );
+        } else {
+          // Drizzle automation_sessions has FK user_id -> users(id); ensure user exists or match safely
+          const existingUser = await client.query<{ id: string }>(
+            `SELECT id FROM users WHERE id = $1 LIMIT 1`,
+            [ses.userId]
+          );
+          let resolvedUserId = existingUser.rows[0]?.id ?? null;
+          if (!resolvedUserId) {
+            const safeUsername = `${ses.username.slice(0, 60)}-${ses.userId.slice(0, 8)}`;
+            await client.query(
+              `INSERT INTO users (id, username, role, password_hash, password_salt, active, updated_at)
+               VALUES ($1, $2, 'USER', 'EXTERNAL_SESSION', 'EXTERNAL_SESSION', TRUE, NOW())
+               ON CONFLICT DO NOTHING`,
+              [ses.userId, safeUsername]
+            );
+            const recheck = await client.query<{ id: string }>(
+              `SELECT id FROM users WHERE id = $1 LIMIT 1`,
+              [ses.userId]
+            );
+            resolvedUserId = recheck.rows[0]?.id ?? null;
+          }
+          if (resolvedUserId) {
+            await client.query(
+              `INSERT INTO automation_sessions (
+                 id, user_id, network, duration_hours, direction_mode,
+                 expiration_policy, status, started_at, expires_at
+               )
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+               ON CONFLICT (id) DO UPDATE SET
+                 status = EXCLUDED.status,
+                 direction_mode = EXCLUDED.direction_mode,
+                 expiration_policy = EXCLUDED.expiration_policy`,
+              [
+                ses.id,
+                resolvedUserId,
+                ses.network,
+                ses.durationHours,
+                ses.directionMode,
+                ses.expirationPolicy,
+                ses.status,
+                new Date(ses.startedAt),
+                new Date(ses.expiresAt),
+              ]
+            );
+          }
+        }
+      }
+
+      const recentKeys = state.idempotencyKeys.slice(-250);
+      const idempHasNetwork = this.hasCol(cols, 'idempotency_keys', 'network');
+      for (const k of recentKeys) {
+        if (idempHasNetwork) {
+          await client.query(
+            `INSERT INTO idempotency_keys (key, network, scope)
+             VALUES ($1, $2, 'AUTOPILOT_CHECKPOINT')
+             ON CONFLICT (key) DO NOTHING`,
+            [k, network]
+          );
+        } else {
+          await client.query(
+            `INSERT INTO idempotency_keys (key, scope, response_hash)
+             VALUES ($1, 'AUTOPILOT_CHECKPOINT', $2)
+             ON CONFLICT (key) DO NOTHING`,
+            [k, network]
+          );
+        }
+      }
+
+      const posHasNetwork = this.hasCol(cols, 'positions', 'network');
+      const persistedPositionIds = new Set<string>();
+      for (const pos of recentPositions) {
+        persistedPositionIds.add(pos.id);
+        if (idempHasNetwork) {
+          await client.query(
+            `INSERT INTO idempotency_keys (key, network, scope)
+             VALUES ($1, $2, 'POSITION')
+             ON CONFLICT (key) DO NOTHING`,
+            [pos.idempotencyKey, pos.mode]
+          );
+        } else {
+          await client.query(
+            `INSERT INTO idempotency_keys (key, scope, response_hash)
+             VALUES ($1, 'POSITION', $2)
+             ON CONFLICT (key) DO NOTHING`,
+            [pos.idempotencyKey, pos.mode]
+          );
+        }
+
+        if (posHasNetwork) {
+          await client.query(
+            `INSERT INTO positions (
+               id, network, idempotency_key, decision_id, asset, side, status,
+               entry_price, mark_price, size_usd, collateral_usd, leverage,
+               liquidation_price, stop_loss_price, take_profit_price,
+               open_fee_usd, accumulated_borrow_fee_usd, unrealized_pnl_usd, realized_pnl_usd,
+               position_pda, open_tx_signature, close_tx_signature, on_chain_verified,
+               lifecycle_state, close_reason, opened_at, closed_at
+             )
+             VALUES (
+               $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+               $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
+             )
+             ON CONFLICT (id) DO UPDATE SET
+               status = EXCLUDED.status,
+               mark_price = EXCLUDED.mark_price,
+               size_usd = EXCLUDED.size_usd,
+               collateral_usd = EXCLUDED.collateral_usd,
+               stop_loss_price = EXCLUDED.stop_loss_price,
+               take_profit_price = EXCLUDED.take_profit_price,
+               accumulated_borrow_fee_usd = EXCLUDED.accumulated_borrow_fee_usd,
+               unrealized_pnl_usd = EXCLUDED.unrealized_pnl_usd,
+               realized_pnl_usd = EXCLUDED.realized_pnl_usd,
+               open_tx_signature = EXCLUDED.open_tx_signature,
+               close_tx_signature = EXCLUDED.close_tx_signature,
+               on_chain_verified = EXCLUDED.on_chain_verified,
+               lifecycle_state = EXCLUDED.lifecycle_state,
+               close_reason = EXCLUDED.close_reason,
+               closed_at = EXCLUDED.closed_at`,
+            [
+              pos.id,
+              pos.mode,
+              pos.idempotencyKey,
+              pos.decisionId,
+              pos.asset,
+              pos.side,
+              pos.status,
+              pos.entryPrice,
+              pos.markPrice,
+              Math.max(0.01, pos.sizeUsd),
+              Math.max(0.01, pos.collateralUsd),
+              Math.max(1, Math.min(5, pos.leverage)),
+              pos.liquidationPrice,
+              pos.stopLossPrice,
+              pos.takeProfitPrice,
+              pos.openFeeUsd,
+              pos.accumulatedBorrowFeeUsd,
+              pos.unrealizedPnlUsd,
+              pos.realizedPnlUsd,
+              pos.positionPda,
+              pos.openTxSignature,
+              pos.closeTxSignature,
+              pos.onChainVerified,
+              pos.lifecycleState,
+              pos.closeReason,
+              new Date(pos.openedAt),
+              pos.closedAt ? new Date(pos.closedAt) : null,
+            ]
+          );
+        } else {
+          await client.query(
+            `INSERT INTO positions (
+               id, idempotency_key, user_id, mode, asset, side, status,
+               entry_price, mark_price, size_usd, collateral_usd, leverage,
+               liquidation_price, stop_loss_price, take_profit_price,
+               realized_pnl_usd, opened_at, closed_at
+             )
+             VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+             ON CONFLICT (id) DO UPDATE SET
+               status = EXCLUDED.status,
+               mark_price = EXCLUDED.mark_price,
+               size_usd = EXCLUDED.size_usd,
+               collateral_usd = EXCLUDED.collateral_usd,
+               stop_loss_price = EXCLUDED.stop_loss_price,
+               take_profit_price = EXCLUDED.take_profit_price,
+               realized_pnl_usd = EXCLUDED.realized_pnl_usd,
+               closed_at = EXCLUDED.closed_at`,
+            [
+              pos.id,
+              pos.idempotencyKey,
+              pos.mode,
+              pos.asset,
+              pos.side,
+              pos.status,
+              pos.entryPrice,
+              pos.markPrice,
+              Math.max(0.01, pos.sizeUsd),
+              Math.max(0.01, pos.collateralUsd),
+              Math.max(1, Math.min(5, pos.leverage)),
+              pos.liquidationPrice,
+              pos.stopLossPrice,
+              pos.takeProfitPrice,
+              pos.realizedPnlUsd,
+              new Date(pos.openedAt),
+              pos.closedAt ? new Date(pos.closedAt) : null,
+            ]
+          );
+        }
+      }
+
+      const reqHasDelta = this.hasCol(cols, 'position_requests', 'size_usd_delta');
+      for (const req of recentRequests) {
+        if (reqHasDelta) {
+          if (!persistedPositionIds.has(req.positionId)) continue;
+          await client.query(
+            `INSERT INTO position_requests (
+               id, position_id, network, request_type, status, asset, side,
+               size_usd_delta, trigger_price_usd, position_request_pubkey, tx_signature,
+               idempotency_key, error, created_at, updated_at
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+             ON CONFLICT (id) DO UPDATE SET
+               status = EXCLUDED.status,
+               trigger_price_usd = EXCLUDED.trigger_price_usd,
+               position_request_pubkey = EXCLUDED.position_request_pubkey,
+               tx_signature = EXCLUDED.tx_signature,
+               error = EXCLUDED.error,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              req.id,
+              req.positionId,
+              req.network,
+              req.requestType,
+              req.status,
+              req.asset,
+              req.side,
+              req.sizeUsdDelta,
+              req.triggerPriceUsd,
+              req.positionRequestPubkey,
+              req.txSignature,
+              req.idempotencyKey,
+              req.error,
+              new Date(req.createdAt),
+              new Date(req.updatedAt),
+            ]
+          );
+        } else {
+          await client.query(
+            `INSERT INTO position_requests (
+               id, position_id, network, request_type, status, asset, side,
+               idempotency_key, tx_signature, created_at
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (id) DO UPDATE SET
+               status = EXCLUDED.status,
+               tx_signature = EXCLUDED.tx_signature`,
+            [
+              req.id,
+              req.positionId,
+              req.network,
+              req.requestType,
+              req.status,
+              req.asset,
+              req.side,
+              req.idempotencyKey,
+              req.txSignature,
+              new Date(req.createdAt),
+            ]
+          );
+        }
+      }
+
+      await client.query('COMMIT');
+      return { ok: true };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      logStructured('warn', 'postgres_execution_checkpoint_failed', {
+        message: err instanceof Error ? err.message : 'unknown',
+      });
+      return { ok: false, error: err instanceof Error ? err.message : 'Checkpoint write failed' };
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Loads the durable autonomous state machine checkpoint from PostgreSQL on worker startup.
+   */
+  async loadExecutionCheckpoint(network: NetworkMode): Promise<{
+    found: boolean;
+    updatedAt: number;
+    strategy?: {
+      status: AutopilotStatus;
+      directionMode: DirectionMode;
+      selectedAssets: PersistedState['config']['selectedAssets'];
+      useGeminiAnalysis: boolean;
+    };
+    capital?: CapitalState;
+    dailyTxCount?: number;
+    positions?: Position[];
+    positionRequests?: PositionRequestRecord[];
+    automationSession?: AutomationSessionState | null;
+    idempotencyKeys?: string[];
+    highestRestartCount?: number;
+    highestTickCount?: number;
+  }> {
+    if (!this.pool) return { found: false, updatedAt: 0 };
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT set_config('app.current_role', 'SYSTEM', true)`);
+
+      const cols = await this.getTableColumns(client);
+      const stratHasSelected = this.hasCol(cols, 'trading_strategies', 'selected_assets');
+      const posHasNetwork = this.hasCol(cols, 'positions', 'network');
+      const idempHasNetwork = this.hasCol(cols, 'idempotency_keys', 'network');
+      const hbHasNetwork = this.hasCol(cols, 'worker_heartbeats', 'network');
+
+      const [stratRes, acctRes, posRes, reqRes, sessRes, keysRes, hbRes] = await Promise.all([
+        stratHasSelected
+          ? client.query<Record<string, unknown>>(
+              `SELECT direction_mode, selected_assets, use_gemini_analysis, active_status, updated_at
+               FROM trading_strategies WHERE id = 'default' LIMIT 1`
+            )
+          : client.query<Record<string, unknown>>(
+              `SELECT direction_mode, active, config_json, updated_at
+               FROM trading_strategies WHERE id = $1 LIMIT 1`,
+              [`default-${network.toLowerCase()}`]
+            ),
+        client.query<Record<string, unknown>>(
+          `SELECT * FROM trading_accounts WHERE network = $1 LIMIT 1`,
+          [network]
+        ),
+        posHasNetwork
+          ? client.query<Record<string, unknown>>(
+              `SELECT * FROM positions WHERE network = $1 ORDER BY opened_at DESC LIMIT 100`,
+              [network]
+            )
+          : client.query<Record<string, unknown>>(
+              `SELECT * FROM positions WHERE mode = $1 ORDER BY opened_at DESC LIMIT 100`,
+              [network]
+            ),
+        client.query<Record<string, unknown>>(
+          `SELECT * FROM position_requests WHERE network = $1 ORDER BY created_at DESC LIMIT 100`,
+          [network]
+        ),
+        client.query<Record<string, unknown>>(
+          `SELECT * FROM automation_sessions WHERE network = $1 ORDER BY started_at DESC LIMIT 1`,
+          [network]
+        ),
+        idempHasNetwork
+          ? client.query<{ key: string }>(
+              `SELECT key FROM idempotency_keys WHERE network = $1 ORDER BY created_at DESC LIMIT 500`,
+              [network]
+            )
+          : client.query<{ key: string }>(
+              `SELECT key FROM idempotency_keys WHERE response_hash = $1 OR scope = 'AUTOPILOT_CHECKPOINT' ORDER BY created_at DESC LIMIT 500`,
+              [network]
+            ),
+        hbHasNetwork
+          ? client.query<{ max_restarts: string | null; max_ticks: string | null }>(
+              `SELECT COALESCE(MAX(restart_count), 0)::text AS max_restarts,
+                      COALESCE(MAX(tick_count), 0)::text AS max_ticks
+               FROM worker_heartbeats WHERE network = $1`,
+              [network]
+            )
+          : client.query<{ max_restarts: string | null; max_ticks: string | null }>(
+              `SELECT '0'::text AS max_restarts,
+                      COALESCE(MAX(tick_count), 0)::text AS max_ticks
+               FROM worker_heartbeats`
+            ),
+      ]);
+      await client.query('COMMIT');
+
+      const strat = stratRes.rows[0];
+      const acct = acctRes.rows[0];
+      if (!strat && !acct && posRes.rows.length === 0 && !sessRes.rows[0]) {
+        return { found: false, updatedAt: 0 };
+      }
+
+      const configJson =
+        !stratHasSelected && strat?.config_json && typeof strat.config_json === 'object'
+          ? (strat.config_json as Record<string, unknown>)
+          : {};
+      const capitalExtra =
+        configJson.capitalExtra && typeof configJson.capitalExtra === 'object'
+          ? (configJson.capitalExtra as Record<string, unknown>)
+          : {};
+      const positionExtras =
+        configJson.positionExtras && typeof configJson.positionExtras === 'object'
+          ? (configJson.positionExtras as Record<string, Record<string, unknown>>)
+          : {};
+      const requestExtras =
+        configJson.requestExtras && typeof configJson.requestExtras === 'object'
+          ? (configJson.requestExtras as Record<string, Record<string, unknown>>)
+          : {};
+
+      const updatedTs = Math.max(
+        strat?.updated_at ? new Date(String(strat.updated_at)).getTime() : 0,
+        acct?.updated_at ? new Date(String(acct.updated_at)).getTime() : 0,
+        sessRes.rows[0]?.updated_at ? new Date(String(sessRes.rows[0].updated_at)).getTime() : 0
+      );
+
+      const strategy = strat
+        ? stratHasSelected
+          ? {
+              status: String(strat.active_status) as AutopilotStatus,
+              directionMode: String(strat.direction_mode) as DirectionMode,
+              selectedAssets: Array.isArray(strat.selected_assets)
+                ? (strat.selected_assets as PersistedState['config']['selectedAssets'])
+                : (['SOL', 'BTC', 'ETH'] as PersistedState['config']['selectedAssets']),
+              useGeminiAnalysis: Boolean(strat.use_gemini_analysis),
+            }
+          : {
+              status: (configJson.activeStatus
+                ? String(configJson.activeStatus)
+                : strat.active
+                ? 'RUNNING'
+                : 'PAUSED') as AutopilotStatus,
+              directionMode: String(strat.direction_mode) as DirectionMode,
+              selectedAssets: Array.isArray(configJson.selectedAssets)
+                ? (configJson.selectedAssets as PersistedState['config']['selectedAssets'])
+                : (['SOL', 'BTC', 'ETH'] as PersistedState['config']['selectedAssets']),
+              useGeminiAnalysis:
+                configJson.useGeminiAnalysis !== undefined
+                  ? Boolean(configJson.useGeminiAnalysis)
+                  : true,
+            }
+        : undefined;
+
+      const todayKey = new Date().toISOString().slice(0, 10);
+      const capital: CapitalState | undefined = acct
+        ? {
+            initialCapitalUsd: Number(acct.initial_capital_usd),
+            availableCollateralUsd: Number(acct.available_collateral_usd),
+            lockedCollateralUsd: Number(acct.locked_collateral_usd),
+            realizedProfitTotalUsd: Number(acct.realized_profit_total_usd),
+            realizedProfitTodayUsd:
+              acct.realized_profit_today_usd !== undefined
+                ? Number(acct.realized_profit_today_usd)
+                : Number(capitalExtra.realizedProfitTodayUsd ?? 0),
+            realizedProfitDayKey: acct.realized_profit_day_key
+              ? new Date(String(acct.realized_profit_day_key)).toISOString().slice(0, 10)
+              : String(capitalExtra.realizedProfitDayKey ?? todayKey),
+            unrealizedPnlUsd:
+              acct.unrealized_pnl_usd !== undefined
+                ? Number(acct.unrealized_pnl_usd)
+                : Number(capitalExtra.unrealizedPnlUsd ?? 0),
+            totalFeesPaidUsd:
+              acct.total_fees_paid_usd !== undefined
+                ? Number(acct.total_fees_paid_usd)
+                : Number(capitalExtra.totalFeesPaidUsd ?? 0),
+            peakEquityUsd: Number(acct.peak_equity_usd),
+            currentDrawdownPct:
+              acct.current_drawdown_pct !== undefined
+                ? Number(acct.current_drawdown_pct)
+                : Number(capitalExtra.currentDrawdownPct ?? 0),
+            consecutiveLosses:
+              acct.consecutive_losses !== undefined
+                ? Number(acct.consecutive_losses)
+                : Number(capitalExtra.consecutiveLosses ?? 0),
+            cooldownUntil: acct.cooldown_until
+              ? new Date(String(acct.cooldown_until)).getTime()
+              : typeof capitalExtra.cooldownUntil === 'number'
+              ? capitalExtra.cooldownUntil
+              : null,
+            lastClosedAt:
+              typeof capitalExtra.lastClosedAt === 'number' ? capitalExtra.lastClosedAt : null,
+            dailyNotionalUsedUsd:
+              acct.daily_notional_used_usd !== undefined
+                ? Number(acct.daily_notional_used_usd)
+                : Number(capitalExtra.dailyNotionalUsedUsd ?? 0),
+            dailyNotionalDayKey: String(capitalExtra.dailyNotionalDayKey ?? todayKey),
+          }
+        : undefined;
+
+      const positions: Position[] = posRes.rows.map((r) => {
+        const id = String(r.id);
+        const ex = positionExtras[id] ?? {};
+        return {
+          id,
+          idempotencyKey: String(r.idempotency_key),
+          mode: String(r.network ?? r.mode) as NetworkMode,
+          asset: String(r.asset) as Position['asset'],
+          side: String(r.side) as Position['side'],
+          status: String(r.status) as Position['status'],
+          entryPrice: Number(r.entry_price),
+          markPrice: Number(r.mark_price),
+          sizeUsd: Number(r.size_usd),
+          collateralUsd: Number(r.collateral_usd),
+          leverage: Number(r.leverage),
+          liquidationPrice: Number(r.liquidation_price),
+          stopLossPrice: Number(r.stop_loss_price),
+          takeProfitPrice: Number(r.take_profit_price),
+          openFeeUsd: Number(r.open_fee_usd ?? ex.openFeeUsd ?? 0),
+          accumulatedBorrowFeeUsd: Number(
+            r.accumulated_borrow_fee_usd ?? ex.accumulatedBorrowFeeUsd ?? 0
+          ),
+          unrealizedPnlUsd: Number(r.unrealized_pnl_usd ?? ex.unrealizedPnlUsd ?? 0),
+          realizedPnlUsd: r.realized_pnl_usd === null ? null : Number(r.realized_pnl_usd),
+          openedAt: new Date(String(r.opened_at)).getTime(),
+          closedAt: r.closed_at ? new Date(String(r.closed_at)).getTime() : null,
+          closeReason: r.close_reason
+            ? String(r.close_reason)
+            : typeof ex.closeReason === 'string'
+            ? ex.closeReason
+            : null,
+          openTxSignature: r.open_tx_signature
+            ? String(r.open_tx_signature)
+            : typeof ex.openTxSignature === 'string'
+            ? ex.openTxSignature
+            : null,
+          closeTxSignature: r.close_tx_signature
+            ? String(r.close_tx_signature)
+            : typeof ex.closeTxSignature === 'string'
+            ? ex.closeTxSignature
+            : null,
+          onChainVerified: Boolean(r.on_chain_verified ?? ex.onChainVerified ?? false),
+          positionPda: String(r.position_pda ?? ex.positionPda ?? ''),
+          lifecycleState: String(
+            r.lifecycle_state ?? ex.lifecycleState ?? 'POSITION_MONITORING'
+          ) as LifecycleState,
+          decisionId: String(r.decision_id ?? ex.decisionId ?? 'recovered'),
+        };
+      });
+
+      const positionRequests: PositionRequestRecord[] = reqRes.rows.map((r) => {
+        const id = String(r.id);
+        const ex = requestExtras[id] ?? {};
+        return {
+          id,
+          positionId: String(r.position_id),
+          network: String(r.network) as NetworkMode,
+          requestType: String(r.request_type) as PositionRequestRecord['requestType'],
+          status: String(r.status) as PositionRequestRecord['status'],
+          asset: String(r.asset) as PositionRequestRecord['asset'],
+          side: String(r.side) as PositionRequestRecord['side'],
+          sizeUsdDelta: Number(r.size_usd_delta ?? ex.sizeUsdDelta ?? 0),
+          triggerPriceUsd:
+            r.trigger_price_usd !== undefined && r.trigger_price_usd !== null
+              ? Number(r.trigger_price_usd)
+              : typeof ex.triggerPriceUsd === 'number'
+              ? ex.triggerPriceUsd
+              : null,
+          positionRequestPubkey: r.position_request_pubkey
+            ? String(r.position_request_pubkey)
+            : typeof ex.positionRequestPubkey === 'string'
+            ? ex.positionRequestPubkey
+            : null,
+          txSignature: r.tx_signature ? String(r.tx_signature) : null,
+          idempotencyKey: String(r.idempotency_key),
+          error: r.error
+            ? String(r.error)
+            : typeof ex.error === 'string'
+            ? ex.error
+            : null,
+          createdAt: new Date(String(r.created_at)).getTime(),
+          updatedAt: r.updated_at
+            ? new Date(String(r.updated_at)).getTime()
+            : typeof ex.updatedAt === 'number'
+            ? ex.updatedAt
+            : new Date(String(r.created_at)).getTime(),
+        };
+      });
+
+      const sRow = sessRes.rows[0];
+      const sesExtra =
+        configJson.automationSession && typeof configJson.automationSession === 'object'
+          ? (configJson.automationSession as Record<string, unknown>)
+          : null;
+      const automationSession: AutomationSessionState | null = sRow
+        ? {
+            id: String(sRow.id),
+            userId: String(sRow.user_id),
+            username: String(sRow.username ?? sesExtra?.username ?? 'operator'),
+            network: String(sRow.network) as NetworkMode,
+            durationHours: Number(sRow.duration_hours) as AutomationSessionState['durationHours'],
+            startedAt: new Date(String(sRow.started_at)).getTime(),
+            expiresAt: new Date(String(sRow.expires_at)).getTime(),
+            status: String(sRow.status) as AutomationSessionState['status'],
+            directionMode: String(sRow.direction_mode) as DirectionMode,
+            expirationPolicy: String(
+              sRow.expiration_policy
+            ) as AutomationSessionState['expirationPolicy'],
+            maxNotionalUsd: Number(sRow.max_notional_usd ?? sesExtra?.maxNotionalUsd ?? 10_000),
+            maxLeverage: Number(sRow.max_leverage ?? sesExtra?.maxLeverage ?? 5),
+            sessionPnlUsd: Number(sRow.session_pnl_usd ?? sesExtra?.sessionPnlUsd ?? 0),
+            tradeCount: Number(sRow.trade_count ?? sesExtra?.tradeCount ?? 0),
+            openEntriesBlockedAt: sRow.open_entries_blocked_at
+              ? new Date(String(sRow.open_entries_blocked_at)).getTime()
+              : typeof sesExtra?.openEntriesBlockedAt === 'number'
+              ? sesExtra.openEntriesBlockedAt
+              : null,
+            stoppedAt: sRow.stopped_at
+              ? new Date(String(sRow.stopped_at)).getTime()
+              : typeof sesExtra?.stoppedAt === 'number'
+              ? sesExtra.stoppedAt
+              : null,
+          }
+        : sesExtra
+        ? (sesExtra as unknown as AutomationSessionState)
+        : null;
+
+      return {
+        found: true,
+        updatedAt: updatedTs,
+        strategy,
+        capital,
+        dailyTxCount: acct?.daily_tx_count !== undefined
+          ? Number(acct.daily_tx_count)
+          : Number(configJson.dailyTxCount ?? 0),
+        positions,
+        positionRequests,
+        automationSession,
+        idempotencyKeys: keysRes.rows.map((k) => k.key),
+        highestRestartCount: Math.max(
+          Number(hbRes.rows[0]?.max_restarts ?? 0),
+          Number(configJson.restartCount ?? 0)
+        ),
+        highestTickCount: Math.max(
+          Number(hbRes.rows[0]?.max_ticks ?? 0),
+          Number(configJson.tickCount ?? 0)
+        ),
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      logStructured('warn', 'postgres_load_checkpoint_failed', {
+        message: err instanceof Error ? err.message : 'unknown',
+      });
+      return { found: false, updatedAt: 0 };
+    } finally {
+      client.release();
     }
   }
 

@@ -553,11 +553,17 @@ export class DurableStore {
       parsed.worker.lastHeartbeatAt = Date.now();
       parsed.worker.processedIdempotencyKeysCount = parsed.idempotencyKeys.length;
 
-      // Mark any in-flight simulated/pending requests for operator reconciliation after restart
+      // Mark interrupted non-tx requests as FAILED, while preserving requests with an on-chain
+      // txSignature as SUBMITTED so startup reconciliation can verify confirmation on Solana RPC.
       for (const req of parsed.positionRequests) {
         if (req.status === 'PENDING' || req.status === 'SUBMITTED') {
-          req.status = 'FAILED';
-          req.error = 'Interrupted by process restart — requires explicit reconciliation.';
+          if (req.txSignature) {
+            req.status = 'SUBMITTED';
+            req.error = 'Interrupted by process restart — queued for on-chain RPC verification.';
+          } else {
+            req.status = 'FAILED';
+            req.error = 'Interrupted by process restart — requires explicit reconciliation.';
+          }
           req.updatedAt = Date.now();
         }
       }
@@ -754,6 +760,78 @@ export class DurableStore {
     });
     this.writeAtomic(this.state);
     return this.state;
+  }
+
+  hydrateFromCheckpoint(checkpoint: {
+    found: boolean;
+    updatedAt: number;
+    strategy?: {
+      status: PersistedState['config']['status'];
+      directionMode: PersistedState['config']['directionMode'];
+      selectedAssets: PersistedState['config']['selectedAssets'];
+      useGeminiAnalysis: boolean;
+    };
+    capital?: PersistedState['capital'];
+    dailyTxCount?: number;
+    positions?: PersistedState['positions'];
+    positionRequests?: PersistedState['positionRequests'];
+    automationSession?: PersistedState['automationSession'];
+    idempotencyKeys?: string[];
+    highestRestartCount?: number;
+    highestTickCount?: number;
+  }): boolean {
+    if (!checkpoint.found) return false;
+    // Hydrate if local WAL is fresh (no trades/ticks yet) or PostgreSQL checkpoint is newer
+    const localPristine =
+      this.state.worker.tickCount === 0 &&
+      this.state.positions.length === 0 &&
+      !this.state.automationSession;
+    if (!localPristine && checkpoint.updatedAt <= this.state.updatedAt) {
+      return false;
+    }
+    this.mutate((s) => {
+      if (checkpoint.strategy) {
+        s.config.status = checkpoint.strategy.status;
+        s.config.directionMode = checkpoint.strategy.directionMode;
+        if (checkpoint.strategy.selectedAssets.length > 0) {
+          s.config.selectedAssets = checkpoint.strategy.selectedAssets;
+        }
+        s.config.useGeminiAnalysis = checkpoint.strategy.useGeminiAnalysis;
+      }
+      if (checkpoint.capital) {
+        s.capital = checkpoint.capital;
+      }
+      if (typeof checkpoint.dailyTxCount === 'number') {
+        s.dailyTxCount = checkpoint.dailyTxCount;
+      }
+      if (checkpoint.positions && checkpoint.positions.length > 0) {
+        s.positions = checkpoint.positions;
+      }
+      if (checkpoint.positionRequests && checkpoint.positionRequests.length > 0) {
+        s.positionRequests = checkpoint.positionRequests;
+      }
+      if (checkpoint.automationSession !== undefined) {
+        s.automationSession = checkpoint.automationSession;
+      }
+      if (checkpoint.idempotencyKeys && checkpoint.idempotencyKeys.length > 0) {
+        const merged = new Set([...s.idempotencyKeys, ...checkpoint.idempotencyKeys]);
+        s.idempotencyKeys = Array.from(merged);
+        s.worker.processedIdempotencyKeysCount = s.idempotencyKeys.length;
+      }
+      if (typeof checkpoint.highestRestartCount === 'number') {
+        s.worker.restartCount = Math.max(s.worker.restartCount, checkpoint.highestRestartCount + 1);
+        s.worker.recoveredFromRestart = true;
+      }
+      if (typeof checkpoint.highestTickCount === 'number') {
+        s.worker.tickCount = Math.max(s.worker.tickCount, checkpoint.highestTickCount);
+      }
+    });
+    this.appendAudit({
+      category: 'SYSTEM',
+      severity: 'INFO',
+      message: `Hydrated autonomous state machine from PostgreSQL checkpoint (positions=${this.state.positions.filter((p) => p.status !== 'CLOSED').length}, status=${this.state.config.status}).`,
+    });
+    return true;
   }
 
   verifyChain() {

@@ -15,10 +15,11 @@ import {
   EXPECTED_PG_TABLES,
   isTransientIdleDisconnect,
   parseDatabaseUrlConfig,
+  PostgresRepository,
   validateDoubleEntryLines,
   verifyBackupSnapshotChecksum,
 } from '../server/db.ts';
-import { validateEnvironment } from '../server/env.ts';
+import { SOLANA_GENESIS_HASHES, validateEnvironment } from '../server/env.ts';
 import {
   verifyAppCheckToken,
   verifyFirebaseIdTokenWithCerts,
@@ -28,7 +29,7 @@ import {
   getGcpInfrastructureStatus,
   resolveWorkerRole,
 } from '../server/gcpKms.ts';
-import { JupiterPerpsAdapter } from '../server/jupiter.ts';
+import { derivePositionPda, JupiterPerpsAdapter } from '../server/jupiter.ts';
 import { LiveMarketFeed } from '../server/market.ts';
 import {
   computeNetPnlBreakdown,
@@ -1350,4 +1351,735 @@ describe('GODS PERPS AI V1.5.2 — Release Hardening, KMS Wallet Lifecycle & Env
     }
   });
 });
+
+describe('GODS PERPS AI V1.6 — Persistent Background Execution Worker, Restart Recovery & On-Chain Reconciliation', () => {
+  it('survives restarts, preserves pending tx signatures for RPC reconciliation, enforces offline expiration, and resumes state machine', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gods-worker-rec-'));
+    const stateFile = path.join(tmpDir, 'state.json');
+
+    const store1 = new DurableStore(stateFile, true);
+    const feed1 = new LiveMarketFeed();
+    (feed1 as unknown as { snapshots: Map<string, MarketSnapshot> }).snapshots.set(
+      'SOL',
+      makeFreshMarket(150)
+    );
+    const jup1 = new JupiterPerpsAdapter();
+    const worker1 = new AutopilotWorker(store1, feed1, jup1);
+
+    // Start a 4h automation session (STOP_NEW_ENTRIES_MANAGE_OPEN) and open a PAPER position
+    const sessRes = worker1.startAutomationSession(
+      { id: 'usr-worker-1', username: 'trader1' },
+      {
+        durationHours: 4,
+        directionMode: 'BOTH',
+        expirationPolicy: 'STOP_NEW_ENTRIES_MANAGE_OPEN',
+        maxNotionalUsd: 2_000,
+        maxLeverage: 2,
+      }
+    );
+    assert.equal(sessRes.ok, true);
+
+    const openRes = await worker1.openPaperPosition({
+      asset: 'SOL',
+      side: 'LONG',
+      requestedCollateralUsd: 300,
+      requestedLeverage: 2,
+      decision: {
+        id: 'dec-restart-1',
+        asset: 'SOL',
+        timestamp: Date.now(),
+        action: 'LONG',
+        confidence: 88,
+        engineSource: 'DETERMINISTIC_ONLY',
+        aiModel: null,
+        aiError: null,
+        entryPrice: 150,
+        entryConditions: 'Uptrend',
+        stopLossPrice: 145,
+        takeProfitPrice: 162,
+        recommendedLeverage: 2,
+        expectedFeeUsd: 0.36,
+        expectedFeeBps: 6,
+        estimatedLiquidationPrice: 78,
+        maxPermittedPositionUsd: 600,
+        reason: 'Unit test open before restart',
+        riskApproved: true,
+        riskRejectionReasons: [],
+        deterministicScore: 84,
+      },
+    });
+    assert.equal(openRes.ok, true);
+
+    // Add one interrupted non-tx request and one SUBMITTED request with txSignature
+    store1.mutate((s) => {
+      s.positionRequests = s.positionRequests ?? [];
+      s.positionRequests.unshift(
+        {
+          id: 'req-nosig-1',
+          positionId: openRes.position!.id,
+          network: 'PAPER',
+          requestType: 'TP',
+          status: 'PENDING',
+          asset: 'SOL',
+          side: 'LONG',
+          sizeUsdDelta: 600,
+          triggerPriceUsd: 162,
+          positionRequestPubkey: null,
+          txSignature: null,
+          idempotencyKey: 'nosig-1',
+          error: null,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+        {
+          id: 'req-withsig-1',
+          positionId: openRes.position!.id,
+          network: 'DEVNET',
+          requestType: 'OPEN',
+          status: 'SUBMITTED',
+          asset: 'SOL',
+          side: 'LONG',
+          sizeUsdDelta: 600,
+          triggerPriceUsd: 150,
+          positionRequestPubkey: null,
+          txSignature: '5SigRestartVerify111111111111111111111111111111111111111111',
+          idempotencyKey: 'withsig-1',
+          error: null,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        }
+      );
+      // Simulate session expiring while process was offline
+      if (s.automationSession) {
+        s.automationSession.expiresAt = Date.now() - 10_000;
+      }
+    });
+    worker1.stopLoop();
+
+    // Simulate process restart by loading DurableStore from disk
+    const store2 = new DurableStore(stateFile, true);
+    const reloadedState = store2.getState();
+    assert.equal(reloadedState.worker.recoveredFromRestart, true);
+    assert.equal(reloadedState.worker.restartCount, 1);
+
+    const noSigReq = reloadedState.positionRequests?.find((r) => r.id === 'req-nosig-1');
+    const withSigReq = reloadedState.positionRequests?.find((r) => r.id === 'req-withsig-1');
+    assert.equal(noSigReq?.status, 'FAILED');
+    assert.equal(withSigReq?.status, 'SUBMITTED');
+
+    const feed2 = new LiveMarketFeed();
+    const jup2 = new JupiterPerpsAdapter();
+    const worker2 = new AutopilotWorker(store2, feed2, jup2, undefined, undefined, undefined, {
+      workerRole: 'EXECUTION_WORKER',
+      headlessMode: true,
+    });
+
+    const recovery = await worker2.recoverAndResumeOnStartup();
+    assert.equal(recovery.expiration.expiredNow, true);
+    assert.equal(recovery.resumedState, 'POSITION_MONITORING');
+    assert.equal(store2.getState().automationSession?.status, 'EXPIRED');
+    // STOP_NEW_ENTRIES_MANAGE_OPEN keeps existing open position monitored rather than liquidating it
+    assert.equal(store2.getState().positions.filter((p) => p.status !== 'CLOSED').length, 1);
+    assert.equal(store2.getState().worker.lifecycleState, 'POSITION_MONITORING');
+    assert.equal(store2.getState().worker.headlessMode, true);
+    assert.equal(store2.getState().worker.workerRole, 'EXECUTION_WORKER');
+    assert.equal(store2.verifyChain().valid, true);
+    await worker2.stopLoopAndDrain(1000);
+  });
+
+  it('reconciles on-chain Jupiter PDAs, API positions, pending signatures, phantom locals, and size drift accurately', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gods-jup-recon-'));
+    const store = new DurableStore(path.join(tmpDir, 'state.json'), true);
+    const walletPubkey = new PublicKey(crypto.randomBytes(32)).toBase58();
+    const matchedPda = await derivePositionPda(walletPubkey, 'SOL', 'LONG');
+    const phantomPda = await derivePositionPda(walletPubkey, 'ETH', 'SHORT');
+    const orphanedPda = await derivePositionPda(walletPubkey, 'BTC', 'LONG');
+
+    const now = Date.now();
+    // Hydrate from PostgreSQL-style checkpoint onto fresh store
+    const hydrated = store.hydrateFromCheckpoint({
+      found: true,
+      updatedAt: now,
+      strategy: {
+        status: 'RUNNING',
+        directionMode: 'BOTH',
+        selectedAssets: ['SOL', 'BTC', 'ETH'],
+        useGeminiAnalysis: false,
+      },
+      capital: {
+        ...store.getState().capital,
+        availableCollateralUsd: 9_000,
+        lockedCollateralUsd: 1_000,
+      },
+      positions: [
+        {
+          id: 'pos-onchain-match',
+          idempotencyKey: 'k-match',
+          mode: 'DEVNET',
+          asset: 'SOL',
+          side: 'LONG',
+          status: 'OPEN',
+          entryPrice: 150,
+          markPrice: 152,
+          sizeUsd: 1000,
+          collateralUsd: 500,
+          leverage: 2,
+          liquidationPrice: 78,
+          stopLossPrice: 145,
+          takeProfitPrice: 165,
+          openFeeUsd: 0.6,
+          accumulatedBorrowFeeUsd: 0.1,
+          unrealizedPnlUsd: 12,
+          realizedPnlUsd: null,
+          openedAt: now - 60_000,
+          closedAt: null,
+          closeReason: null,
+          openTxSignature: '5ConfirmedSig111111111111111111111111111111111111111111111',
+          closeTxSignature: null,
+          onChainVerified: false,
+          positionPda: matchedPda,
+          lifecycleState: 'POSITION_MONITORING',
+          decisionId: 'dec-1',
+        },
+        {
+          id: 'pos-phantom-local',
+          idempotencyKey: 'k-phantom',
+          mode: 'DEVNET',
+          asset: 'ETH',
+          side: 'SHORT',
+          status: 'OPEN',
+          entryPrice: 3000,
+          markPrice: 2990,
+          sizeUsd: 1000,
+          collateralUsd: 500,
+          leverage: 2,
+          liquidationPrice: 4400,
+          stopLossPrice: 3100,
+          takeProfitPrice: 2800,
+          openFeeUsd: 0.6,
+          accumulatedBorrowFeeUsd: 0.1,
+          unrealizedPnlUsd: 2,
+          realizedPnlUsd: null,
+          openedAt: now - 60_000,
+          closedAt: null,
+          closeReason: null,
+          openTxSignature: null,
+          closeTxSignature: null,
+          onChainVerified: false,
+          positionPda: phantomPda,
+          lifecycleState: 'POSITION_MONITORING',
+          decisionId: 'dec-2',
+        },
+      ],
+      positionRequests: [
+        {
+          id: 'req-sig-check',
+          positionId: 'pos-onchain-match',
+          network: 'DEVNET',
+          requestType: 'OPEN',
+          status: 'SUBMITTED',
+          asset: 'SOL',
+          side: 'LONG',
+          sizeUsdDelta: 1000,
+          triggerPriceUsd: 150,
+          positionRequestPubkey: null,
+          txSignature: '5ConfirmedSig111111111111111111111111111111111111111111111',
+          idempotencyKey: 'k-match',
+          error: 'Interrupted by restart',
+          createdAt: now - 30_000,
+          updatedAt: now - 10_000,
+        },
+      ],
+      idempotencyKeys: ['k-match', 'k-phantom'],
+      highestRestartCount: 3,
+      highestTickCount: 42,
+    });
+    assert.equal(hydrated, true);
+    assert.equal(store.getState().worker.restartCount, 4);
+    assert.equal(store.getState().worker.tickCount, 42);
+
+    // Mock Solana RPC Connection on JupiterPerpsAdapter for DEVNET
+    const jup = new JupiterPerpsAdapter();
+    const programOwner = new PublicKey(JUPITER_PERPS_PROGRAM_ID);
+    (jup as unknown as { devnetConn: unknown }).devnetConn = {
+      getGenesisHash: async () => SOLANA_GENESIS_HASHES.DEVNET,
+      getMultipleAccountsInfo: async (pubkeys: PublicKey[]) =>
+        pubkeys.map((pk) => {
+          const b58 = pk.toBase58();
+          if (b58 === matchedPda || b58 === orphanedPda) {
+            return {
+              owner: programOwner,
+              lamports: 2_500_000,
+              data: Buffer.alloc(128),
+              executable: false,
+            };
+          }
+          return null;
+        }),
+      getSignatureStatuses: async (sigs: string[]) => ({
+        value: sigs.map(() => ({
+          slot: 123456,
+          confirmations: 0,
+          err: null,
+          confirmationStatus: 'finalized',
+        })),
+      }),
+    };
+
+    // Switch network bucket metadata to DEVNET so worker resolves DEVNET reconciliation
+    store.mutate((s) => {
+      s.activeNetwork = 'DEVNET';
+      s.config.requestedMode = 'DEVNET';
+    });
+
+    const worker = new AutopilotWorker(store, new LiveMarketFeed(), jup, undefined, undefined, undefined, {
+      workerRole: 'RECONCILIATION_WORKER',
+      headlessMode: true,
+      walletPubkeyResolver: () => walletPubkey,
+    });
+
+    const report = await worker.reconcileWithJupiterOnChain('MANUAL');
+    assert.equal(report.onChainVerified, true);
+    assert.equal(report.matchedCount, 1);
+    assert.deepEqual(report.phantomLocalPositionIds, ['pos-phantom-local']);
+    assert.ok(report.discrepancies.some((d) => d.kind === 'PHANTOM_LOCAL'));
+    assert.ok(report.discrepancies.some((d) => d.kind === 'ORPHANED_ONCHAIN' && d.positionPda === orphanedPda));
+    assert.equal(report.resolvedSignatures.length, 1);
+    assert.equal(report.resolvedSignatures[0].confirmationStatus, 'finalized');
+
+    const post = store.getState();
+    const matched = post.positions.find((p) => p.id === 'pos-onchain-match')!;
+    const phantom = post.positions.find((p) => p.id === 'pos-phantom-local')!;
+    const req = post.positionRequests!.find((r) => r.id === 'req-sig-check')!;
+    assert.equal(matched.onChainVerified, true);
+    assert.equal(phantom.status, 'CLOSED');
+    assert.equal(phantom.closeReason, 'ONCHAIN_CLOSED_RECONCILED');
+    assert.equal(req.status, 'CONFIRMED');
+    // Phantom local collateral ($500) safely returned to availableCollateralUsd
+    assert.equal(post.capital.lockedCollateralUsd, 500);
+    assert.equal(post.capital.availableCollateralUsd, 9_500);
+    assert.equal(post.worker.reconciliationStatus, 'DISCREPANCY');
+    assert.ok(
+      post.auditLog.some(
+        (e) => e.category === 'RISK_INTERVENTION' && e.message.includes('ORPHANED_ONCHAIN')
+      )
+    );
+  });
+
+  it('enforces PostgreSQL distributed leader lock non-duplication, checkpoint persistence, and headless shutdown drain', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gods-worker-lock-'));
+    const store = new DurableStore(path.join(tmpDir, 'state.json'), true);
+    const feed = new LiveMarketFeed();
+    (feed as unknown as { snapshots: Map<string, MarketSnapshot> }).snapshots.set(
+      'SOL',
+      makeFreshMarket(150)
+    );
+
+    let lockHeldByOther = true;
+    let releasedLocks = 0;
+    let heartbeatsWritten = 0;
+    let checkpointsWritten = 0;
+
+    const mockDb = {
+      isConfigured: () => true,
+      acquireDistributedLock: async () => ({
+        acquired: !lockHeldByOther,
+        mode: 'POSTGRES' as const,
+      }),
+      releaseDistributedLock: async () => {
+        releasedLocks += 1;
+      },
+      upsertWorkerHeartbeat: async () => {
+        heartbeatsWritten += 1;
+      },
+      persistExecutionCheckpoint: async () => {
+        checkpointsWritten += 1;
+        return { ok: true };
+      },
+      loadExecutionCheckpoint: async () => ({ found: false, updatedAt: 0 }),
+    } as unknown as PostgresRepository;
+
+    store.mutate((s) => {
+      s.config.status = 'RUNNING';
+      s.config.useGeminiAnalysis = false;
+    });
+
+    const worker = new AutopilotWorker(store, feed, new JupiterPerpsAdapter(), undefined, undefined, undefined, {
+      db: mockDb,
+      workerRole: 'EXECUTION_WORKER',
+      headlessMode: true,
+    });
+
+    // While lockHeldByOther=true, worker refuses to analyze/open autonomous trades
+    await worker.runTick({ analyzeAi: true });
+    assert.equal(worker.getTelemetrySnapshot().leaderLockHeld, false);
+    assert.equal(worker.getTelemetrySnapshot().leaderLockMode, 'POSTGRES');
+    assert.equal(store.getState().positions.length, 0);
+    assert.ok(heartbeatsWritten >= 1);
+    assert.ok(checkpointsWritten >= 1);
+
+    // Release other instance lock -> next tick acquires lease
+    lockHeldByOther = false;
+    await worker.runTick({ analyzeAi: false });
+    assert.equal(worker.getTelemetrySnapshot().leaderLockHeld, true);
+
+    const drain = await worker.stopLoopAndDrain(1000);
+    assert.equal(drain.drainedCleanly, true);
+    assert.equal(releasedLocks, 1);
+
+    // Verify standalone headless worker entrypoint has zero browser dependencies
+    const workerMainSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'server/workerMain.ts'),
+      'utf8'
+    );
+    assert.ok(!/\b(window|document|localStorage)\b/.test(workerMainSrc));
+    assert.ok(workerMainSrc.includes('stopLoopAndDrain'));
+  });
+
+  it('adapts worker heartbeats and execution checkpoints cleanly to Drizzle Cloud SQL schema without missing-column SQL errors', async () => {
+    const drizzleColumnRows = [
+      // worker_heartbeats (no "network" column)
+      ...['worker_id', 'worker_role', 'tick_count', 'lifecycle_state', 'last_heartbeat_at'].map(
+        (c) => ({ table_name: 'worker_heartbeats', column_name: c })
+      ),
+      // trading_strategies (no "selected_assets" column)
+      ...['id', 'name', 'version', 'direction_mode', 'active', 'config_json', 'updated_at'].map(
+        (c) => ({ table_name: 'trading_strategies', column_name: c })
+      ),
+      // trading_accounts (no "realized_profit_day_key" column)
+      ...[
+        'id',
+        'user_id',
+        'network',
+        'initial_capital_usd',
+        'available_collateral_usd',
+        'locked_collateral_usd',
+        'realized_profit_total_usd',
+        'peak_equity_usd',
+        'updated_at',
+      ].map((c) => ({ table_name: 'trading_accounts', column_name: c })),
+      // automation_sessions (no "username" column)
+      ...[
+        'id',
+        'user_id',
+        'network',
+        'duration_hours',
+        'direction_mode',
+        'expiration_policy',
+        'status',
+        'started_at',
+        'expires_at',
+      ].map((c) => ({ table_name: 'automation_sessions', column_name: c })),
+      // idempotency_keys (no "network" column)
+      ...['key', 'scope', 'response_hash', 'created_at'].map((c) => ({
+        table_name: 'idempotency_keys',
+        column_name: c,
+      })),
+      // positions (no "network" column)
+      ...[
+        'id',
+        'idempotency_key',
+        'user_id',
+        'mode',
+        'asset',
+        'side',
+        'status',
+        'entry_price',
+        'mark_price',
+        'size_usd',
+        'collateral_usd',
+        'leverage',
+        'liquidation_price',
+        'stop_loss_price',
+        'take_profit_price',
+        'realized_pnl_usd',
+        'opened_at',
+        'closed_at',
+      ].map((c) => ({ table_name: 'positions', column_name: c })),
+      // position_requests (no "size_usd_delta" column)
+      ...[
+        'id',
+        'position_id',
+        'network',
+        'request_type',
+        'status',
+        'asset',
+        'side',
+        'idempotency_key',
+        'tx_signature',
+        'created_at',
+      ].map((c) => ({ table_name: 'position_requests', column_name: c })),
+    ];
+
+    const executedSql: string[] = [];
+    let savedStrategyRow: Record<string, unknown> | null = null;
+    let savedAccountRow: Record<string, unknown> | null = null;
+    let savedPositionRow: Record<string, unknown> | null = null;
+    let savedRequestRow: Record<string, unknown> | null = null;
+    let savedSessionRow: Record<string, unknown> | null = null;
+    let savedHeartbeatRow: Record<string, unknown> | null = null;
+
+    const handleQuery = async (sql: string, params: unknown[] = []) => {
+      executedSql.push(sql);
+      if (/FROM\s+information_schema\.columns/i.test(sql)) {
+        return { rows: drizzleColumnRows };
+      }
+      if (/INSERT\s+INTO\s+worker_heartbeats/i.test(sql)) {
+        assert.ok(!/\bnetwork\b/i.test(sql), 'Drizzle worker_heartbeats INSERT must not reference network');
+        savedHeartbeatRow = {
+          worker_id: params[0],
+          worker_role: params[1],
+          tick_count: params[2],
+          lifecycle_state: params[3],
+          last_heartbeat_at: new Date().toISOString(),
+        };
+        return { rows: [] };
+      }
+      if (/FROM\s+worker_heartbeats/i.test(sql)) {
+        assert.ok(!/\bWHERE\s+network\b/i.test(sql));
+        if (/MAX\(tick_count\)/i.test(sql)) {
+          return {
+            rows: [{ max_restarts: '0', max_ticks: String(savedHeartbeatRow?.tick_count ?? 0) }],
+          };
+        }
+        return { rows: savedHeartbeatRow ? [savedHeartbeatRow] : [] };
+      }
+      if (/INSERT\s+INTO\s+trading_strategies/i.test(sql)) {
+        assert.ok(
+          !/\bselected_assets\b/i.test(sql),
+          'Drizzle trading_strategies INSERT must not reference selected_assets'
+        );
+        savedStrategyRow = {
+          id: params[0],
+          direction_mode: params[1],
+          active: params[2],
+          config_json: JSON.parse(String(params[3])),
+          updated_at: new Date().toISOString(),
+        };
+        return { rows: [] };
+      }
+      if (/FROM\s+trading_strategies/i.test(sql)) {
+        return { rows: savedStrategyRow ? [savedStrategyRow] : [] };
+      }
+      if (/INSERT\s+INTO\s+trading_accounts/i.test(sql)) {
+        assert.ok(/ON\s+CONFLICT\s*\(\s*id\s*\)/i.test(sql));
+        savedAccountRow = {
+          id: params[0],
+          network: params[1],
+          initial_capital_usd: params[2],
+          available_collateral_usd: params[3],
+          locked_collateral_usd: params[4],
+          realized_profit_total_usd: params[5],
+          peak_equity_usd: params[6],
+          updated_at: new Date().toISOString(),
+        };
+        return { rows: [] };
+      }
+      if (/FROM\s+trading_accounts/i.test(sql)) {
+        return { rows: savedAccountRow ? [savedAccountRow] : [] };
+      }
+      if (/SELECT\s+id\s+FROM\s+users/i.test(sql)) {
+        return { rows: [{ id: 'usr-drizzle-1' }] };
+      }
+      if (/INSERT\s+INTO\s+automation_sessions/i.test(sql)) {
+        assert.ok(!/\busername\b/i.test(sql));
+        savedSessionRow = {
+          id: params[0],
+          user_id: params[1],
+          network: params[2],
+          duration_hours: params[3],
+          direction_mode: params[4],
+          expiration_policy: params[5],
+          status: params[6],
+          started_at: new Date(params[7] as Date).toISOString(),
+          expires_at: new Date(params[8] as Date).toISOString(),
+        };
+        return { rows: [] };
+      }
+      if (/FROM\s+automation_sessions/i.test(sql)) {
+        return { rows: savedSessionRow ? [savedSessionRow] : [] };
+      }
+      if (/INSERT\s+INTO\s+positions/i.test(sql)) {
+        assert.ok(!/\bopen_fee_usd\b/i.test(sql));
+        savedPositionRow = {
+          id: params[0],
+          idempotency_key: params[1],
+          mode: params[2],
+          asset: params[3],
+          side: params[4],
+          status: params[5],
+          entry_price: params[6],
+          mark_price: params[7],
+          size_usd: params[8],
+          collateral_usd: params[9],
+          leverage: params[10],
+          liquidation_price: params[11],
+          stop_loss_price: params[12],
+          take_profit_price: params[13],
+          realized_pnl_usd: params[14],
+          opened_at: new Date(params[15] as Date).toISOString(),
+          closed_at: null,
+        };
+        return { rows: [] };
+      }
+      if (/FROM\s+positions/i.test(sql)) {
+        assert.ok(/\bWHERE\s+mode\s*=/i.test(sql));
+        return { rows: savedPositionRow ? [savedPositionRow] : [] };
+      }
+      if (/INSERT\s+INTO\s+position_requests/i.test(sql)) {
+        assert.ok(!/\bsize_usd_delta\b/i.test(sql));
+        savedRequestRow = {
+          id: params[0],
+          position_id: params[1],
+          network: params[2],
+          request_type: params[3],
+          status: params[4],
+          asset: params[5],
+          side: params[6],
+          idempotency_key: params[7],
+          tx_signature: params[8],
+          created_at: new Date(params[9] as Date).toISOString(),
+        };
+        return { rows: [] };
+      }
+      if (/FROM\s+position_requests/i.test(sql)) {
+        return { rows: savedRequestRow ? [savedRequestRow] : [] };
+      }
+      if (/FROM\s+idempotency_keys/i.test(sql)) {
+        return { rows: [{ key: 'idem-drizzle-1' }] };
+      }
+      return { rows: [] };
+    };
+
+    const repo = new PostgresRepository();
+    (repo as unknown as { configured: boolean; pool: unknown }).configured = true;
+    (repo as unknown as { configured: boolean; pool: unknown }).pool = {
+      query: handleQuery,
+      connect: async () => ({
+        query: handleQuery,
+        release: () => {},
+      }),
+    };
+
+    await repo.upsertWorkerHeartbeat({
+      workerId: 'wrk-drizzle-test',
+      workerRole: 'ALL',
+      network: 'PAPER',
+      lifecycleState: 'SCANNING_MARKETS',
+      tickCount: 19,
+      restartCount: 2,
+      rpcHealthy: true,
+      rpcLatencyMs: 35,
+      lastError: null,
+    });
+
+    const heartbeats = await repo.listWorkerHeartbeats(5);
+    assert.equal(heartbeats.length, 1);
+    assert.equal(heartbeats[0].workerId, 'wrk-drizzle-test');
+    assert.equal(heartbeats[0].workerRole, 'ALL');
+    assert.equal(heartbeats[0].tickCount, 19);
+
+    const store = new DurableStore('', false);
+    const now = Date.now();
+    store.mutate((s) => {
+      s.config.status = 'RUNNING';
+      s.config.selectedAssets = ['SOL', 'ETH'];
+      s.worker.tickCount = 19;
+      s.worker.restartCount = 2;
+      s.capital.availableCollateralUsd = 9_200;
+      s.capital.lockedCollateralUsd = 800;
+      s.capital.totalFeesPaidUsd = 1.25;
+      s.idempotencyKeys = ['idem-drizzle-1'];
+      s.automationSession = {
+        id: 'sess-drizzle-1',
+        userId: 'usr-drizzle-1',
+        username: 'drizzle_op',
+        network: 'PAPER',
+        durationHours: 4,
+        startedAt: now - 10_000,
+        expiresAt: now + 3_600_000,
+        status: 'ACTIVE',
+        directionMode: 'BOTH',
+        expirationPolicy: 'STOP_NEW_ENTRIES_MANAGE_OPEN',
+        maxNotionalUsd: 5000,
+        maxLeverage: 5,
+        sessionPnlUsd: 42.5,
+        tradeCount: 1,
+        openEntriesBlockedAt: null,
+        stoppedAt: null,
+      };
+      s.positions = [
+        {
+          id: 'pos-drizzle-1',
+          idempotencyKey: 'idem-drizzle-1',
+          mode: 'PAPER',
+          asset: 'SOL',
+          side: 'LONG',
+          status: 'OPEN',
+          entryPrice: 150,
+          markPrice: 153,
+          sizeUsd: 1600,
+          collateralUsd: 800,
+          leverage: 2,
+          liquidationPrice: 78,
+          stopLossPrice: 145,
+          takeProfitPrice: 165,
+          openFeeUsd: 0.96,
+          accumulatedBorrowFeeUsd: 0.12,
+          unrealizedPnlUsd: 32,
+          realizedPnlUsd: null,
+          openedAt: now - 5_000,
+          closedAt: null,
+          closeReason: null,
+          openTxSignature: 'tx-open-drizzle',
+          closeTxSignature: null,
+          onChainVerified: true,
+          positionPda: 'pda-drizzle-1',
+          lifecycleState: 'POSITION_MONITORING',
+          decisionId: 'dec-drizzle-1',
+        },
+      ];
+      s.positionRequests = [
+        {
+          id: 'req-drizzle-1',
+          positionId: 'pos-drizzle-1',
+          network: 'PAPER',
+          requestType: 'OPEN',
+          status: 'CONFIRMED',
+          asset: 'SOL',
+          side: 'LONG',
+          sizeUsdDelta: 1600,
+          triggerPriceUsd: 150,
+          positionRequestPubkey: 'req-pk-1',
+          txSignature: 'tx-open-drizzle',
+          idempotencyKey: 'idem-drizzle-1',
+          error: null,
+          createdAt: now - 5_000,
+          updatedAt: now - 4_000,
+        },
+      ];
+    });
+
+    const persistRes = await repo.persistExecutionCheckpoint(store.getState(), 'PAPER');
+    assert.equal(persistRes.ok, true);
+
+    const loaded = await repo.loadExecutionCheckpoint('PAPER');
+    assert.equal(loaded.found, true);
+    assert.equal(loaded.strategy?.status, 'RUNNING');
+    assert.deepEqual(loaded.strategy?.selectedAssets, ['SOL', 'ETH']);
+    assert.equal(loaded.capital?.totalFeesPaidUsd, 1.25);
+    assert.equal(loaded.positions?.length, 1);
+    assert.equal(loaded.positions?.[0].openFeeUsd, 0.96);
+    assert.equal(loaded.positions?.[0].positionPda, 'pda-drizzle-1');
+    assert.equal(loaded.positionRequests?.length, 1);
+    assert.equal(loaded.positionRequests?.[0].sizeUsdDelta, 1600);
+    assert.equal(loaded.automationSession?.username, 'drizzle_op');
+    assert.equal(loaded.automationSession?.sessionPnlUsd, 42.5);
+    assert.equal(loaded.highestRestartCount, 2);
+    assert.equal(loaded.highestTickCount, 19);
+    assert.ok(executedSql.length > 5);
+  });
+});
+
+
 

@@ -30,6 +30,8 @@ export interface AutomationSessionState {
 }
 
 export type LifecycleState =
+  | 'RECOVERING_STATE'
+  | 'RECONCILING_ONCHAIN'
   | 'MARKET_MONITORING'
   | 'SIGNAL_VALIDATION'
   | 'RISK_VALIDATION'
@@ -413,6 +415,14 @@ export interface WorkerHealth {
   consecutiveErrors?: number;
   backoffMs?: number;
   schedulerHealthy?: boolean;
+  workerRole?: string;
+  headlessMode?: boolean;
+  leaderLockHeld?: boolean;
+  leaderLockMode?: 'POSTGRES' | 'IN_MEMORY';
+  lastCheckpointAt?: number | null;
+  lastReconciledAt?: number | null;
+  reconciliationStatus?: 'IDLE' | 'MATCHED' | 'DISCREPANCY' | 'ERROR';
+  reconciliationSummary?: string | null;
 }
 
 export type AlertChannelType = 'DISCORD' | 'TELEGRAM';

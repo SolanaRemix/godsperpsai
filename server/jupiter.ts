@@ -23,6 +23,8 @@ import {
   MarketSnapshot,
   MAX_LEVERAGE,
   NetworkMode,
+  Position,
+  PositionRequestRecord,
   TradeSide,
 } from './types.ts';
 
@@ -222,6 +224,50 @@ export interface SerializedTxSimulationResult {
   error: string | null;
   logs: string[];
   unitsConsumed: number | null;
+}
+
+export interface OnChainPositionPdaCheck {
+  asset: AssetSymbol;
+  side: TradeSide;
+  pda: string;
+  exists: boolean;
+  ownerVerified: boolean;
+  ownerProgramId: string | null;
+  lamports: number;
+  dataBytes: number;
+}
+
+export interface PositionReconciliationDiscrepancy {
+  kind: 'ORPHANED_ONCHAIN' | 'PHANTOM_LOCAL' | 'SIZE_DRIFT' | 'COLLATERAL_DRIFT' | 'UNVERIFIED_OWNER';
+  asset: AssetSymbol | string;
+  side: TradeSide | 'long' | 'short';
+  positionId: string | null;
+  positionPda: string;
+  localSizeUsd: number | null;
+  onChainSizeUsd: number | null;
+  detail: string;
+}
+
+export interface JupiterReconciliationReport {
+  checkedAt: number;
+  network: NetworkMode;
+  walletPubkey: string | null;
+  onChainVerified: boolean;
+  apiVerified: boolean;
+  pdaPositionsFound: number;
+  apiPositionsFound: number;
+  matchedCount: number;
+  paperPositionsCount: number;
+  orphanedOnChain: JupiterApiPositionItem[];
+  phantomLocalPositionIds: string[];
+  discrepancies: PositionReconciliationDiscrepancy[];
+  checkedPdas: OnChainPositionPdaCheck[];
+  resolvedSignatures: Array<{
+    signature: string;
+    confirmationStatus: 'processed' | 'confirmed' | 'finalized' | 'not_found';
+    err: string | null;
+  }>;
+  error: string | null;
 }
 
 /**
@@ -459,7 +505,7 @@ export class JupiterPerpsAdapter {
   async readOnChainPositions(walletPubkeyStr: string, network: 'DEVNET' | 'MAINNET' = 'MAINNET'): Promise<{
     verified: boolean;
     positionsFound: number;
-    checkedPdas: Array<{ asset: AssetSymbol; side: TradeSide; pda: string; exists: boolean }>;
+    checkedPdas: OnChainPositionPdaCheck[];
     error: string | null;
   }> {
     if (!walletPubkeyStr) {
@@ -504,13 +550,22 @@ export class JupiterPerpsAdapter {
     try {
       const pubkeys = pairs.map((p) => new PublicKey(p.pda));
       const infos = await conn.getMultipleAccountsInfo(pubkeys, 'confirmed');
-      const checkedPdas = pairs.map((p, idx) => ({
-        ...p,
-        exists: Boolean(infos[idx]),
-      }));
+      const checkedPdas: OnChainPositionPdaCheck[] = pairs.map((p, idx) => {
+        const info = infos[idx];
+        const ownerProgramId = info?.owner ? String(info.owner.toBase58()) : null;
+        const ownerVerified = Boolean(info && ownerProgramId === JUPITER_PERPS_PROGRAM_ID && info.data.length >= 8);
+        return {
+          ...p,
+          exists: Boolean(info),
+          ownerVerified,
+          ownerProgramId,
+          lamports: info?.lamports !== undefined ? Number(info.lamports) : 0,
+          dataBytes: info?.data?.length ?? 0,
+        };
+      });
       return {
         verified: true,
-        positionsFound: checkedPdas.filter((c) => c.exists).length,
+        positionsFound: checkedPdas.filter((c) => c.exists && c.ownerVerified).length,
         checkedPdas,
         error: null,
       };
@@ -518,10 +573,286 @@ export class JupiterPerpsAdapter {
       return {
         verified: false,
         positionsFound: 0,
-        checkedPdas: pairs.map((p) => ({ ...p, exists: false })),
+        checkedPdas: pairs.map((p) => ({
+          ...p,
+          exists: false,
+          ownerVerified: false,
+          ownerProgramId: null,
+          lamports: 0,
+          dataBytes: 0,
+        })),
         error: err instanceof Error ? err.message : 'Failed reading position PDAs',
       };
     }
+  }
+
+  /**
+   * Verifies pending transaction signatures directly against Solana RPC (never assumes outcomes).
+   */
+  async verifyPendingSignatures(
+    signatures: string[],
+    network: 'DEVNET' | 'MAINNET'
+  ): Promise<
+    Array<{
+      signature: string;
+      confirmationStatus: 'processed' | 'confirmed' | 'finalized' | 'not_found';
+      err: string | null;
+    }>
+  > {
+    const clean = Array.from(new Set(signatures.map((s) => s.trim()).filter(Boolean)));
+    if (clean.length === 0) return [];
+    const { conn } = this.getConnectionForNetwork(network);
+    if (!conn) {
+      return clean.map((signature) => ({
+        signature,
+        confirmationStatus: 'not_found',
+        err: `${network} RPC connection unavailable`,
+      }));
+    }
+    const identity = await this.validateNetworkIdentity(network);
+    if (!identity.ok) {
+      return clean.map((signature) => ({
+        signature,
+        confirmationStatus: 'not_found',
+        err: identity.error ?? 'Network identity check failed',
+      }));
+    }
+    const out: Array<{
+      signature: string;
+      confirmationStatus: 'processed' | 'confirmed' | 'finalized' | 'not_found';
+      err: string | null;
+    }> = [];
+    for (let i = 0; i < clean.length; i += 100) {
+      const batch = clean.slice(i, i + 100);
+      try {
+        const res = await conn.getSignatureStatuses(batch, { searchTransactionHistory: true });
+        batch.forEach((sig, idx) => {
+          const st = res.value[idx];
+          if (!st) {
+            out.push({ signature: sig, confirmationStatus: 'not_found', err: null });
+          } else {
+            out.push({
+              signature: sig,
+              confirmationStatus: st.confirmationStatus ?? 'processed',
+              err: st.err ? JSON.stringify(st.err) : null,
+            });
+          }
+        });
+      } catch (err) {
+        for (const sig of batch) {
+          out.push({
+            signature: sig,
+            confirmationStatus: 'not_found',
+            err: err instanceof Error ? err.message : 'getSignatureStatuses failed',
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Reconciles local open positions & pending requests against live Solana RPC PDAs
+   * and Jupiter Perpetuals API (`GET /v1/positions`).
+   * - In PAPER mode: simulated paper positions remain isolated off-chain; if a signer pubkey
+   *   is configured, checks Mainnet read-only to flag unexpected live exposure without closing Paper trades.
+   * - In DEVNET/MAINNET: compares every open non-PAPER position against actual PDA & API state,
+   *   surfacing orphaned on-chain positions, phantom local positions, and size/collateral drift.
+   */
+  async reconcilePositionsAgainstJupiter(params: {
+    walletPubkey: string | null;
+    network: NetworkMode;
+    localPositions: Position[];
+    pendingRequests?: PositionRequestRecord[];
+  }): Promise<JupiterReconciliationReport> {
+    const checkedAt = Date.now();
+    const openLocal = params.localPositions.filter((p) => p.status !== 'CLOSED');
+    const paperPositions = openLocal.filter((p) => p.mode === 'PAPER');
+    const onChainLocal = openLocal.filter((p) => p.mode !== 'PAPER');
+
+    const targetCluster: 'DEVNET' | 'MAINNET' =
+      params.network === 'DEVNET' ? 'DEVNET' : 'MAINNET';
+
+    const pendingSigs = (params.pendingRequests ?? [])
+      .filter((r) => (r.status === 'PENDING' || r.status === 'SUBMITTED') && Boolean(r.txSignature))
+      .map((r) => r.txSignature as string);
+
+    const resolvedSignatures =
+      params.network !== 'PAPER' && pendingSigs.length > 0
+        ? await this.verifyPendingSignatures(pendingSigs, targetCluster)
+        : [];
+
+    if (!params.walletPubkey) {
+      return {
+        checkedAt,
+        network: params.network,
+        walletPubkey: null,
+        onChainVerified: false,
+        apiVerified: false,
+        pdaPositionsFound: 0,
+        apiPositionsFound: 0,
+        matchedCount: 0,
+        paperPositionsCount: paperPositions.length,
+        orphanedOnChain: [],
+        phantomLocalPositionIds: [],
+        discrepancies: [],
+        checkedPdas: [],
+        resolvedSignatures,
+        error:
+          params.network === 'PAPER'
+            ? null
+            : `No ${targetCluster} signer public key configured for on-chain reconciliation.`,
+      };
+    }
+
+    const [pdaResult, apiResult] = await Promise.all([
+      this.readOnChainPositions(params.walletPubkey, targetCluster),
+      targetCluster === 'MAINNET'
+        ? this.fetchApiPositions(params.walletPubkey, false)
+        : Promise.resolve({
+            ok: true,
+            count: 0,
+            positions: [] as JupiterApiPositionItem[],
+            error: null as string | null,
+          }),
+    ]);
+
+    const discrepancies: PositionReconciliationDiscrepancy[] = [];
+    const phantomLocalPositionIds: string[] = [];
+    const matchedOnChainPubkeys = new Set<string>();
+    let matchedCount = 0;
+
+    for (const pdaCheck of pdaResult.checkedPdas) {
+      if (pdaCheck.exists && !pdaCheck.ownerVerified) {
+        discrepancies.push({
+          kind: 'UNVERIFIED_OWNER',
+          asset: pdaCheck.asset,
+          side: pdaCheck.side,
+          positionId: null,
+          positionPda: pdaCheck.pda,
+          localSizeUsd: null,
+          onChainSizeUsd: null,
+          detail: `Account at derived PDA ${pdaCheck.pda} is owned by ${pdaCheck.ownerProgramId ?? 'unknown'}, not Jupiter Perps (${JUPITER_PERPS_PROGRAM_ID}).`,
+        });
+      }
+    }
+
+    const apiByPubkey = new Map<string, JupiterApiPositionItem>();
+    for (const item of apiResult.positions) {
+      if (item.positionPubkey) apiByPubkey.set(item.positionPubkey, item);
+    }
+    const pdaByKey = new Map<string, OnChainPositionPdaCheck>();
+    for (const c of pdaResult.checkedPdas) {
+      pdaByKey.set(c.pda, c);
+    }
+
+    for (const pos of onChainLocal) {
+      const pdaCheck = pdaByKey.get(pos.positionPda);
+      const apiPos = apiByPubkey.get(pos.positionPda);
+      const existsOnChain = Boolean(pdaCheck?.exists && pdaCheck.ownerVerified) || Boolean(apiPos);
+
+      if (!existsOnChain && (pdaResult.verified || apiResult.ok)) {
+        phantomLocalPositionIds.push(pos.id);
+        discrepancies.push({
+          kind: 'PHANTOM_LOCAL',
+          asset: pos.asset,
+          side: pos.side,
+          positionId: pos.id,
+          positionPda: pos.positionPda,
+          localSizeUsd: pos.sizeUsd,
+          onChainSizeUsd: 0,
+          detail: `Local ${pos.mode} position ${pos.id} (${pos.side} ${pos.asset}) has no active on-chain Jupiter PDA or API position.`,
+        });
+        continue;
+      }
+
+      if (apiPos) {
+        matchedOnChainPubkeys.add(apiPos.positionPubkey);
+        const remoteSize = Number(apiPos.sizeUsd);
+        const remoteCollat = Number(apiPos.collateralUsd);
+        if (Number.isFinite(remoteSize) && Math.abs(remoteSize - pos.sizeUsd) > Math.max(1, pos.sizeUsd * 0.01)) {
+          discrepancies.push({
+            kind: 'SIZE_DRIFT',
+            asset: pos.asset,
+            side: pos.side,
+            positionId: pos.id,
+            positionPda: pos.positionPda,
+            localSizeUsd: pos.sizeUsd,
+            onChainSizeUsd: remoteSize,
+            detail: `Size drift on ${pos.asset} ${pos.side}: local $${pos.sizeUsd.toFixed(2)} vs Jupiter $${remoteSize.toFixed(2)}.`,
+          });
+        }
+        if (
+          Number.isFinite(remoteCollat) &&
+          Math.abs(remoteCollat - pos.collateralUsd) > Math.max(1, pos.collateralUsd * 0.02)
+        ) {
+          discrepancies.push({
+            kind: 'COLLATERAL_DRIFT',
+            asset: pos.asset,
+            side: pos.side,
+            positionId: pos.id,
+            positionPda: pos.positionPda,
+            localSizeUsd: pos.collateralUsd,
+            onChainSizeUsd: remoteCollat,
+            detail: `Collateral drift on ${pos.asset} ${pos.side}: local $${pos.collateralUsd.toFixed(2)} vs Jupiter $${remoteCollat.toFixed(2)}.`,
+          });
+        }
+      }
+      if (existsOnChain) {
+        matchedCount += 1;
+        matchedOnChainPubkeys.add(pos.positionPda);
+      }
+    }
+
+    const orphanedOnChain: JupiterApiPositionItem[] = [];
+    for (const apiPos of apiResult.positions) {
+      if (!matchedOnChainPubkeys.has(apiPos.positionPubkey)) {
+        orphanedOnChain.push(apiPos);
+        discrepancies.push({
+          kind: 'ORPHANED_ONCHAIN',
+          asset: apiPos.asset,
+          side: apiPos.side,
+          positionId: null,
+          positionPda: apiPos.positionPubkey,
+          localSizeUsd: null,
+          onChainSizeUsd: Number(apiPos.sizeUsd) || null,
+          detail: `Live Jupiter position ${apiPos.positionPubkey} (${apiPos.side.toUpperCase()} ${apiPos.asset}, $${apiPos.sizeUsd}) exists on-chain but is untracked locally.`,
+        });
+      }
+    }
+    // Also detect raw PDAs owned by Jupiter program that aren't tracked locally or already listed via API
+    for (const c of pdaResult.checkedPdas) {
+      if (c.exists && c.ownerVerified && !matchedOnChainPubkeys.has(c.pda) && !apiByPubkey.has(c.pda)) {
+        discrepancies.push({
+          kind: 'ORPHANED_ONCHAIN',
+          asset: c.asset,
+          side: c.side,
+          positionId: null,
+          positionPda: c.pda,
+          localSizeUsd: null,
+          onChainSizeUsd: null,
+          detail: `On-chain Jupiter Position PDA ${c.pda} (${c.side} ${c.asset}, ${c.dataBytes} bytes) exists on ${targetCluster} without a matching local record.`,
+        });
+      }
+    }
+
+    return {
+      checkedAt,
+      network: params.network,
+      walletPubkey: params.walletPubkey,
+      onChainVerified: pdaResult.verified,
+      apiVerified: apiResult.ok,
+      pdaPositionsFound: pdaResult.positionsFound,
+      apiPositionsFound: apiResult.count,
+      matchedCount,
+      paperPositionsCount: paperPositions.length,
+      orphanedOnChain,
+      phantomLocalPositionIds,
+      discrepancies,
+      checkedPdas: pdaResult.checkedPdas,
+      resolvedSignatures,
+      error: pdaResult.error ?? apiResult.error ?? null,
+    };
   }
 
   /**

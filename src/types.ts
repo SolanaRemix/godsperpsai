@@ -342,6 +342,14 @@ export interface WorkerHealth {
   consecutiveErrors?: number;
   backoffMs?: number;
   schedulerHealthy?: boolean;
+  workerRole?: string;
+  headlessMode?: boolean;
+  leaderLockHeld?: boolean;
+  leaderLockMode?: 'POSTGRES' | 'IN_MEMORY';
+  lastCheckpointAt?: number | null;
+  lastReconciledAt?: number | null;
+  reconciliationStatus?: 'IDLE' | 'MATCHED' | 'DISCREPANCY' | 'ERROR';
+  reconciliationSummary?: string | null;
 }
 
 export interface SmartMoneySignalPublic {

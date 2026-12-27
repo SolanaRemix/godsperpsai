@@ -7,6 +7,7 @@
     "dev": "tsx server.ts",
     "build": "vite build",
     "start": "tsx server.ts",
+    "worker": "tsx server/workerMain.ts",
     "test": "tsx --test tests/engine.test.ts tests/devnet-verification.test.ts",
     "certify": "bun run lint && bun run test && tsx scripts/certify-network.ts",
     "preview": "vite preview",

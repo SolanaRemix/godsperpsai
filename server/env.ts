@@ -710,12 +710,16 @@ export function logStructured(
   event: string,
   meta?: Record<string, unknown>
 ): void {
+  const sanitizedMeta = meta ? { ...meta } : undefined;
+  if (sanitizedMeta && level === 'info' && (sanitizedMeta.error === null || sanitizedMeta.error === undefined)) {
+    delete sanitizedMeta.error;
+  }
   const line = JSON.stringify({
     ts: new Date().toISOString(),
     level,
     service: 'gods-perps-ai',
     event,
-    ...(meta ?? {}),
+    ...(sanitizedMeta ?? {}),
   });
   if (level === 'error') console.error(line);
   else if (level === 'warn') console.warn(line);

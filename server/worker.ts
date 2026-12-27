@@ -1,9 +1,13 @@
 import crypto from 'node:crypto';
 import { generateHybridDecision } from './aiEngine.ts';
+import type { PostgresRepository } from './db.ts';
+import { logStructured } from './env.ts';
+import { resolveWorkerRole } from './gcpKms.ts';
 import {
   derivePositionPda,
   JUPITER_OPEN_CLOSE_FEE_BPS,
   JupiterPerpsAdapter,
+  JupiterReconciliationReport,
 } from './jupiter.ts';
 import { LiveMarketFeed } from './market.ts';
 import {
@@ -25,6 +29,7 @@ import {
   MarketSnapshot,
   MAX_LEVERAGE,
   MAX_NOTIONAL_USD,
+  NetworkMode,
   Position,
   SessionExpirationPolicy,
   TradeSide,
@@ -69,17 +74,43 @@ export function computeAdaptiveIntervals(params: {
   return { monitorIntervalMs, signalIntervalMs, backoffMs };
 }
 
+export interface AutopilotWorkerOptions {
+  db?: PostgresRepository;
+  workerRole?: string;
+  headlessMode?: boolean;
+  reconcileIntervalMs?: number;
+  checkpointIntervalMs?: number;
+  heartbeatIntervalMs?: number;
+  walletPubkeyResolver?: (network: NetworkMode) => string | null;
+}
+
 export class AutopilotWorker {
   private store: DurableStore;
   private market: LiveMarketFeed;
   private jupiter: JupiterPerpsAdapter;
   private alerts?: AlertWebhookService;
   private smartMoney?: SmartMoneyProvider;
+  private db?: PostgresRepository;
+  private workerRole: string;
+  private headlessMode: boolean;
+  private reconcileIntervalMs: number;
+  private checkpointIntervalMs: number;
+  private heartbeatIntervalMs: number;
+  private walletPubkeyResolver?: (network: NetworkMode) => string | null;
   private signalTimer: NodeJS.Timeout | null = null;
   private monitorTimer: NodeJS.Timeout | null = null;
+  private reconcileTimer: NodeJS.Timeout | null = null;
+  private checkpointTimer: NodeJS.Timeout | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
   private running = false;
   private tickInFlight = false;
   private monitorInFlight = false;
+  private reconcileInFlight = false;
+  private checkpointInFlight = false;
+  private leaderLockKey: string | null = null;
+  private leaderLockHeld = true;
+  private leaderLockMode: 'POSTGRES' | 'IN_MEMORY' = 'IN_MEMORY';
+  private lastReconciliationReport: JupiterReconciliationReport | null = null;
   private unsubscribeTick: (() => void) | null = null;
   private subscribers = new Set<Subscriber>();
   private baseSignalMs?: number;
@@ -90,7 +121,8 @@ export class AutopilotWorker {
     jupiter: JupiterPerpsAdapter,
     intervalMs?: number,
     alerts?: AlertWebhookService,
-    smartMoney?: SmartMoneyProvider
+    smartMoney?: SmartMoneyProvider,
+    opts?: AutopilotWorkerOptions
   ) {
     this.store = store;
     this.market = market;
@@ -101,6 +133,15 @@ export class AutopilotWorker {
     this.baseSignalMs = intervalMs ?? envInterval;
     this.alerts = alerts;
     this.smartMoney = smartMoney;
+    this.db = opts?.db;
+    this.workerRole = opts?.workerRole ?? resolveWorkerRole();
+    this.headlessMode = Boolean(opts?.headlessMode);
+    this.reconcileIntervalMs = Math.max(10_000, opts?.reconcileIntervalMs ?? 60_000);
+    this.checkpointIntervalMs = Math.max(5_000, opts?.checkpointIntervalMs ?? 20_000);
+    this.heartbeatIntervalMs = Math.max(5_000, opts?.heartbeatIntervalMs ?? 15_000);
+    this.walletPubkeyResolver = opts?.walletPubkeyResolver;
+    this.leaderLockMode = this.db?.isConfigured() ? 'POSTGRES' : 'IN_MEMORY';
+    this.leaderLockHeld = !this.db?.isConfigured();
   }
 
   subscribe(fn: Subscriber): () => void {
@@ -166,6 +207,415 @@ export class AutopilotWorker {
     });
   }
 
+  private getWalletPubkeyForReconciliation(network: NetworkMode): string | null {
+    const resolved = this.walletPubkeyResolver?.(network)?.trim();
+    if (resolved) return resolved;
+    if (network === 'DEVNET') {
+      return (process.env.DEVNET_SIGNER_PUBKEY ?? '').trim() || null;
+    }
+    return (process.env.TRADING_SIGNER_PUBKEY ?? '').trim() || null;
+  }
+
+  private async acquireOrRenewLeaderLock(): Promise<boolean> {
+    if (!this.db?.isConfigured()) {
+      this.leaderLockHeld = true;
+      this.leaderLockMode = 'IN_MEMORY';
+      this.store.mutate((s) => {
+        s.worker.leaderLockHeld = true;
+        s.worker.leaderLockMode = 'IN_MEMORY';
+      });
+      return true;
+    }
+
+    const s = this.store.getState();
+    const activeNet = s.activeNetwork ?? s.config.requestedMode;
+    const key = `execution-worker:loop:${activeNet}`;
+    this.leaderLockKey = key;
+    const res = await this.db.acquireDistributedLock({
+      lockKey: key,
+      workerId: s.worker.workerId,
+      workerRole: this.workerRole,
+      ttlMs: Math.max(45_000, this.heartbeatIntervalMs * 3),
+    });
+    this.leaderLockHeld = res.acquired;
+    this.leaderLockMode = res.mode;
+    this.store.mutate((st) => {
+      st.worker.leaderLockHeld = res.acquired;
+      st.worker.leaderLockMode = res.mode;
+    });
+    return res.acquired;
+  }
+
+  async persistCheckpointAndHeartbeat(trigger: 'BOOT' | 'HEARTBEAT' | 'TICK' | 'SHUTDOWN' = 'HEARTBEAT'): Promise<void> {
+    if (this.checkpointInFlight && trigger !== 'SHUTDOWN') return;
+    this.checkpointInFlight = true;
+    try {
+      const s = this.store.getState();
+      const activeNet = s.activeNetwork ?? s.config.requestedMode;
+      const now = Date.now();
+      this.store.mutate((st) => {
+        st.worker.workerRole = this.workerRole;
+        st.worker.headlessMode = this.headlessMode;
+        st.worker.lastHeartbeatAt = now;
+        st.worker.leaderLockHeld = this.leaderLockHeld;
+        st.worker.leaderLockMode = this.leaderLockMode;
+        if (this.db?.isConfigured()) {
+          st.worker.lastCheckpointAt = now;
+        }
+      });
+
+      if (this.db?.isConfigured()) {
+        await Promise.all([
+          this.db.upsertWorkerHeartbeat({
+            workerId: s.worker.workerId,
+            workerRole: this.workerRole,
+            network: activeNet,
+            lifecycleState: s.worker.lifecycleState,
+            tickCount: s.worker.tickCount,
+            restartCount: s.worker.restartCount,
+            rpcHealthy: s.worker.rpcHealthy,
+            rpcLatencyMs: s.worker.rpcLatencyMs,
+            lastError: s.worker.lastError,
+          }),
+          this.db.persistExecutionCheckpoint(this.store.getState(), activeNet),
+        ]);
+      }
+
+      if (this.headlessMode || trigger === 'BOOT' || trigger === 'SHUTDOWN') {
+        const latest = this.store.getState();
+        logStructured('info', 'worker_telemetry_heartbeat', {
+          trigger,
+          workerId: latest.worker.workerId,
+          workerRole: this.workerRole,
+          headlessMode: this.headlessMode,
+          network: activeNet,
+          lifecycleState: latest.worker.lifecycleState,
+          tickCount: latest.worker.tickCount,
+          restartCount: latest.worker.restartCount,
+          configStatus: latest.config.status,
+          openPositions: latest.positions.filter((p) => p.status !== 'CLOSED').length,
+          equityUsd: computeEquityUsd(latest.capital),
+          unrealizedPnlUsd: latest.capital.unrealizedPnlUsd,
+          rpcHealthy: latest.worker.rpcHealthy,
+          reconciliationStatus: latest.worker.reconciliationStatus ?? 'IDLE',
+          leaderLockHeld: this.leaderLockHeld,
+          leaderLockMode: this.leaderLockMode,
+        });
+      }
+    } finally {
+      this.checkpointInFlight = false;
+    }
+  }
+
+  /**
+   * Reconciles local open positions and pending requests against live Solana RPC PDAs
+   * and Jupiter Perpetuals API (`GET /v1/positions`).
+   */
+  async reconcileWithJupiterOnChain(
+    trigger: 'STARTUP' | 'INTERVAL' | 'MANUAL' = 'INTERVAL'
+  ): Promise<JupiterReconciliationReport> {
+    if (this.reconcileInFlight && this.lastReconciliationReport) {
+      return this.lastReconciliationReport;
+    }
+    this.reconcileInFlight = true;
+    const prevState = this.store.getState().worker.lifecycleState;
+    try {
+      this.transitionLifecycle(
+        'RECONCILING_ONCHAIN',
+        trigger === 'STARTUP'
+          ? 'Reconciling open positions & pending requests against on-chain Jupiter state on startup'
+          : undefined
+      );
+
+      const snapshotState = this.store.getState();
+      const activeNet = snapshotState.activeNetwork ?? snapshotState.config.requestedMode;
+      const walletPubkey = this.getWalletPubkeyForReconciliation(activeNet);
+
+      const report = await this.jupiter.reconcilePositionsAgainstJupiter({
+        walletPubkey,
+        network: activeNet,
+        localPositions: snapshotState.positions,
+        pendingRequests: snapshotState.positionRequests ?? [],
+      });
+
+      const resolvedSigMap = new Map(report.resolvedSignatures.map((r) => [r.signature, r]));
+      const phantomIds = new Set(report.phantomLocalPositionIds);
+      const checkedPdaVerified = new Set(
+        report.checkedPdas.filter((c) => c.exists && c.ownerVerified).map((c) => c.pda)
+      );
+      const apiVerifiedPdas = new Set(
+        report.discrepancies
+          .filter((d) => d.kind !== 'ORPHANED_ONCHAIN' && d.kind !== 'PHANTOM_LOCAL')
+          .map((d) => d.positionPda)
+      );
+
+      let reconciliationStatus: 'MATCHED' | 'DISCREPANCY' | 'ERROR' = 'MATCHED';
+      if (report.error && activeNet !== 'PAPER' && !report.onChainVerified) {
+        reconciliationStatus = 'ERROR';
+      } else if (report.discrepancies.length > 0) {
+        reconciliationStatus = 'DISCREPANCY';
+      }
+
+      const reconciliationSummary = [
+        `net=${activeNet}`,
+        `matched=${report.matchedCount}`,
+        `paper=${report.paperPositionsCount}`,
+        `pda=${report.pdaPositionsFound}`,
+        `api=${report.apiPositionsFound}`,
+        `discrepancies=${report.discrepancies.length}`,
+      ].join(' · ');
+
+      const closedPhantoms: string[] = [];
+      this.store.mutate((s) => {
+        for (const req of s.positionRequests ?? []) {
+          if (req.txSignature && (req.status === 'PENDING' || req.status === 'SUBMITTED')) {
+            const resolved = resolvedSigMap.get(req.txSignature);
+            if (resolved) {
+              if (
+                (resolved.confirmationStatus === 'confirmed' ||
+                  resolved.confirmationStatus === 'finalized') &&
+                !resolved.err
+              ) {
+                req.status = 'CONFIRMED';
+                req.error = null;
+                req.updatedAt = Date.now();
+              } else if (resolved.err) {
+                req.status = 'FAILED';
+                req.error = `On-chain tx failed: ${resolved.err}`;
+                req.updatedAt = Date.now();
+              }
+            }
+          }
+        }
+
+        for (const pos of s.positions) {
+          if (pos.status === 'CLOSED' || pos.mode === 'PAPER') continue;
+          if (phantomIds.has(pos.id)) {
+            pos.status = 'CLOSED';
+            pos.closedAt = report.checkedAt;
+            pos.closeReason = 'ONCHAIN_CLOSED_RECONCILED';
+            pos.unrealizedPnlUsd = 0;
+            pos.onChainVerified = false;
+            pos.lifecycleState = 'VERIFIED_POSITION_CLOSURE';
+            s.capital.lockedCollateralUsd = Number(
+              Math.max(0, s.capital.lockedCollateralUsd - pos.collateralUsd).toFixed(2)
+            );
+            s.capital.availableCollateralUsd = Number(
+              (s.capital.availableCollateralUsd + pos.collateralUsd).toFixed(2)
+            );
+            closedPhantoms.push(pos.id);
+          } else if (checkedPdaVerified.has(pos.positionPda) || apiVerifiedPdas.has(pos.positionPda)) {
+            pos.onChainVerified = true;
+          }
+        }
+
+        s.worker.lastReconciledAt = report.checkedAt;
+        s.worker.reconciliationStatus = reconciliationStatus;
+        s.worker.reconciliationSummary = reconciliationSummary;
+        const hasOpen = s.positions.some((p) => p.status !== 'CLOSED');
+        s.worker.lifecycleState = hasOpen ? 'POSITION_MONITORING' : 'MARKET_MONITORING';
+      });
+
+      if (closedPhantoms.length > 0) {
+        this.store.appendAudit({
+          category: 'RISK_INTERVENTION',
+          severity: 'WARN',
+          message: `On-chain reconciliation closed ${closedPhantoms.length} phantom local non-PAPER position(s) absent from Jupiter PDA/API: ${closedPhantoms.join(', ')}.`,
+          data: { closedPhantoms, trigger },
+        });
+      }
+
+      for (const disc of report.discrepancies) {
+        if (disc.kind === 'PHANTOM_LOCAL') continue;
+        this.store.appendAudit({
+          category: 'RISK_INTERVENTION',
+          severity:
+            disc.kind === 'ORPHANED_ONCHAIN' || disc.kind === 'UNVERIFIED_OWNER'
+              ? 'CRITICAL'
+              : 'WARN',
+          asset:
+            disc.asset === 'SOL' || disc.asset === 'BTC' || disc.asset === 'ETH'
+              ? disc.asset
+              : undefined,
+          message: `Jupiter reconciliation discrepancy [${disc.kind}]: ${disc.detail}`,
+          data: { ...disc, trigger },
+        });
+      }
+
+      if (
+        this.alerts &&
+        report.discrepancies.some(
+          (d) =>
+            d.kind === 'ORPHANED_ONCHAIN' ||
+            d.kind === 'UNVERIFIED_OWNER' ||
+            d.kind === 'PHANTOM_LOCAL'
+        )
+      ) {
+        void this.alerts.dispatch({
+          eventKey: 'riskBreach',
+          severity: 'CRITICAL',
+          title: `Jupiter On-Chain Reconciliation Discrepancy (${activeNet})`,
+          body: report.discrepancies.map((d) => d.detail).slice(0, 3).join(' | '),
+          fields: [
+            { name: 'Network', value: activeNet },
+            { name: 'Trigger', value: trigger },
+            { name: 'Discrepancies', value: String(report.discrepancies.length) },
+          ],
+        });
+      }
+
+      const shouldEmitReconcileLog =
+        trigger !== 'INTERVAL' || reconciliationStatus !== 'MATCHED' || activeNet !== 'PAPER';
+      if (shouldEmitReconcileLog) {
+        logStructured(
+          reconciliationStatus === 'ERROR' || reconciliationStatus === 'DISCREPANCY' ? 'warn' : 'info',
+          'worker_jupiter_reconciled',
+          {
+            trigger,
+            network: activeNet,
+            status: reconciliationStatus,
+            matchedCount: report.matchedCount,
+            paperPositionsCount: report.paperPositionsCount,
+            pdaPositionsFound: report.pdaPositionsFound,
+            apiPositionsFound: report.apiPositionsFound,
+            discrepancies: report.discrepancies.length,
+            resolvedSignatures: report.resolvedSignatures.length,
+            ...(report.error ? { error: report.error } : {}),
+          }
+        );
+      }
+
+      this.lastReconciliationReport = report;
+      this.broadcast('reconcile');
+      return report;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Jupiter reconciliation failed';
+      this.store.mutate((s) => {
+        s.worker.reconciliationStatus = 'ERROR';
+        s.worker.reconciliationSummary = msg;
+        s.worker.lifecycleState = prevState === 'RECOVERING_STATE' ? 'MARKET_MONITORING' : prevState;
+      });
+      logStructured('error', 'worker_jupiter_reconcile_error', { trigger, error: msg });
+      throw err;
+    } finally {
+      this.reconcileInFlight = false;
+    }
+  }
+
+  /**
+   * Safely hydrates state (from PostgreSQL checkpoint when available), enforces offline
+   * session expiration rules, reconciles open positions against Jupiter on-chain state,
+   * and resumes the autonomous monitoring / execution state machine.
+   */
+  async recoverAndResumeOnStartup(): Promise<{
+    hydratedFromPostgres: boolean;
+    expiration: { expiredNow: boolean; cancelledRequests: number; closedPositions: number };
+    reconciliation: JupiterReconciliationReport;
+    resumedState: LifecycleState;
+  }> {
+    this.transitionLifecycle(
+      'RECOVERING_STATE',
+      `Recovering worker (${this.workerRole}${this.headlessMode ? ', headless' : ''}) state machine on startup`
+    );
+
+    const beforeState = this.store.getState();
+    const activeNet = beforeState.activeNetwork ?? beforeState.config.requestedMode;
+    logStructured('info', 'worker_recovery_started', {
+      workerId: beforeState.worker.workerId,
+      workerRole: this.workerRole,
+      headlessMode: this.headlessMode,
+      network: activeNet,
+      configStatus: beforeState.config.status,
+      openPositionsLocal: beforeState.positions.filter((p) => p.status !== 'CLOSED').length,
+    });
+
+    let hydratedFromPostgres = false;
+    if (this.db?.isConfigured()) {
+      const checkpoint = await this.db.loadExecutionCheckpoint(activeNet);
+      hydratedFromPostgres = this.store.hydrateFromCheckpoint(checkpoint);
+    }
+
+    const expiration = this.enforceSessionExpiration();
+    const reconciliation = await this.reconcileWithJupiterOnChain('STARTUP');
+
+    const postState = this.store.getState();
+    const openPositionsCount = postState.positions.filter((p) => p.status !== 'CLOSED').length;
+    const resumedState: LifecycleState =
+      openPositionsCount > 0 ? 'POSITION_MONITORING' : 'MARKET_MONITORING';
+
+    this.store.mutate((s) => {
+      s.worker.workerRole = this.workerRole;
+      s.worker.headlessMode = this.headlessMode;
+      if (s.config.killSwitchActive || s.config.signerRevoked) {
+        s.config.status = 'STOPPED';
+      }
+      s.worker.lifecycleState = resumedState;
+      s.worker.lastHeartbeatAt = Date.now();
+    });
+
+    const finalState = this.store.getState();
+    const sessionActive =
+      Boolean(finalState.automationSession) &&
+      finalState.automationSession?.status === 'ACTIVE' &&
+      Date.now() < (finalState.automationSession?.expiresAt ?? 0);
+
+    const resumeDetail =
+      finalState.config.status === 'RUNNING' && sessionActive
+        ? `Resumed autonomous RUNNING execution + monitoring (${openPositionsCount} open position(s), session=${finalState.automationSession?.id}).`
+        : openPositionsCount > 0
+        ? `Resumed protective SL/TP/trailing monitoring for ${openPositionsCount} surviving open position(s) (autopilot=${finalState.config.status}).`
+        : `Resumed idle market monitoring after recovery (autopilot=${finalState.config.status}).`;
+
+    this.store.appendAudit({
+      category: 'STATE_TRANSITION',
+      severity: 'INFO',
+      message: `[${resumedState}] ${resumeDetail}`,
+      data: {
+        hydratedFromPostgres,
+        expiration,
+        openPositionsCount,
+        reconciliationStatus: finalState.worker.reconciliationStatus,
+      },
+    });
+
+    logStructured('info', 'worker_state_machine_resumed', {
+      workerId: finalState.worker.workerId,
+      workerRole: this.workerRole,
+      headlessMode: this.headlessMode,
+      network: activeNet,
+      hydratedFromPostgres,
+      resumedState,
+      configStatus: finalState.config.status,
+      sessionActive,
+      openPositionsCount,
+      expiredNow: expiration.expiredNow,
+      reconciliationStatus: finalState.worker.reconciliationStatus,
+    });
+
+    await this.persistCheckpointAndHeartbeat('BOOT');
+    this.broadcast('state');
+    return { hydratedFromPostgres, expiration, reconciliation, resumedState };
+  }
+
+  getTelemetrySnapshot() {
+    const s = this.store.getState();
+    return {
+      worker: s.worker,
+      workerRole: this.workerRole,
+      headlessMode: this.headlessMode,
+      running: this.running,
+      leaderLockHeld: this.leaderLockHeld,
+      leaderLockMode: this.leaderLockMode,
+      activeNetwork: s.activeNetwork ?? s.config.requestedMode,
+      configStatus: s.config.status,
+      openPositionsCount: s.positions.filter((p) => p.status !== 'CLOSED').length,
+      equityUsd: computeEquityUsd(s.capital),
+      streamHealth: this.market.getStreamHealth(),
+      lastReconciliationReport: this.lastReconciliationReport,
+      timestamp: Date.now(),
+    };
+  }
+
   private scheduleNextMonitor() {
     if (!this.running) return;
     if (this.monitorTimer) clearTimeout(this.monitorTimer);
@@ -206,9 +656,39 @@ export class AutopilotWorker {
     }, intervals.signalIntervalMs);
   }
 
+  private scheduleNextReconcile() {
+    if (!this.running) return;
+    if (this.reconcileTimer) clearTimeout(this.reconcileTimer);
+    this.reconcileTimer = setTimeout(() => {
+      void this.reconcileWithJupiterOnChain('INTERVAL')
+        .catch(() => {})
+        .finally(() => {
+          this.scheduleNextReconcile();
+        });
+    }, this.reconcileIntervalMs);
+  }
+
+  private scheduleNextCheckpointAndHeartbeat() {
+    if (!this.running) return;
+    if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
+    this.heartbeatTimer = setTimeout(() => {
+      void this.acquireOrRenewLeaderLock()
+        .then(() => this.persistCheckpointAndHeartbeat('HEARTBEAT'))
+        .catch(() => {})
+        .finally(() => {
+          this.scheduleNextCheckpointAndHeartbeat();
+        });
+    }, Math.min(this.heartbeatIntervalMs, this.checkpointIntervalMs));
+  }
+
   startLoop() {
     if (this.running) return;
     this.running = true;
+
+    this.store.mutate((s) => {
+      s.worker.workerRole = this.workerRole;
+      s.worker.headlessMode = this.headlessMode;
+    });
 
     // Event-driven WebSocket tick listener: triggers immediate position protection checks on risk-relevant price moves
     this.unsubscribeTick = this.market.onPriceTick((evt) => {
@@ -232,11 +712,40 @@ export class AutopilotWorker {
       }
     });
 
-    // Initial immediate tick in background without blocking HTTP boot
-    void this.runTick({ analyzeAi: false }).finally(() => {
-      this.scheduleNextMonitor();
-      this.scheduleNextSignal();
-    });
+    // Startup recovery + Jupiter reconciliation + leader lock acquisition before autonomous signal loops
+    void this.acquireOrRenewLeaderLock()
+      .then(async (lockAcquired) => {
+        if (!lockAcquired) {
+          logStructured('warn', 'worker_leader_lock_standby', {
+            workerId: this.store.getState().worker.workerId,
+            workerRole: this.workerRole,
+            lockKey: this.leaderLockKey,
+            message: 'Another execution worker holds the PostgreSQL leader lease; standing by on heartbeat renewal.',
+          });
+          this.scheduleNextCheckpointAndHeartbeat();
+          return;
+        }
+        await this.recoverAndResumeOnStartup().catch((err) => {
+          logStructured('warn', 'worker_startup_recovery_error', {
+            error: err instanceof Error ? err.message : 'unknown',
+          });
+        });
+        await this.runTick({ analyzeAi: false });
+        this.scheduleNextMonitor();
+        this.scheduleNextSignal();
+        this.scheduleNextReconcile();
+        this.scheduleNextCheckpointAndHeartbeat();
+      })
+      .catch((err) => {
+        logStructured('error', 'worker_boot_loop_error', {
+          error: err instanceof Error ? err.message : 'unknown',
+        });
+        if (this.running) {
+          this.scheduleNextMonitor();
+          this.scheduleNextSignal();
+          this.scheduleNextCheckpointAndHeartbeat();
+        }
+      });
   }
 
   stopLoop() {
@@ -249,10 +758,50 @@ export class AutopilotWorker {
       clearTimeout(this.monitorTimer);
       this.monitorTimer = null;
     }
+    if (this.reconcileTimer) {
+      clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
+    if (this.checkpointTimer) {
+      clearTimeout(this.checkpointTimer);
+      this.checkpointTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      clearTimeout(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     if (this.unsubscribeTick) {
       this.unsubscribeTick();
       this.unsubscribeTick = null;
     }
+  }
+
+  async stopLoopAndDrain(timeoutMs = 7_000): Promise<{ drainedCleanly: boolean; inFlightTimedOut: boolean }> {
+    this.stopLoop();
+    const deadline = Date.now() + Math.max(500, timeoutMs);
+    while (
+      (this.tickInFlight || this.monitorInFlight || this.reconcileInFlight) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 75));
+    }
+    const inFlightTimedOut =
+      this.tickInFlight || this.monitorInFlight || this.reconcileInFlight;
+
+    await this.persistCheckpointAndHeartbeat('SHUTDOWN').catch(() => {});
+    if (this.db?.isConfigured() && this.leaderLockKey && this.leaderLockHeld) {
+      await this.db
+        .releaseDistributedLock(this.leaderLockKey, this.store.getState().worker.workerId)
+        .catch(() => {});
+      this.leaderLockHeld = false;
+    }
+    logStructured('info', 'worker_graceful_drain_complete', {
+      workerId: this.store.getState().worker.workerId,
+      workerRole: this.workerRole,
+      drainedCleanly: !inFlightTimedOut,
+      inFlightTimedOut,
+    });
+    return { drainedCleanly: !inFlightTimedOut, inFlightTimedOut };
   }
 
   /**
@@ -1527,8 +2076,13 @@ export class AutopilotWorker {
         !autoSession ||
         (autoSession.status === 'ACTIVE' && Date.now() < autoSession.expiresAt);
 
+      if (this.db?.isConfigured() && !this.leaderLockHeld) {
+        await this.acquireOrRenewLeaderLock();
+      }
+
       if (
         opts.analyzeAi &&
+        this.leaderLockHeld &&
         activeNet === 'PAPER' &&
         currentState.config.status === 'RUNNING' &&
         !currentState.config.killSwitchActive &&
@@ -1587,15 +2141,44 @@ export class AutopilotWorker {
         });
       }
 
+      if (this.headlessMode) {
+        const snapState = this.store.getState();
+        logStructured('info', 'worker_telemetry_tick', {
+          workerId: snapState.worker.workerId,
+          workerRole: this.workerRole,
+          network: activeNet,
+          tickCount: snapState.worker.tickCount,
+          lifecycleState: snapState.worker.lifecycleState,
+          configStatus: snapState.config.status,
+          openPositions: snapState.positions.filter((p) => p.status !== 'CLOSED').length,
+          equityUsd: computeEquityUsd(snapState.capital),
+          unrealizedPnlUsd: snapState.capital.unrealizedPnlUsd,
+          marketTransport: stream.transport,
+          wsConnected: stream.wsConnected,
+          leaderLockHeld: this.leaderLockHeld,
+          reconciliationStatus: snapState.worker.reconciliationStatus ?? 'IDLE',
+        });
+      }
+
+      if (this.db?.isConfigured()) {
+        await this.persistCheckpointAndHeartbeat('TICK').catch(() => {});
+      }
+
       this.broadcast('tick');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Worker tick failure';
       this.store.mutate((s) => {
         const nextErrs = (s.worker.consecutiveErrors ?? 0) + 1;
         s.worker.consecutiveErrors = nextErrs;
         s.worker.backoffMs = Math.min(60_000, 2_000 * Math.pow(2, nextErrs - 1));
         s.worker.schedulerHealthy = nextErrs < 4;
-        s.worker.lastError = err instanceof Error ? err.message : 'Worker tick failure';
+        s.worker.lastError = msg;
         s.worker.lastHeartbeatAt = Date.now();
+      });
+      logStructured('error', 'worker_tick_error', {
+        workerRole: this.workerRole,
+        headlessMode: this.headlessMode,
+        error: msg,
       });
     } finally {
       this.tickInFlight = false;

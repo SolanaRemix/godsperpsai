@@ -174,6 +174,8 @@ async function bootstrap() {
   const auth = new AuthService(store);
   const networkCtrl = new NetworkController(store);
   if (db.isConfigured()) {
+    const checkpoint = await db.loadExecutionCheckpoint(networkCtrl.getActiveNetwork());
+    store.hydrateFromCheckpoint(checkpoint);
     store.setAuditListener((event) => {
       void db.appendAuditMirror(event, networkCtrl.getActiveNetwork());
     });
@@ -195,13 +197,20 @@ async function bootstrap() {
       return 1;
     },
   });
-  const worker = new AutopilotWorker(store, market, jupiter, undefined, alerts, smartMoney);
+  const worker = new AutopilotWorker(store, market, jupiter, undefined, alerts, smartMoney, {
+    db,
+    workerRole,
+    headlessMode: false,
+    walletPubkeyResolver: (net) => networkCtrl.getWalletPubkeyForNetwork(net) || null,
+  });
   if (workerRole === 'ALL' || workerRole === 'MARKET_WORKER') {
     market.startStream();
     smartMoney.startLoop();
   }
   if (workerRole === 'ALL' || workerRole === 'EXECUTION_WORKER') {
     worker.startLoop();
+  } else if (workerRole === 'RECONCILIATION_WORKER') {
+    void worker.recoverAndResumeOnStartup().catch(() => {});
   }
 
   // Auto-detect Cloud Run Managed Service Identity metadata (non-blocking)
@@ -584,19 +593,30 @@ async function bootstrap() {
       if (task === 'execution-tick') {
         worker.enforceSessionExpiration();
         await worker.runTick({ analyzeAi: true });
+        await worker.persistCheckpointAndHeartbeat('TICK');
         res.json({ ok: true, task, lockMode: lock.mode, timestamp: Date.now() });
         return;
       }
       if (task === 'reconcile-tick') {
         const s = store.getState();
-        const recon = await db.runFinancialReconciliation({
-          userId: req.authUser?.id ?? 'system',
-          network: networkCtrl.getActiveNetwork(),
-          expectedWalletBalanceUsd: Number(
-            (s.capital.availableCollateralUsd + s.capital.lockedCollateralUsd).toFixed(2)
-          ),
+        const [jupiterReport, recon] = await Promise.all([
+          worker.reconcileWithJupiterOnChain('MANUAL'),
+          db.runFinancialReconciliation({
+            userId: req.authUser?.id ?? 'system',
+            network: networkCtrl.getActiveNetwork(),
+            expectedWalletBalanceUsd: Number(
+              (s.capital.availableCollateralUsd + s.capital.lockedCollateralUsd).toFixed(2)
+            ),
+          }),
+        ]);
+        await worker.persistCheckpointAndHeartbeat('HEARTBEAT');
+        res.json({
+          ok: true,
+          task,
+          lockMode: lock.mode,
+          reconciliation: recon,
+          jupiterReconciliation: jupiterReport,
         });
-        res.json({ ok: true, task, lockMode: lock.mode, reconciliation: recon });
         return;
       }
       res.status(404).json({ error: `Unknown worker task "${task}".` });
@@ -674,6 +694,14 @@ async function bootstrap() {
       postgresPartialConfig: liveEnv.postgresPartialConfig,
       items: liveEnv.items,
       warnings: liveEnv.warnings,
+    });
+  });
+
+  app.get('/api/worker/telemetry', async (_req, res) => {
+    const heartbeats = await db.listWorkerHeartbeats(10);
+    res.json({
+      ...worker.getTelemetrySnapshot(),
+      recentHeartbeats: heartbeats,
     });
   });
 
@@ -1987,7 +2015,7 @@ async function bootstrap() {
     if (shuttingDown) return;
     shuttingDown = true;
     logStructured('info', 'graceful_shutdown_started', { signal, workerRole });
-    worker.stopLoop();
+    await worker.stopLoopAndDrain(7_000);
     market.stopStream();
     smartMoney.stopLoop();
     await db.close();
