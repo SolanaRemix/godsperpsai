@@ -13,10 +13,13 @@ import {
   AutopilotConfig,
   BacktestAIReview,
   BacktestAssetSummary,
+  BacktestComparisonResult,
   BacktestEquityPoint,
   BacktestRunResult,
+  BacktestStrategyMode,
   BacktestTimeframe,
   BacktestTrade,
+  BacktestVolatilityBucket,
   Candle,
   CapitalState,
   MarketSnapshot,
@@ -160,6 +163,46 @@ async function fetchHistoricalBinance(
   };
 }
 
+export interface FundingRatePoint {
+  timestamp: number;
+  /** Funding rate expressed in basis points per 8-hour settlement (e.g. 1.0 = 0.01% / 8h) */
+  fundingBps8h: number;
+}
+
+export async function fetchHistoricalFundingRates(
+  asset: AssetSymbol,
+  startTimeMs?: number,
+  endTimeMs?: number
+): Promise<{ rates: FundingRatePoint[]; source: 'LIVE_BINANCE_FUNDING' | 'MODELED_FROM_VOLATILITY' }> {
+  const symbol = BINANCE_SYMBOLS[asset];
+  const qs = new URLSearchParams({ symbol, limit: '500' });
+  if (startTimeMs && Number.isFinite(startTimeMs)) qs.set('startTime', String(Math.floor(startTimeMs)));
+  if (endTimeMs && Number.isFinite(endTimeMs)) qs.set('endTime', String(Math.floor(endTimeMs)));
+  try {
+    const url = `https://fapi.binance.com/fapi/v1/fundingRate?${qs.toString()}`;
+    const rows = (await fetchJsonWithTimeout(url, 6000)) as Array<{
+      fundingTime?: number;
+      fundingRate?: string | number;
+    }>;
+    if (!Array.isArray(rows) || rows.length < 3) {
+      return { rates: [], source: 'MODELED_FROM_VOLATILITY' };
+    }
+    const rates = rows
+      .map((r) => ({
+        timestamp: Number(r.fundingTime),
+        fundingBps8h: Number((Number(r.fundingRate) * 10_000).toFixed(4)),
+      }))
+      .filter((r) => Number.isFinite(r.timestamp) && Number.isFinite(r.fundingBps8h))
+      .sort((a, b) => a.timestamp - b.timestamp);
+    if (rates.length < 3) {
+      return { rates: [], source: 'MODELED_FROM_VOLATILITY' };
+    }
+    return { rates, source: 'LIVE_BINANCE_FUNDING' };
+  } catch {
+    return { rates: [], source: 'MODELED_FROM_VOLATILITY' };
+  }
+}
+
 export async function fetchHistoricalCandles(
   asset: AssetSymbol,
   timeframe: BacktestTimeframe,
@@ -172,16 +215,166 @@ export async function fetchHistoricalCandles(
   }
 }
 
+/** Computes annualized realized volatility (%) over a trailing window of closes. */
+function computeRealizedVolPct(candles: Candle[], endIdx: number, windowBars: number, barsPerYear: number): number {
+  const start = Math.max(1, endIdx - windowBars + 1);
+  if (endIdx < start) return 0;
+  const logReturns: number[] = [];
+  for (let i = start; i <= endIdx; i++) {
+    const prev = candles[i - 1]?.close ?? 0;
+    const curr = candles[i]?.close ?? 0;
+    if (prev > 0 && curr > 0) {
+      logReturns.push(Math.log(curr / prev));
+    }
+  }
+  if (logReturns.length < 3) return 0;
+  const mean = logReturns.reduce((a, b) => a + b, 0) / logReturns.length;
+  const variance = logReturns.reduce((a, b) => a + (b - mean) ** 2, 0) / logReturns.length;
+  return Number((Math.sqrt(variance) * Math.sqrt(barsPerYear) * 100).toFixed(2));
+}
+
+/** Finds nearest prior historical funding rate (zero look-ahead) or derives volatility-linked estimate. */
+function resolveFundingBps8hAt(
+  rates: FundingRatePoint[],
+  ts: number,
+  emaFast: number | null,
+  emaSlow: number | null,
+  annualizedVolPct: number
+): number {
+  if (rates.length > 0) {
+    // Binary search for latest funding observation <= ts (strictly zero look-ahead)
+    let lo = 0;
+    let hi = rates.length - 1;
+    let bestIdx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (rates[mid].timestamp <= ts) {
+        bestIdx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (bestIdx >= 0) return rates[bestIdx].fundingBps8h;
+    return rates[0].fundingBps8h;
+  }
+  // Volatility & trend-skew fallback estimate when live funding feed is unavailable
+  const trendTilt =
+    emaFast !== null && emaSlow !== null && emaSlow > 0
+      ? Math.max(-1, Math.min(1, ((emaFast - emaSlow) / emaSlow) * 40))
+      : 0;
+  const volFactor = Math.max(0.5, Math.min(2.5, annualizedVolPct / 65));
+  return Number((1.0 + trendTilt * 1.4 * volFactor).toFixed(4));
+}
+
+/** Volatility-scaled slippage estimate mirroring order-book thinning during stress regimes. */
+function computeSlippageBpsForVol(
+  baseBps: number,
+  regime: 'LOW' | 'NORMAL' | 'ELEVATED' | 'EXTREME'
+): number {
+  switch (regime) {
+    case 'EXTREME':
+      return Number((baseBps * 2.25).toFixed(2));
+    case 'ELEVATED':
+      return Number((baseBps * 1.5).toFixed(2));
+    case 'LOW':
+      return Number((baseBps * 0.85).toFixed(2));
+    default:
+      return baseBps;
+  }
+}
+
+/**
+ * Deterministic zero-lookahead Hybrid AI overlay mimicking Gemini's regime,
+ * volatility stress, and funding-crowding filter during historical replay.
+ */
+function evaluateHybridAiOverlay(params: {
+  side: TradeSide;
+  baseConfidence: number;
+  fundingBps8h: number;
+  volatilityRegime: 'LOW' | 'NORMAL' | 'ELEVATED' | 'EXTREME';
+  adx14: number | null | undefined;
+  rsi14: number | null;
+}): { adjustedConfidence: number; veto: boolean; note: string } {
+  const { side, baseConfidence, fundingBps8h, volatilityRegime, adx14, rsi14 } = params;
+  let delta = 0;
+  const notes: string[] = [];
+
+  // Funding crowding adjustment (contrarian risk awareness)
+  if (side === 'LONG' && fundingBps8h >= 4.0) {
+    delta -= 12;
+    notes.push(`long funding crowded (${fundingBps8h.toFixed(1)} bps/8h)`);
+  } else if (side === 'SHORT' && fundingBps8h <= -3.5) {
+    delta -= 12;
+    notes.push(`short funding crowded (${fundingBps8h.toFixed(1)} bps/8h)`);
+  } else if (
+    (side === 'LONG' && fundingBps8h <= 0.2) ||
+    (side === 'SHORT' && fundingBps8h >= 2.0)
+  ) {
+    delta += 5;
+    notes.push('favorable carry');
+  }
+
+  // Volatility regime discipline
+  if (volatilityRegime === 'EXTREME') {
+    delta -= 15;
+    notes.push('extreme volatility stress');
+  } else if (volatilityRegime === 'ELEVATED') {
+    delta -= 4;
+    notes.push('elevated vol');
+  } else if (volatilityRegime === 'LOW' && (adx14 ?? 0) >= 22) {
+    delta += 4;
+    notes.push('clean low-vol trend');
+  }
+
+  // Trend strength confirmation
+  if (adx14 !== null && adx14 !== undefined) {
+    if (adx14 < 16) {
+      delta -= 8;
+      notes.push(`weak trend ADX ${adx14.toFixed(0)}`);
+    } else if (adx14 >= 26) {
+      delta += 5;
+      notes.push(`strong trend ADX ${adx14.toFixed(0)}`);
+    }
+  }
+
+  // Exhaustion filter
+  if (rsi14 !== null) {
+    if (side === 'LONG' && rsi14 >= 73) {
+      delta -= 9;
+      notes.push(`RSI ${rsi14.toFixed(0)} stretched`);
+    } else if (side === 'SHORT' && rsi14 <= 27) {
+      delta -= 9;
+      notes.push(`RSI ${rsi14.toFixed(0)} stretched`);
+    }
+  }
+
+  const adjustedConfidence = Math.max(0, Math.min(100, Math.round(baseConfidence + delta)));
+  const extremeUnfavorable =
+    volatilityRegime === 'EXTREME' &&
+    ((side === 'LONG' && fundingBps8h >= 5.0) || (side === 'SHORT' && fundingBps8h <= -4.0));
+  return {
+    adjustedConfidence,
+    veto: extremeUnfavorable,
+    note: notes.length > 0 ? notes.join(', ') : 'neutral regime overlay',
+  };
+}
+
 export interface BacktestParams {
   assets: AssetSymbol[];
   timeframe: BacktestTimeframe;
   lookbackBars: number; // e.g., 240..720
   initialCapitalUsd: number;
   directionMode: 'LONG' | 'SHORT' | 'BOTH';
+  strategyMode?: BacktestStrategyMode;
   risk: RiskConfig;
   includeAiReview?: boolean;
   /** Optional preloaded candle map for deterministic unit tests */
   preloadedCandles?: Partial<Record<AssetSymbol, { candles: Candle[]; source: string }>>;
+  /** Optional preloaded funding map for deterministic unit tests */
+  preloadedFunding?: Partial<
+    Record<AssetSymbol, { rates: FundingRatePoint[]; source: 'LIVE_BINANCE_FUNDING' | 'MODELED_FROM_VOLATILITY' }>
+  >;
 }
 
 interface SimOpenPos {
@@ -199,11 +392,23 @@ interface SimOpenPos {
   stopLossPrice: number;
   takeProfitPrice: number;
   openFeeUsd: number;
+  accumulatedFundingUsd: number;
+  slippageBpsApplied: number;
+  volatilityPctAtEntry: number;
+  volatilityRegimeAtEntry: 'LOW' | 'NORMAL' | 'ELEVATED' | 'EXTREME';
+  fundingBps8hAtEntry: number;
+  aiConfidenceAdjusted: number;
 }
 
 export function simulateBacktestFromCandles(
   params: BacktestParams,
-  dataByAsset: Array<{ asset: AssetSymbol; candles: Candle[]; source: string }>
+  dataByAsset: Array<{
+    asset: AssetSymbol;
+    candles: Candle[];
+    source: string;
+    fundingRates?: FundingRatePoint[];
+    fundingSource?: 'LIVE_BINANCE_FUNDING' | 'MODELED_FROM_VOLATILITY';
+  }>
 ): Omit<BacktestRunResult, 'aiReview'> {
   const {
     timeframe,
@@ -212,8 +417,10 @@ export function simulateBacktestFromCandles(
     directionMode,
     risk,
   } = params;
+  const strategyMode: BacktestStrategyMode = params.strategyMode ?? 'DETERMINISTIC';
 
   const hoursPerBar = TIMEFRAME_SECONDS[timeframe] / 3600;
+  const barsPerYear = (365 * 24) / hoursPerBar;
   const simConfig: AutopilotConfig = {
     status: 'RUNNING',
     requestedMode: 'PAPER',
@@ -234,9 +441,22 @@ export function simulateBacktestFromCandles(
   const firstClose = new Map<AssetSymbol, number>();
   const lastClose = new Map<AssetSymbol, number>();
 
+  const fundingByAsset = new Map<AssetSymbol, FundingRatePoint[]>();
+  const fundingSourceMap = new Map<AssetSymbol, 'LIVE_BINANCE_FUNDING' | 'MODELED_FROM_VOLATILITY'>();
+  const volSumByAsset = new Map<AssetSymbol, number>();
+  const volCountByAsset = new Map<AssetSymbol, number>();
+  const fundingSumByAsset = new Map<AssetSymbol, number>();
+  const fundingCountByAsset = new Map<AssetSymbol, number>();
+  const fundingPaidByAsset = new Map<AssetSymbol, number>();
+
   for (const item of dataByAsset) {
     allCandlesByAsset.set(item.asset, item.candles);
     assetSourceMap.set(item.asset, item.source);
+    fundingByAsset.set(item.asset, item.fundingRates ?? []);
+    fundingSourceMap.set(
+      item.asset,
+      item.fundingSource ?? (item.fundingRates && item.fundingRates.length >= 3 ? 'LIVE_BINANCE_FUNDING' : 'MODELED_FROM_VOLATILITY')
+    );
     const cmap = new Map<number, { idx: number; candle: Candle }>();
     item.candles.forEach((c, idx) => {
       cmap.set(c.timestamp, { idx, candle: c });
@@ -276,7 +496,12 @@ export function simulateBacktestFromCandles(
   const rejectionBreakdown: Record<string, number> = {};
   let signalsEvaluated = 0;
   let signalsRejected = 0;
+  let aiFilteredSignals = 0;
   let maxDrawdownPct = 0;
+  let totalFundingPaidUsd = 0;
+  let globalVolSum = 0;
+  let globalVolCount = 0;
+  let peakAnnualizedVolPct = 0;
 
   function closeSimPos(
     pos: SimOpenPos,
@@ -301,11 +526,19 @@ export function simulateBacktestFromCandles(
         ? (exitPrice - pos.entryPrice) / pos.entryPrice
         : (pos.entryPrice - exitPrice) / pos.entryPrice;
     const rawPnl = pos.sizeUsd * diffPct;
+    // Signed funding: positive fundingPaidUsd reduces PnL (paid), negative boosts PnL (received)
+    const fundingPaidUsd = Number(pos.accumulatedFundingUsd.toFixed(4));
     const totalFees = pos.openFeeUsd + closeFeeUsd + borrowFeeUsd;
     const netPnlUsd = Number(
-      Math.max(-pos.collateralUsd, rawPnl - totalFees).toFixed(2)
+      Math.max(-pos.collateralUsd, rawPnl - totalFees - fundingPaidUsd).toFixed(2)
     );
     const returnPct = pos.collateralUsd > 0 ? (netPnlUsd / pos.collateralUsd) * 100 : 0;
+
+    totalFundingPaidUsd = Number((totalFundingPaidUsd + fundingPaidUsd).toFixed(4));
+    fundingPaidByAsset.set(
+      pos.asset,
+      Number(((fundingPaidByAsset.get(pos.asset) ?? 0) + fundingPaidUsd).toFixed(4))
+    );
 
     capital.lockedCollateralUsd = Math.max(0, capital.lockedCollateralUsd - pos.collateralUsd);
     capital.availableCollateralUsd = Number(
@@ -340,6 +573,13 @@ export function simulateBacktestFromCandles(
       sizeUsd: pos.sizeUsd,
       leverage: pos.leverage,
       feesUsd: Number(totalFees.toFixed(2)),
+      fundingPaidUsd: Number(fundingPaidUsd.toFixed(2)),
+      borrowFeeUsd: Number(borrowFeeUsd.toFixed(2)),
+      slippageBpsApplied: pos.slippageBpsApplied,
+      volatilityPctAtEntry: pos.volatilityPctAtEntry,
+      volatilityRegimeAtEntry: pos.volatilityRegimeAtEntry,
+      fundingBps8hAtEntry: pos.fundingBps8hAtEntry,
+      aiConfidenceAdjusted: pos.aiConfidenceAdjusted,
       netPnlUsd,
       returnPct: Number(returnPct.toFixed(2)),
       closeReason: reason,
@@ -366,6 +606,20 @@ export function simulateBacktestFromCandles(
       if (!bar) continue;
       const c = bar.candle;
       pos.markPrice = c.close;
+
+      // Accrue per-bar perpetual funding (signed: LONG pays positive, SHORT receives positive)
+      const assetCandles = allCandlesByAsset.get(pos.asset) ?? [];
+      const barVol = computeRealizedVolPct(assetCandles, bar.idx, 20, barsPerYear);
+      const barFundingBps8h = resolveFundingBps8hAt(
+        fundingByAsset.get(pos.asset) ?? [],
+        ts,
+        null,
+        null,
+        barVol
+      );
+      const fundingSign = pos.side === 'LONG' ? 1 : -1;
+      pos.accumulatedFundingUsd +=
+        fundingSign * pos.sizeUsd * ((barFundingBps8h / 10_000) * (hoursPerBar / 8));
 
       const hitLiq =
         (pos.side === 'LONG' && c.low <= pos.liquidationPrice) ||
@@ -396,7 +650,7 @@ export function simulateBacktestFromCandles(
         pos.side === 'LONG'
           ? (pos.markPrice - pos.entryPrice) / pos.entryPrice
           : (pos.entryPrice - pos.markPrice) / pos.entryPrice;
-      unreal += pos.sizeUsd * diffPct - pos.openFeeUsd;
+      unreal += pos.sizeUsd * diffPct - pos.openFeeUsd - pos.accumulatedFundingUsd;
     }
     capital.unrealizedPnlUsd = Number(unreal.toFixed(2));
 
@@ -414,7 +668,11 @@ export function simulateBacktestFromCandles(
     const benchmarkEquityUsd =
       benchCount > 0 ? Number(((benchSum / benchCount) * initialCapitalUsd).toFixed(2)) : initialCapitalUsd;
 
-    // 3. Evaluate deterministic signals with zero look-ahead bias
+    // 3. Evaluate deterministic / hybrid AI signals with zero look-ahead bias
+    let barVolAcc = 0;
+    let barVolN = 0;
+    let barFundingAcc = 0;
+    let barFundingN = 0;
     for (const item of dataByAsset) {
       const bar = candleLookup.get(item.asset)?.get(ts);
       if (!bar || bar.idx < warmupBars) continue;
@@ -423,7 +681,30 @@ export function simulateBacktestFromCandles(
       const windowStart = Math.max(0, bar.idx - 219);
       const historySlice = allCandles.slice(windowStart, bar.idx + 1);
       const indicators = computeIndicators(historySlice);
-      const slippageBps = BASELINE_SLIPPAGE_BPS[item.asset];
+      const barVolPct = computeRealizedVolPct(allCandles, bar.idx, 20, barsPerYear);
+      const fundingBps8h = resolveFundingBps8hAt(
+        fundingByAsset.get(item.asset) ?? [],
+        ts,
+        indicators.ema9,
+        indicators.ema21,
+        barVolPct
+      );
+      barVolAcc += barVolPct;
+      barVolN += 1;
+      barFundingAcc += fundingBps8h;
+      barFundingN += 1;
+      volSumByAsset.set(item.asset, (volSumByAsset.get(item.asset) ?? 0) + barVolPct);
+      volCountByAsset.set(item.asset, (volCountByAsset.get(item.asset) ?? 0) + 1);
+      fundingSumByAsset.set(item.asset, (fundingSumByAsset.get(item.asset) ?? 0) + fundingBps8h);
+      fundingCountByAsset.set(item.asset, (fundingCountByAsset.get(item.asset) ?? 0) + 1);
+      globalVolSum += barVolPct;
+      globalVolCount += 1;
+      if (barVolPct > peakAnnualizedVolPct) peakAnnualizedVolPct = barVolPct;
+
+      const slippageBps = computeSlippageBpsForVol(
+        BASELINE_SLIPPAGE_BPS[item.asset],
+        indicators.volatilityRegime
+      );
       const market: MarketSnapshot = {
         asset: item.asset,
         price: bar.candle.close,
@@ -432,9 +713,9 @@ export function simulateBacktestFromCandles(
         low24h: bar.candle.low,
         volume24hUsd: 200_000_000,
         source: item.source,
-        fundingRateHourlyBps: 0.4,
+        fundingRateHourlyBps: Number((fundingBps8h / 8).toFixed(4)),
         borrowRateHourlyBps: BASELINE_BORROW_BPS_HR[item.asset],
-        liquidityTier: 'DEEP',
+        liquidityTier: indicators.volatilityRegime === 'EXTREME' ? 'NORMAL' : 'DEEP',
         estimatedSlippageBps: slippageBps,
         timestamp: ts,
         stale: false,
@@ -489,6 +770,28 @@ export function simulateBacktestFromCandles(
 
       if (sig.action !== 'LONG' && sig.action !== 'SHORT') continue;
       signalsEvaluated += 1;
+
+      let effectiveConfidence = sig.confidence;
+      if (strategyMode === 'HYBRID_AI') {
+        const aiOverlay = evaluateHybridAiOverlay({
+          side: sig.action,
+          baseConfidence: sig.confidence,
+          fundingBps8h,
+          volatilityRegime: indicators.volatilityRegime,
+          adx14: indicators.adx14,
+          rsi14: indicators.rsi14,
+        });
+        effectiveConfidence = aiOverlay.adjustedConfidence;
+        if (aiOverlay.veto || effectiveConfidence < risk.minConfidenceScore) {
+          signalsRejected += 1;
+          aiFilteredSignals += 1;
+          const label = aiOverlay.veto
+            ? 'Hybrid AI veto (extreme vol & crowded funding)'
+            : 'Hybrid AI regime/funding confidence filter';
+          rejectionBreakdown[label] = (rejectionBreakdown[label] ?? 0) + 1;
+          continue;
+        }
+      }
 
       const atrPct =
         indicators.atrPct && indicators.atrPct > 0
@@ -550,7 +853,7 @@ export function simulateBacktestFromCandles(
         decision: {
           asset: item.asset,
           action: sig.action,
-          confidence: sig.confidence,
+          confidence: effectiveConfidence,
           recommendedLeverage: sig.recommendedLeverage,
           stopLossPrice: slPrice,
           takeProfitPrice: tpPrice,
@@ -612,6 +915,12 @@ export function simulateBacktestFromCandles(
         stopLossPrice: riskEval.stopLossPrice ?? slPrice,
         takeProfitPrice: riskEval.takeProfitPrice ?? tpPrice,
         openFeeUsd,
+        accumulatedFundingUsd: 0,
+        slippageBpsApplied: slippageBps,
+        volatilityPctAtEntry: barVolPct,
+        volatilityRegimeAtEntry: indicators.volatilityRegime,
+        fundingBps8hAtEntry: fundingBps8h,
+        aiConfidenceAdjusted: effectiveConfidence,
       });
     }
 
@@ -633,6 +942,8 @@ export function simulateBacktestFromCandles(
         equityUsd: equityNow,
         drawdownPct: Number(ddPct.toFixed(2)),
         benchmarkEquityUsd,
+        volatilityPct: barVolN > 0 ? Number((barVolAcc / barVolN).toFixed(2)) : undefined,
+        fundingBps8h: barFundingN > 0 ? Number((barFundingAcc / barFundingN).toFixed(3)) : undefined,
       });
     }
   }
@@ -659,14 +970,22 @@ export function simulateBacktestFromCandles(
     benchAssets += 1;
     const aTrades = closedTrades.filter((t) => t.asset === item.asset);
     const aWins = aTrades.filter((t) => t.netPnlUsd > 0).length;
+    const vCount = volCountByAsset.get(item.asset) ?? 0;
+    const fCount = fundingCountByAsset.get(item.asset) ?? 0;
     return {
       asset: item.asset,
       source: item.source,
+      fundingSource: fundingSourceMap.get(item.asset) ?? 'MODELED_FROM_VOLATILITY',
       bars: item.candles.length,
       trades: aTrades.length,
       winRatePct: aTrades.length > 0 ? Number(((aWins / aTrades.length) * 100).toFixed(1)) : 0,
       netPnlUsd: Number(aTrades.reduce((acc, t) => acc + t.netPnlUsd, 0).toFixed(2)),
       buyAndHoldPct: Number(bh.toFixed(2)),
+      avgAnnualizedVolPct:
+        vCount > 0 ? Number(((volSumByAsset.get(item.asset) ?? 0) / vCount).toFixed(1)) : 0,
+      avgFundingBps8h:
+        fCount > 0 ? Number(((fundingSumByAsset.get(item.asset) ?? 0) / fCount).toFixed(3)) : 0,
+      totalFundingPaidUsd: Number((fundingPaidByAsset.get(item.asset) ?? 0).toFixed(2)),
     };
   });
   const benchmarkReturnPct = benchAssets > 0 ? Number((benchRetSum / benchAssets).toFixed(2)) : 0;
@@ -681,6 +1000,48 @@ export function simulateBacktestFromCandles(
     closedTrades.length > 0 ? Number(((winningTrades.length / closedTrades.length) * 100).toFixed(1)) : 0;
   const expectancyUsd =
     closedTrades.length > 0 ? Number((totalReturnUsd / closedTrades.length).toFixed(2)) : 0;
+  const avgWinUsd =
+    winningTrades.length > 0 ? Number((grossWin / winningTrades.length).toFixed(2)) : 0;
+  const avgLossUsd =
+    losingTrades.length > 0 ? Number((grossLoss / losingTrades.length).toFixed(2)) : 0;
+  const payoffRatio = avgLossUsd > 0 ? Number((avgWinUsd / avgLossUsd).toFixed(2)) : avgWinUsd > 0 ? 99.9 : null;
+
+  let maxConsecutiveWins = 0;
+  let maxConsecutiveLosses = 0;
+  let curWins = 0;
+  let curLosses = 0;
+  for (const t of closedTrades) {
+    if (t.netPnlUsd > 0) {
+      curWins += 1;
+      curLosses = 0;
+      if (curWins > maxConsecutiveWins) maxConsecutiveWins = curWins;
+    } else {
+      curLosses += 1;
+      curWins = 0;
+      if (curLosses > maxConsecutiveLosses) maxConsecutiveLosses = curLosses;
+    }
+  }
+
+  const volatilityRegimes: Array<'LOW' | 'NORMAL' | 'ELEVATED' | 'EXTREME'> = [
+    'LOW',
+    'NORMAL',
+    'ELEVATED',
+    'EXTREME',
+  ];
+  const volatilityBreakdown: BacktestVolatilityBucket[] = volatilityRegimes.map((regime) => {
+    const bucket = closedTrades.filter((t) => (t.volatilityRegimeAtEntry ?? 'NORMAL') === regime);
+    const wins = bucket.filter((t) => t.netPnlUsd > 0).length;
+    const net = bucket.reduce((acc, t) => acc + t.netPnlUsd, 0);
+    const avgRet =
+      bucket.length > 0 ? bucket.reduce((acc, t) => acc + t.returnPct, 0) / bucket.length : 0;
+    return {
+      regime,
+      trades: bucket.length,
+      winRatePct: bucket.length > 0 ? Number(((wins / bucket.length) * 100).toFixed(1)) : 0,
+      netPnlUsd: Number(net.toFixed(2)),
+      avgReturnPct: Number(avgRet.toFixed(2)),
+    };
+  });
 
   const longList = closedTrades.filter((t) => t.side === 'LONG');
   const shortList = closedTrades.filter((t) => t.side === 'SHORT');
@@ -698,8 +1059,9 @@ export function simulateBacktestFromCandles(
       ? Number((closedTrades.reduce((s, t) => s + t.barsHeld, 0) / closedTrades.length).toFixed(1))
       : 0;
 
-  // Approximate annualized Sharpe from bar-to-bar equity curve returns
+  // Annualized Sharpe, Sortino (downside deviation), and Calmar ratios from equity curve
   let sharpeRatio: number | null = null;
+  let sortinoRatio: number | null = null;
   if (equityCurve.length >= 10) {
     const returns: number[] = [];
     for (let i = 1; i < equityCurve.length; i++) {
@@ -708,15 +1070,24 @@ export function simulateBacktestFromCandles(
     }
     if (returns.length >= 5) {
       const mean = returns.reduce((a, b) => a + b, 0) / returns.length;
-      const variance =
-        returns.reduce((a, b) => a + (b - mean) ** 2, 0) / returns.length;
+      const variance = returns.reduce((a, b) => a + (b - mean) ** 2, 0) / returns.length;
       const std = Math.sqrt(variance);
       if (std > 1e-8) {
-        const barsPerYear = (365 * 24) / hoursPerBar;
         sharpeRatio = Number(((mean / std) * Math.sqrt(barsPerYear)).toFixed(2));
+      }
+      const downsideSquares = returns
+        .filter((r) => r < 0)
+        .reduce((acc, r) => acc + r * r, 0);
+      const downsideDev = Math.sqrt(downsideSquares / returns.length);
+      if (downsideDev > 1e-8) {
+        sortinoRatio = Number(((mean / downsideDev) * Math.sqrt(barsPerYear)).toFixed(2));
       }
     }
   }
+  const periodYears = Math.max(1 / 365, (equityCurve.length * hoursPerBar) / (365 * 24));
+  const annualizedReturnPct = totalReturnPct / periodYears;
+  const calmarRatio =
+    maxDrawdownPct > 0.05 ? Number((annualizedReturnPct / maxDrawdownPct).toFixed(2)) : null;
 
   // Downsample curve cleanly if > 160 points
   const step = Math.max(1, Math.ceil(equityCurve.length / 160));
@@ -725,9 +1096,12 @@ export function simulateBacktestFromCandles(
   return {
     id: `bt-${crypto.randomBytes(4).toString('hex')}`,
     createdAt: Date.now(),
+    strategyMode,
     assets: dataByAsset.map((d) => d.asset),
     timeframe,
     lookbackBars,
+    dateRangeStart: timestamps.length > 0 ? timestamps[Math.min(warmupBars, timestamps.length - 1)] : null,
+    dateRangeEnd: timestamps.length > 0 ? timestamps[timestamps.length - 1] : null,
     initialCapitalUsd,
     finalEquityUsd,
     totalReturnUsd,
@@ -743,13 +1117,25 @@ export function simulateBacktestFromCandles(
     shortWinRatePct,
     profitFactor,
     expectancyUsd,
+    avgWinUsd,
+    avgLossUsd,
+    payoffRatio,
+    maxConsecutiveWins,
+    maxConsecutiveLosses,
     maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
     sharpeRatio,
+    sortinoRatio,
+    calmarRatio,
+    avgAnnualizedVolPct: globalVolCount > 0 ? Number((globalVolSum / globalVolCount).toFixed(1)) : 0,
+    peakAnnualizedVolPct: Number(peakAnnualizedVolPct.toFixed(1)),
+    totalFundingPaidUsd: Number(totalFundingPaidUsd.toFixed(2)),
     totalFeesUsd: Number(capital.totalFeesPaidUsd.toFixed(2)),
     avgBarsHeld,
     signalsEvaluated,
     signalsRejected,
+    aiFilteredSignals,
     rejectionBreakdown,
+    volatilityBreakdown,
     assetSummaries,
     equityCurve: sampledCurve,
     trades: closedTrades.slice(-120).reverse(),
@@ -884,25 +1270,92 @@ async function generateAiBacktestReview(
   }
 }
 
+async function loadHistoricalDataset(params: BacktestParams): Promise<
+  Array<{
+    asset: AssetSymbol;
+    candles: Candle[];
+    source: string;
+    fundingRates: FundingRatePoint[];
+    fundingSource: 'LIVE_BINANCE_FUNDING' | 'MODELED_FROM_VOLATILITY';
+  }>
+> {
+  const dataByAsset: Array<{
+    asset: AssetSymbol;
+    candles: Candle[];
+    source: string;
+    fundingRates: FundingRatePoint[];
+    fundingSource: 'LIVE_BINANCE_FUNDING' | 'MODELED_FROM_VOLATILITY';
+  }> = [];
+
+  for (const asset of params.assets) {
+    const pre = params.preloadedCandles?.[asset];
+    const fetched = pre
+      ? pre
+      : await fetchHistoricalCandles(asset, params.timeframe, params.lookbackBars);
+
+    const preFunding = params.preloadedFunding?.[asset];
+    let fundingRates: FundingRatePoint[] = [];
+    let fundingSource: 'LIVE_BINANCE_FUNDING' | 'MODELED_FROM_VOLATILITY' = 'MODELED_FROM_VOLATILITY';
+    if (preFunding) {
+      fundingRates = preFunding.rates;
+      fundingSource = preFunding.source;
+    } else if (!pre && fetched.candles.length > 0) {
+      const fr = await fetchHistoricalFundingRates(
+        asset,
+        fetched.candles[0].timestamp,
+        fetched.candles[fetched.candles.length - 1].timestamp
+      );
+      fundingRates = fr.rates;
+      fundingSource = fr.source;
+    }
+
+    dataByAsset.push({ asset, candles: fetched.candles, source: fetched.source, fundingRates, fundingSource });
+  }
+
+  return dataByAsset;
+}
+
 export async function runHistoricalBacktest(
   params: BacktestParams
 ): Promise<BacktestRunResult> {
-  const dataByAsset: Array<{ asset: AssetSymbol; candles: Candle[]; source: string }> = [];
-  for (const asset of params.assets) {
-    const pre = params.preloadedCandles?.[asset];
-    if (pre) {
-      dataByAsset.push({ asset, ...pre });
-    } else {
-      const fetched = await fetchHistoricalCandles(
-        asset,
-        params.timeframe,
-        params.lookbackBars
-      );
-      dataByAsset.push({ asset, ...fetched });
-    }
-  }
-
+  const dataByAsset = await loadHistoricalDataset(params);
   const core = simulateBacktestFromCandles(params, dataByAsset);
   const aiReview = await generateAiBacktestReview(core, Boolean(params.includeAiReview));
   return { ...core, aiReview };
+}
+
+/**
+ * Runs Deterministic and Hybrid AI strategy simulations over the exact same
+ * historical SOL/BTC/ETH price, funding, and volatility series for direct comparison.
+ */
+export async function runBacktestComparison(
+  params: Omit<BacktestParams, 'strategyMode'>
+): Promise<BacktestComparisonResult> {
+  const dataByAsset = await loadHistoricalDataset(params);
+  const detCore = simulateBacktestFromCandles({ ...params, strategyMode: 'DETERMINISTIC' }, dataByAsset);
+  const hybridCore = simulateBacktestFromCandles({ ...params, strategyMode: 'HYBRID_AI' }, dataByAsset);
+  const [detReview, hybridReview] = await Promise.all([
+    generateAiBacktestReview(detCore, false),
+    generateAiBacktestReview(hybridCore, Boolean(params.includeAiReview)),
+  ]);
+  const deterministic: BacktestRunResult = { ...detCore, aiReview: detReview };
+  const hybridAi: BacktestRunResult = { ...hybridCore, aiReview: hybridReview };
+  return {
+    createdAt: Date.now(),
+    assets: hybridAi.assets,
+    timeframe: hybridAi.timeframe,
+    lookbackBars: hybridAi.lookbackBars,
+    deterministic,
+    hybridAi,
+    deltas: {
+      returnPctDelta: Number((hybridAi.totalReturnPct - deterministic.totalReturnPct).toFixed(2)),
+      winRatePctDelta: Number((hybridAi.winRatePct - deterministic.winRatePct).toFixed(1)),
+      maxDrawdownPctDelta: Number((hybridAi.maxDrawdownPct - deterministic.maxDrawdownPct).toFixed(2)),
+      sharpeDelta:
+        hybridAi.sharpeRatio !== null && deterministic.sharpeRatio !== null
+          ? Number((hybridAi.sharpeRatio - deterministic.sharpeRatio).toFixed(2))
+          : null,
+      tradesDelta: hybridAi.totalTrades - deterministic.totalTrades,
+    },
+  };
 }

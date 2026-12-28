@@ -12,12 +12,18 @@ import {
   AuthService,
   securityHeaders,
 } from './server/auth.ts';
-import { fetchHistoricalCandles, runHistoricalBacktest } from './server/backtest.ts';
+import { fetchHistoricalCandles, runBacktestComparison, runHistoricalBacktest } from './server/backtest.ts';
 import { buildVerifiedBackupSnapshot, PostgresRepository } from './server/db.ts';
-import { logStructured, validateEnvironment } from './server/env.ts';
-import { getFirebaseAuthStatus, verifyFirebaseIdToken } from './server/firebaseAuth.ts';
+import { logStructured, resolveNetworkRpcUrl, validateEnvironment } from './server/env.ts';
+import {
+  getFirebaseAuthStatus,
+  isFirebaseAppCheckEnforced,
+  verifyFirebaseIdToken,
+  verifyGoogleOidcToken,
+} from './server/firebaseAuth.ts';
 import {
   detectGcpRuntimeMetadata,
+  getCloudKmsKeyResourceName,
   getGcpInfrastructureStatus,
   resolveWorkerRole,
 } from './server/gcpKms.ts';
@@ -221,8 +227,10 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       smartMoney.startLoop();
     }
     if (workerRole === 'ALL' || workerRole === 'EXECUTION_WORKER') {
+      alerts.startWorker();
       worker.startLoop();
     } else if (workerRole === 'RECONCILIATION_WORKER') {
+      alerts.startWorker();
       void worker.recoverAndResumeOnStartup().catch(() => {});
     }
 
@@ -319,9 +327,11 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
   // ===== Public Read-Only Health, Cloud Run Readiness & GCP Status =====
   app.get('/api/health', (_req, res) => {
     const s = store.getState();
+    const gcp = getGcpInfrastructureStatus(db.isConfigured());
     res.json({
       ok: !shuttingDown,
       version: '1.6.0-rc.1',
+      region: gcp.region,
       workerRole,
       mainnetLock: true,
       mode: networkCtrl.getActiveNetwork(),
@@ -337,17 +347,21 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       res.status(503).json({ ready: false, reason: 'Server shutting down cleanly.' });
       return;
     }
+    const gcp = getGcpInfrastructureStatus(db.isConfigured());
     const dbHealth = db.isConfigured() ? await db.checkHealth() : db.getCachedHealth();
     const ready = envReport.requirePostgres
       ? db.isConfigured() && dbHealth.postgresConnected
       : !db.isConfigured() || dbHealth.postgresConnected;
     res.status(ready ? 200 : 503).json({
       ready,
+      region: gcp.region,
       workerRole,
       mainnetLock: true,
       activeNetwork: networkCtrl.getActiveNetwork(),
       persistenceMode: dbHealth.mode,
       requirePostgres: envReport.requirePostgres,
+      kmsConfigured: Boolean(getCloudKmsKeyResourceName()),
+      appCheckEnforced: isFirebaseAppCheckEnforced(),
       firebaseAuth: getFirebaseAuthStatus(),
       checkedAt: Date.now(),
     });
@@ -572,19 +586,39 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     }
   });
 
+  async function authorizeInternalDispatch(req: AuthedRequest): Promise<{
+    authorized: boolean;
+    method: 'RBAC' | 'SECRET' | 'OIDC' | 'NONE';
+    actor: string | null;
+  }> {
+    if (req.authUser && ['OWNER', 'ADMIN'].includes(req.authUser.role)) {
+      return { authorized: true, method: 'RBAC', actor: req.authUser.username };
+    }
+    const expectedSecret = (process.env.WORKER_DISPATCH_SECRET ?? '').trim();
+    const providedSecret = String(req.headers['x-worker-secret'] ?? '').trim();
+    if (
+      expectedSecret.length >= 16 &&
+      providedSecret.length === expectedSecret.length &&
+      crypto.timingSafeEqual(Buffer.from(providedSecret, 'utf8'), Buffer.from(expectedSecret, 'utf8'))
+    ) {
+      return { authorized: true, method: 'SECRET', actor: 'x-worker-secret' };
+    }
+    const authHeader = req.headers.authorization;
+    const bearer = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (bearer && bearer.split('.').length === 3) {
+      const oidc = await verifyGoogleOidcToken(bearer);
+      if (oidc) {
+        return { authorized: true, method: 'OIDC', actor: oidc.email ?? oidc.sub };
+      }
+    }
+    return { authorized: false, method: 'NONE', actor: null };
+  }
+
   // ===== V1.5 Internal Cloud Scheduler / Cloud Tasks Worker Dispatch (Lock-Protected) =====
   app.post('/api/internal/workers/:task', async (req: AuthedRequest, res) => {
     const task = String(req.params.task ?? '').trim();
-    const expectedSecret = (process.env.WORKER_DISPATCH_SECRET ?? '').trim();
-    const providedSecret = String(req.headers['x-worker-secret'] ?? '').trim();
-    let authorized = Boolean(req.authUser && ['OWNER', 'ADMIN'].includes(req.authUser.role));
-    if (!authorized && expectedSecret.length >= 16 && providedSecret.length === expectedSecret.length) {
-      authorized = crypto.timingSafeEqual(
-        Buffer.from(providedSecret, 'utf8'),
-        Buffer.from(expectedSecret, 'utf8')
-      );
-    }
-    if (!authorized) {
+    const internalAuth = await authorizeInternalDispatch(req);
+    if (!internalAuth.authorized) {
       res.status(401).json({ error: 'Unauthorized internal worker dispatch.' });
       return;
     }
@@ -609,14 +643,14 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     try {
       if (task === 'market-tick') {
         await market.refreshAll();
-        res.json({ ok: true, task, lockMode: lock.mode, timestamp: Date.now() });
+        res.json({ ok: true, task, lockMode: lock.mode, authMethod: internalAuth.method, timestamp: Date.now() });
         return;
       }
       if (task === 'execution-tick') {
         worker.enforceSessionExpiration();
         await worker.runTick({ analyzeAi: true });
         await worker.persistCheckpointAndHeartbeat('TICK');
-        res.json({ ok: true, task, lockMode: lock.mode, timestamp: Date.now() });
+        res.json({ ok: true, task, lockMode: lock.mode, authMethod: internalAuth.method, timestamp: Date.now() });
         return;
       }
       if (task === 'reconcile-tick') {
@@ -624,7 +658,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
         const [jupiterReport, recon] = await Promise.all([
           worker.reconcileWithJupiterOnChain('MANUAL'),
           db.runFinancialReconciliation({
-            userId: req.authUser?.id ?? 'system',
+            userId: req.authUser?.id ?? internalAuth.actor ?? 'system',
             network: networkCtrl.getActiveNetwork(),
             expectedWalletBalanceUsd: Number(
               (s.capital.availableCollateralUsd + s.capital.lockedCollateralUsd).toFixed(2)
@@ -636,8 +670,29 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
           ok: true,
           task,
           lockMode: lock.mode,
+          authMethod: internalAuth.method,
           reconciliation: recon,
           jupiterReconciliation: jupiterReport,
+        });
+        return;
+      }
+      if (task === 'notifications') {
+        const flushResult = await alerts.flushQueue();
+        const sendSummary = Boolean(req.body?.sendDailySummary);
+        const summaryRecords = sendSummary
+          ? await alerts.sendDailyPnlSummary(worker.buildDailyPnlSummary(), {
+              force: Boolean(req.body?.force),
+            })
+          : [];
+        res.json({
+          ok: true,
+          task,
+          lockMode: lock.mode,
+          authMethod: internalAuth.method,
+          flush: flushResult,
+          dailySummaryDispatched: summaryRecords.length,
+          worker: alerts.getWorkerStats(),
+          timestamp: Date.now(),
         });
         return;
       }
@@ -648,16 +703,8 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
   });
 
   app.all('/api/internal/kms/health', rateLimit, async (req: AuthedRequest, res) => {
-    const expectedSecret = (process.env.WORKER_DISPATCH_SECRET ?? '').trim();
-    const providedSecret = String(req.headers['x-worker-secret'] ?? '').trim();
-    let authorized = Boolean(req.authUser && ['OWNER', 'ADMIN'].includes(req.authUser.role));
-    if (!authorized && expectedSecret.length >= 16 && providedSecret.length === expectedSecret.length) {
-      authorized = crypto.timingSafeEqual(
-        Buffer.from(providedSecret, 'utf8'),
-        Buffer.from(expectedSecret, 'utf8')
-      );
-    }
-    if (!authorized) {
+    const internalAuth = await authorizeInternalDispatch(req);
+    if (!internalAuth.authorized) {
       res.status(401).json({ error: 'Unauthorized internal KMS health check.' });
       return;
     }
@@ -1346,6 +1393,57 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, health, onChain, state: buildDashboardPayload(req) });
   });
 
+  // Read-only preflight Solana transaction simulation (never signs, broadcasts, or unlocks Mainnet)
+  app.post('/api/jupiter/simulate', rateLimit, auth.requireRole('OPERATOR'), async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        serializedTxBase64: z.string().min(32).max(16_384),
+        network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Provide a valid base64 serialized transaction and optional target network (DEVNET or MAINNET).',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const simulation = await jupiter.simulateSerializedTransaction(
+      parsed.data.serializedTxBase64,
+      targetNet
+    );
+    const rpcSource = targetNet === 'PAPER' ? 'PAPER' : resolveNetworkRpcUrl(targetNet).source;
+    store.appendAudit({
+      category: 'SECURITY',
+      severity: simulation.ok ? 'INFO' : 'WARN',
+      message: `Preflight tx simulation (${targetNet}, ${rpcSource}) by ${req.authUser?.username}: ok=${simulation.ok}, identityVerified=${simulation.networkIdentityVerified}.`,
+      data: {
+        network: targetNet,
+        rpcSource,
+        programIdsFound: simulation.programIdsFound,
+        unitsConsumed: simulation.unitsConsumed,
+        error: simulation.error,
+      },
+    });
+    if (!simulation.simulated && targetNet === 'PAPER') {
+      res.status(400).json({
+        ok: false,
+        mainnetLock: true,
+        rpcSource,
+        error: simulation.error,
+        simulation,
+      });
+      return;
+    }
+    res.status(simulation.ok ? 200 : 422).json({
+      ok: simulation.ok,
+      mainnetLock: true,
+      rpcSource,
+      simulation,
+    });
+  });
+
   // ===== Audit & Paper Reset =====
   app.get('/api/audit/verify', (_req, res) => {
     res.json(store.verifyChain());
@@ -1370,17 +1468,19 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
   });
 
   // ===== Backtesting Simulator (Protected: OPERATOR) =====
+  const backtestBodySchema = z.object({
+    assets: z.array(z.enum(['SOL', 'BTC', 'ETH'])).min(1).max(3),
+    timeframe: z.enum(['15m', '1h', '4h']),
+    lookbackBars: z.number().int().min(120).max(720),
+    initialCapitalUsd: z.number().min(100).max(1_000_000),
+    directionMode: z.enum(['LONG', 'SHORT', 'BOTH']).optional(),
+    strategyMode: z.enum(['DETERMINISTIC', 'HYBRID_AI']).optional(),
+    includeAiReview: z.boolean().optional(),
+    riskOverrides: riskPatchSchema.optional(),
+  });
+
   app.post('/api/backtest/run', rateLimit, auth.requireRole('OPERATOR'), async (req: AuthedRequest, res) => {
-    const backtestSchema = z.object({
-      assets: z.array(z.enum(['SOL', 'BTC', 'ETH'])).min(1).max(3),
-      timeframe: z.enum(['15m', '1h', '4h']),
-      lookbackBars: z.number().int().min(120).max(720),
-      initialCapitalUsd: z.number().min(100).max(1_000_000),
-      directionMode: z.enum(['LONG', 'SHORT', 'BOTH']).optional(),
-      includeAiReview: z.boolean().optional(),
-      riskOverrides: riskPatchSchema.optional(),
-    });
-    const parsed = backtestSchema.safeParse(req.body);
+    const parsed = backtestBodySchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid backtest parameters', details: parsed.error.flatten() });
       return;
@@ -1403,6 +1503,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
         lookbackBars: parsed.data.lookbackBars,
         initialCapitalUsd: parsed.data.initialCapitalUsd,
         directionMode: parsed.data.directionMode ?? currentState.config.directionMode,
+        strategyMode: parsed.data.strategyMode ?? 'HYBRID_AI',
         risk: mergedRisk,
         includeAiReview: parsed.data.includeAiReview ?? true,
       });
@@ -1414,14 +1515,14 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       store.appendAudit({
         category: 'SYSTEM',
         severity: 'INFO',
-        message: `Backtest completed by ${req.authUser?.username} (${result.assets.join(', ')} ${result.timeframe}, ${result.lookbackBars} bars): ${result.totalTrades} trades, ${result.winRatePct}% win rate, ${result.totalReturnPct >= 0 ? '+' : ''}${result.totalReturnPct}% return.`,
-        data: { backtestId: result.id, aiEngine: result.aiReview.engineSource },
+        message: `Backtest (${result.strategyMode}) completed by ${req.authUser?.username} (${result.assets.join(', ')} ${result.timeframe}, ${result.lookbackBars} bars): ${result.totalTrades} trades, ${result.winRatePct}% win rate, ${result.totalReturnPct >= 0 ? '+' : ''}${result.totalReturnPct}% return, Sharpe ${result.sharpeRatio ?? 'N/A'}.`,
+        data: { backtestId: result.id, aiEngine: result.aiReview.engineSource, strategyMode: result.strategyMode },
       });
       void alerts.dispatch({
         eventKey: 'backtestComplete',
         severity: 'INFO',
-        title: `Backtest Complete · ${result.assets.join('/')}`,
-        body: `${result.timeframe} (${result.lookbackBars} bars): ${result.totalReturnPct >= 0 ? '+' : ''}${result.totalReturnPct}% return, ${result.winRatePct}% win rate, ${result.maxDrawdownPct}% max drawdown.`,
+        title: `Backtest Complete · ${result.assets.join('/')} (${result.strategyMode})`,
+        body: `${result.timeframe} (${result.lookbackBars} bars): ${result.totalReturnPct >= 0 ? '+' : ''}${result.totalReturnPct}% return, ${result.winRatePct}% win rate, ${result.maxDrawdownPct}% max DD, Sharpe ${result.sharpeRatio ?? '—'}.`,
       });
       res.json({ ok: true, result, state: buildDashboardPayload(req) });
     } catch (err) {
@@ -1431,7 +1532,47 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     }
   });
 
-  // ===== Alerting Webhooks (Preferences/Credentials protected: ADMIN) =====
+  app.post('/api/backtest/compare', rateLimit, auth.requireRole('OPERATOR'), async (req: AuthedRequest, res) => {
+    const parsed = backtestBodySchema.omit({ strategyMode: true }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid comparison parameters', details: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const currentState = store.getState();
+      const mergedRisk = { ...currentState.config.risk, ...(parsed.data.riskOverrides ?? {}) };
+      if (mergedRisk.experimentalX250Enabled) {
+        res.status(400).json({ error: 'Experimental X250 leverage is disabled (universal max 5x).' });
+        return;
+      }
+      mergedRisk.experimentalX250Enabled = false;
+      mergedRisk.maxLeverageCap = Math.min(mergedRisk.maxLeverageCap, MAX_LEVERAGE);
+      mergedRisk.defaultLeverage = Math.min(mergedRisk.defaultLeverage, mergedRisk.maxLeverageCap, MAX_LEVERAGE);
+      mergedRisk.maxNotionalUsd = Math.min(mergedRisk.maxNotionalUsd ?? MAX_NOTIONAL_USD, MAX_NOTIONAL_USD);
+      mergedRisk.targetNotionalUsd = Math.min(mergedRisk.targetNotionalUsd ?? mergedRisk.maxNotionalUsd, mergedRisk.maxNotionalUsd);
+      const comparison = await runBacktestComparison({
+        assets: parsed.data.assets,
+        timeframe: parsed.data.timeframe,
+        lookbackBars: parsed.data.lookbackBars,
+        initialCapitalUsd: parsed.data.initialCapitalUsd,
+        directionMode: parsed.data.directionMode ?? currentState.config.directionMode,
+        risk: mergedRisk,
+        includeAiReview: parsed.data.includeAiReview ?? false,
+      });
+      store.mutate((s) => {
+        const list = s.backtestRuns ?? [];
+        list.unshift(comparison.hybridAi, comparison.deterministic);
+        s.backtestRuns = list.slice(0, 12);
+      });
+      res.json({ ok: true, comparison, state: buildDashboardPayload(req) });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch historical data for comparison.',
+      });
+    }
+  });
+
+  // ===== Notification Worker & Webhooks (Preferences/Credentials protected: ADMIN) =====
   app.get('/api/alerts/status', (_req, res) => {
     res.json(alerts.getPublicStatus());
   });
@@ -1440,6 +1581,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     const schema = z.object({
       discordEnabled: z.boolean().optional(),
       telegramEnabled: z.boolean().optional(),
+      webhookEnabled: z.boolean().optional(),
       events: z
         .object({
           positionOpened: z.boolean().optional(),
@@ -1448,6 +1590,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
           riskBreach: z.boolean().optional(),
           emergencyShutdown: z.boolean().optional(),
           mainnetBlocked: z.boolean().optional(),
+          dailyPnlSummary: z.boolean().optional(),
           backtestComplete: z.boolean().optional(),
         })
         .optional(),
@@ -1491,8 +1634,48 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
   });
 
+  app.post('/api/alerts/webhook', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        webhookUrl: z.string().max(500).nullable(),
+        signingSecret: z.string().max(200).nullable().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid custom webhook request' });
+      return;
+    }
+    const result = alerts.setMemoryGenericWebhook(parsed.data.webhookUrl, parsed.data.signingSecret);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
+  });
+
+  app.post('/api/alerts/daily-summary', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({ channel: z.enum(['DISCORD', 'TELEGRAM', 'WEBHOOK']).optional() })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid channel parameter' });
+      return;
+    }
+    const summary = worker.buildDailyPnlSummary();
+    const records = await alerts.sendDailyPnlSummary(summary, {
+      force: true,
+      channel: parsed.data.channel,
+    });
+    res.json({ ok: true, summary, records, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
+  });
+
+  app.post('/api/alerts/queue/flush', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+    const flush = await alerts.flushQueue({ ignoreBackoff: true });
+    res.json({ ok: true, flush, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
+  });
+
   app.post('/api/alerts/test', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
-    const parsed = z.object({ channel: z.enum(['DISCORD', 'TELEGRAM']).optional() }).safeParse(req.body ?? {});
+    const parsed = z.object({ channel: z.enum(['DISCORD', 'TELEGRAM', 'WEBHOOK']).optional() }).safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid test channel' });
       return;
@@ -2037,6 +2220,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     stop: async () => {
       shuttingDown = true;
       await worker.stopLoopAndDrain(5_000);
+      alerts.stopWorker();
       market.stopStream();
       smartMoney.stopLoop();
       await db.close();
@@ -2072,7 +2256,12 @@ async function bootstrap() {
   process.on('SIGINT', () => void shutdown('SIGINT'));
 }
 
-if (process.env.GODS_SKIP_AUTO_BOOT !== 'true') {
+const isServerEntrypoint =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  Boolean(process.argv[1]?.endsWith('server.ts') || process.argv[1]?.endsWith('server.js'));
+
+if (isServerEntrypoint && process.env.GODS_SKIP_AUTO_BOOT !== 'true') {
   bootstrap().catch((err) => {
     logStructured('error', 'fatal_boot_error', {
       message: err instanceof Error ? err.message : 'Unknown boot error',

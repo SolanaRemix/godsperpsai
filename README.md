@@ -325,7 +325,7 @@ Canonical inventory verified against `server/env.ts`, `server/db.ts`, `server/gc
 
 1. Leave `ACTIVE_NETWORK=PAPER` and `MAINNET_EXECUTION_LOCK=true`.
 2. Start with `bun run dev` (development) or `NODE_ENV=production bun server.ts` (production single container).
-3. Verify `GET /api/health` -> `"mode":"PAPER"`, `"mainnetLock":true`, `"version":"1.5.2"`.
+3. Verify `GET /api/health` -> `"mode":"PAPER"`, `"mainnetLock":true`, `"version":"1.6.0-rc.1"`, `"region":"us-west1"`.
 4. All market data uses live Jupiter Perps telemetry while orders settle exclusively against the isolated `PAPER` equity & double-entry ledger.
 
 ---
@@ -334,15 +334,15 @@ Canonical inventory verified against `server/env.ts`, `server/db.ts`, `server/gc
 
 1. Ensure `WALLET_MASTER_KEY` (64 hex chars via `openssl rand -hex 32`) OR `GCP_KMS_KEY_RESOURCE` is set.
 2. In the UI, switch active network to `DEVNET`, register your `DEVNET` Smart Wallet (backed by real `@solana/web3.js` keypairs), and authorize a delegated session (`1h/4h/8h/24h`).
-3. Verify live genesis hash `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG` via `GET /api/network`.
-4. Only Devnet-isolated wallets and Jupiter/Solana allowlisted program IDs are accepted by `validateDelegatedSigningRequest`.
+3. Verify live genesis hash `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG` via `GET /api/network/status`.
+4. Only Devnet-isolated wallets and Jupiter/Solana allowlisted program IDs are accepted by `validateDelegatedSigningRequest` and preflight `POST /api/jupiter/simulate`.
 
 ---
 
 ## 17. Jupiter Perpetuals Integration Status
 
 - **Live Market Data**: `IMPLEMENTED & VERIFIED` — `server/jupiter.ts` queries `https://perps-api.jup.ag` (`SOL-PERP`, `BTC-PERP`, `ETH-PERP`) with graceful fallback status visibility when offline.
-- **Transaction Construction & Simulation**: `IMPLEMENTED` — Decodes Versioned/Legacy transactions (`server/signer.ts`), enforces Jupiter/System/Token/ComputeBudget program allowlists, and calls `simulateTransaction` prior to broadcast.
+- **Transaction Construction & Preflight Simulation**: `IMPLEMENTED & TESTED` — Decodes Versioned/Legacy transactions (`server/signer.ts`), enforces Jupiter/System/Token/ComputeBudget program allowlists + Solana cluster genesis hash verification, and exposes read-only `POST /api/jupiter/simulate` prior to any future broadcast.
 - **Real On-Chain Execution**: `DEVNET-GATED / MAINNET LOCKED` — `MAINNET_EXECUTION_LOCK=true` blocks any `MAINNET` execution at both API (`HTTP 403`) and `walletProvider` levels until live Devnet reconciliation and external audit pass.
 
 ---
@@ -389,11 +389,11 @@ Locked constants enforced server-side in `server/types.ts`, `server/risk.ts`, `s
 
 ## 21. Background Worker Architecture
 
-Set `WORKER_ROLE` per Cloud Run service:
+Set `WORKER_ROLE` per Cloud Run service or run the standalone headless entrypoint (`npm run worker` -> `server/workerMain.ts`):
 - `ALL` — Runs API + market stream + autopilot (local dev / single-container mode).
 - `API_SERVICE` — Serves REST API, SSE, and internal tick webhooks without continuous local loops.
-- `MARKET_WORKER` / `EXECUTION_WORKER` / `RECONCILIATION_WORKER` — Dedicated background role containers.
-- Cloud Scheduler ([`infra/gcp/cloud-scheduler.yaml`](./infra/gcp/cloud-scheduler.yaml)) triggers `/api/internal/workers/{market-tick|execution-tick|reconcile-tick}` using Google OIDC tokens + `X-Worker-Secret`. Each tick acquires a PostgreSQL distributed lease in `worker_execution_locks` so duplicate invocations return `HTTP 409` cleanly.
+- `MARKET_WORKER` / `EXECUTION_WORKER` / `RECONCILIATION_WORKER` — Dedicated background role containers (`AutopilotWorker.recoverAndResumeOnStartup()`, persistent PostgreSQL execution checkpoints, and `reconcileWithJupiterOnChain`).
+- Cloud Scheduler ([`infra/gcp/cloud-scheduler.yaml`](./infra/gcp/cloud-scheduler.yaml)) triggers `/api/internal/workers/{market-tick|execution-tick|reconcile-tick}` using cryptographically verified Google OIDC tokens (`WORKER_OIDC_AUDIENCE` / `WORKER_OIDC_SERVICE_ACCOUNT`) and/or `X-Worker-Secret`. Each tick acquires a PostgreSQL distributed lease in `worker_execution_locks` so duplicate invocations return `HTTP 409` cleanly.
 
 ---
 
@@ -425,9 +425,9 @@ Run migrations safely via `POST /api/db/migrate` (`OWNER` role) or `bun run scri
 
 | Workflow | Trigger | Actions |
 |---|---|---|
-| [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) | Push / PR to `main` | `bun install --frozen-lockfile`, `bun run lint`, `bun run test`, `bun run build`, secret/lock static checks, Docker image build & bounded 30s `/api/health` + `/api/ready` runtime verification (`version: 1.5.2`, `region: us-west1`, `mainnetLock: true`) |
-| [`.github/workflows/deploy-gcp.yml`](./.github/workflows/deploy-gcp.yml) | Manual `workflow_dispatch` (`development`/`staging`/`production`) | Keyless Workload Identity Federation (`id-token: write`), Artifact Registry push to `us-west1`, Cloud Run deploy for `gods-perps-api` + protected `gods-perps-workers` (`--no-allow-unauthenticated`), `/api/health` + `/api/ready` + `/api/gcp/status` checks, Firebase Hosting deploy |
-| [`.github/workflows/release.yml`](./.github/workflows/release.yml) | Manual `workflow_dispatch` (`PAPER_CERTIFICATION`) | Verifies `package.json` matches release `1.5.2`, runs full test/build + Docker verification, enforces `MAINNET_EXECUTION_LOCK=true`, attaches release evidence bundle |
+| [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) | Push / PR to `main` | `bun install --frozen-lockfile`, `bun run lint`, `bun run test`, `bun run build`, secret/lock static checks, Docker image build & bounded 30s `/api/health` + `/api/ready` runtime verification (`version: 1.6.0-rc.1`, `region: us-west1`, `mainnetLock: true`) |
+| [`.github/workflows/deploy-gcp.yml`](./.github/workflows/deploy-gcp.yml) | Manual `workflow_dispatch` (`development`/`staging`/`production`) | Keyless Workload Identity Federation (`id-token: write`), Artifact Registry push to `us-west1`, Cloud Run deploy for `gods-perps-api` + protected `gods-perps-workers` (`--no-allow-unauthenticated`), `/api/health` + `/api/ready` + `/api/gcp/status` checks, Firebase Hosting deploy (`VITE_FIREBASE_APP_CHECK_SITE_KEY`) |
+| [`.github/workflows/release.yml`](./.github/workflows/release.yml) | Manual `workflow_dispatch` (`PAPER`/`DEVNET`) | Verifies `package.json` matches release `1.6.0-rc.1`, runs `bun run certify` + Docker verification, enforces `MAINNET_EXECUTION_LOCK=true`, requires manual `devnet-verification` approval for `DEVNET` |
 
 ---
 
@@ -436,7 +436,8 @@ Run migrations safely via `POST /api/db/migrate` (`OWNER` role) or `bun run scri
 ```bash
 bun install --frozen-lockfile   # Install exact dependencies
 bun run lint                    # TypeScript strict typecheck (tsc --noEmit)
-bun run test                    # Automated unit, security, DB, KMS, risk & worker tests
+bun run test                    # Automated engine, security, Devnet, risk, KMS, App Check & worker tests
+bun run certify                 # Full lint + test suite + network preset assertions
 bun run build                   # Vite production frontend build (dist/)
 NODE_ENV=production bun server.ts  # Production server boot verification
 ```
@@ -446,7 +447,7 @@ NODE_ENV=production bun server.ts  # Production server boot verification
 ## 26. Production Deployment Instructions
 
 1. Confirm all secrets (`SESSION_SECRET`, `WORKER_DISPATCH_SECRET`, `SQL_PASSWORD` / `DATABASE_URL`) exist in Google Secret Manager.
-2. Confirm GitHub Environment (`production`) variables: `GCP_PROJECT_ID=flowing-camera-sskhn`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT`, `FIREBASE_PROJECT_ID=flowing-camera-sskhn`, `CLOUDSQL_INSTANCE_CONNECTION_NAME=flowing-camera-sskhn:us-west1:ai-studio-fb7fe249`, `GCP_KMS_KEY_RESOURCE` (if KMS-enabled).
+2. Confirm GitHub Environment (`production`) variables: `GCP_PROJECT_ID=flowing-camera-sskhn`, `GCP_REGION=us-west1`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_DEPLOY_SERVICE_ACCOUNT`, `CLOUDSQL_INSTANCE_CONNECTION=flowing-camera-sskhn:us-west1:ai-studio-fb7fe249`, and optional `VITE_FIREBASE_APP_CHECK_SITE_KEY`.
 3. Run `.github/workflows/ci.yml` to verify green build & container probes.
 4. Trigger `.github/workflows/deploy-gcp.yml` for `development` first -> verify `/api/ready` & `/api/db/health` -> promote to `production`.
 
@@ -456,23 +457,27 @@ NODE_ENV=production bun server.ts  # Production server boot verification
 
 - **`postgres_pool_error: Connection terminated unexpectedly`**: Normal when Cloud SQL closes idle TCP sockets; handled automatically via TCP keepalives (`idleTimeoutMillis: 10000`) and single-retry health check in `server/db.ts`. Verify `SQL_SSL` and `/cloudsql/...` socket mount if persistent.
 - **`REQUIRE_POSTGRES=true` boot exit**: PostgreSQL is unreachable or unconfigured while strict mode is enabled. Confirm Cloud SQL instance `ai-studio-fb7fe249` is running and `DATABASE_URL` or `SQL_*` secrets are mounted.
-- **`401` on `/api/internal/workers/*`**: Missing or mismatched `X-Worker-Secret` header or invalid Cloud Scheduler OIDC token.
+- **`401` on `/api/internal/workers/*`**: Missing or mismatched `X-Worker-Secret` header or invalid Cloud Scheduler OIDC token (`WORKER_OIDC_AUDIENCE`).
 - **`403` on Mainnet routes**: Expected behavior while `MAINNET_EXECUTION_LOCK=true`.
 - **`503` on `POST /api/wallets/register` (DEVNET/MAINNET)**: Set either `GCP_KMS_KEY_RESOURCE` (with Cloud KMS IAM permission) or `WALLET_MASTER_KEY` (`64` hex chars).
 
 ---
 
-## 28. Production Release Checklist
+## 28. Production Readiness & Release Checklist
 
-- [x] `bun install --frozen-lockfile`, `bun run lint`, `bun run test`, `bun run build` pass
+- **PAPER Mode**: **PRODUCTION-READY** (live market feeds, deterministic risk ceilings, persistent worker checkpoints, double-entry ledger, automated test suite verified).
+- **DEVNET Mode**: **CERTIFICATION-READY** (genesis-hash verified RPC health, isolated per-user wallets, Cloud KMS envelope vault, allowlist-guarded preflight `/api/jupiter/simulate`).
+- **MAINNET Mode**: **HARD-LOCKED (`MAINNET_EXECUTION_LOCK=true`)** pending independent external audit and explicit owner governance.
+
+- [x] `bun install --frozen-lockfile`, `bun run lint`, `bun run test`, `bun run certify`, `bun run build` pass locally
 - [x] `.dockerignore` removes `node_modules`, `.git`, local `.env.*`, `data/`, `backups/` from build context
 - [x] `us-west1` standardized across `server/env.ts`, `server/gcpKms.ts`, `firebase.json`, `dataconnect/dataconnect.yaml`, CI/CD, and `.env*.example`
-- [x] Cloud SQL `ai-studio-fb7fe249` (`39/39` tables) & Firebase Auth (`flowing-camera-sskhn`) connected
-- [x] `REQUIRE_POSTGRES=true` fail-closed boot guard implemented
+- [x] Cloud SQL `ai-studio-fb7fe249` (`39/39` tables) & Firebase Auth (`flowing-camera-sskhn`) connected; `REQUIRE_POSTGRES=true` fail-closed boot tested
+- [x] Firebase App Check client (`src/lib/firebase.ts` + `src/lib/api.ts`) + Cloud Scheduler OIDC verification (`server/firebaseAuth.ts`) + preflight `/api/jupiter/simulate` implemented & tested
 - [x] `MAINNET_EXECUTION_LOCK=true` enforced across code, Dockerfiles, Cloud Run, and workflows
-- [ ] Live Cloud KMS `GCP_KMS_KEY_RESOURCE` key ring created by owner in `us-west1`
-- [ ] GitHub WIF secrets configured & live CI/Deploy workflow green on `SolanaRemix/godsperpsai`
-- [ ] Live Devnet end-to-end Jupiter Perps execution & reconciliation verified
+- [ ] **Owner Action**: Create Cloud KMS `GCP_KMS_KEY_RESOURCE` (`bun scripts/provision-kms.ts --apply`), grant IAM, and verify `/api/internal/kms/health`
+- [ ] **Owner Action**: Configure GitHub WIF variables, register Firebase App Check reCAPTCHA Enterprise + authorized domains, and execute remote `.github/workflows/{ci,release,deploy-gcp}.yml`
+- [ ] **Owner Action**: Complete live Devnet end-to-end Jupiter Perps execution, external security audit, and dedicated Mainnet RPC provisioning before any future Mainnet governance review
 
 ---
 

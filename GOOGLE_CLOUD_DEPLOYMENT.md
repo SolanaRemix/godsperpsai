@@ -69,11 +69,21 @@ gcloud kms keys add-iam-policy-binding wallet-vault-kek \
 #    (uses migrations/001..007 sequentially inside a transaction)
 # POST /api/db/migrate (OWNER role) OR psql -f migrations/001_init.sql ... 007_v1_5_gcp_firebase_production.sql
 
-# 7. Deploy via keyless GitHub Actions Workload Identity Federation
+# 7. Configure GitHub Actions WIF variables & optional non-secret App Check site key:
+#    GCP_PROJECT_ID=flowing-camera-sskhn
+#    GCP_REGION=us-west1
+#    GCP_WORKLOAD_IDENTITY_PROVIDER=<provider resource name>
+#    GCP_DEPLOY_SERVICE_ACCOUNT=<deploy SA email>
+#    CLOUDSQL_INSTANCE_CONNECTION=flowing-camera-sskhn:us-west1:ai-studio-fb7fe249
+#    VITE_FIREBASE_APP_CHECK_SITE_KEY=<reCAPTCHA Enterprise public site key>
+
+# 8. Deploy via keyless GitHub Actions Workload Identity Federation
 #    Trigger .github/workflows/deploy-gcp.yml -> environment: development | staging | production + network_preset: PAPER | DEVNET | PRODUCTION
 ```
 
-## 4. Mandatory Release Safety Lock
-- `MAINNET_EXECUTION_LOCK="true"` and `ACTIVE_NETWORK="PAPER"` are enforced in `Dockerfile`, `infra/gcp/cloudrun-service.yaml`, `infra/gcp/presets/*.env.yaml`, `.env*.example`, and `.github/workflows/deploy-gcp.yml`.
-- Live Mainnet execution is NEVER enabled automatically during deployment.
+## 4. Cloud Scheduler OIDC & Remaining Manual Owner Actions
+- Configure `WORKER_OIDC_AUDIENCE` (deployed Cloud Run API/Worker URL) and `WORKER_OIDC_SERVICE_ACCOUNT` alongside Secret Manager `WORKER_DISPATCH_SECRET` so Cloud Scheduler (`infra/gcp/cloud-scheduler.yaml`) requests pass cryptographic OIDC + shared-secret verification.
+- In Firebase Console, add authorized domains and register reCAPTCHA Enterprise App Check on Web App `1:1028784174656:web:ffac66e47ed059dc0a51a5`.
+- Keep `MAINNET_EXECUTION_LOCK="true"` and `ACTIVE_NETWORK="PAPER"` in `Dockerfile`, `infra/gcp/cloudrun-service.yaml`, `infra/gcp/presets/*.env.yaml`, `.env*.example`, and `.github/workflows/deploy-gcp.yml`. Live Mainnet execution is NEVER enabled automatically during deployment.
+
 

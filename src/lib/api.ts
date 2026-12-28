@@ -8,9 +8,12 @@ import {
   AuthUserPublic,
   AutomationDurationHours,
   AutomationSessionState,
+  BacktestComparisonResult,
   BacktestRunResult,
+  BacktestStrategyMode,
   BacktestTimeframe,
   CollateralValidationResult,
+  WalkForwardValidationResult,
   DashboardState,
   DbHealthStatus,
   DirectionMode,
@@ -25,6 +28,8 @@ import {
   WalletProviderHealth,
   WithdrawalPreview,
 } from '../types';
+
+import { getFirebaseAppCheckToken } from './firebase';
 
 // Strictly in-memory session token storage (never localStorage or sessionStorage)
 let inMemoryAuthToken: string | null = null;
@@ -49,6 +54,13 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   };
   if (inMemoryAuthToken) {
     headers.Authorization = `Bearer ${inMemoryAuthToken}`;
+  }
+  const method = (init?.method ?? 'GET').toUpperCase();
+  if (method !== 'GET' && url.startsWith('/api/') && !url.startsWith('/api/internal/')) {
+    const appCheckToken = await getFirebaseAppCheckToken();
+    if (appCheckToken) {
+      headers['X-Firebase-AppCheck'] = appCheckToken;
+    }
   }
   const res = await fetch(url, {
     ...init,
@@ -280,9 +292,11 @@ export const api = {
       method: 'POST',
     }),
 
-  attemptMainnetOrder: (asset: AssetSymbol, side: TradeSide, sizeUsd: number) => {
+  attemptMainnetOrder: async (asset: AssetSymbol, side: TradeSide, sizeUsd: number) => {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (inMemoryAuthToken) headers.Authorization = `Bearer ${inMemoryAuthToken}`;
+    const appCheckToken = await getFirebaseAppCheckToken();
+    if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
     return fetch('/api/mainnet/attempt-order', {
       method: 'POST',
       headers,
@@ -320,6 +334,26 @@ export const api = {
     }>('/api/jupiter/rpc-check', {
       method: 'POST',
       body: JSON.stringify({ network }),
+    }),
+
+  simulateTransaction: (body: { serializedTxBase64: string; network?: NetworkMode }) =>
+    requestJson<{
+      ok: boolean;
+      mainnetLock: boolean;
+      rpcSource: 'ENV' | 'PUBLIC_DEFAULT' | 'PAPER';
+      simulation: {
+        simulated: boolean;
+        ok: boolean;
+        network: NetworkMode;
+        networkIdentityVerified: boolean;
+        programIdsFound: string[];
+        error: string | null;
+        logs: string[];
+        unitsConsumed: number | null;
+      };
+    }>('/api/jupiter/simulate', {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
 
   reconcileWorker: () =>
@@ -366,6 +400,7 @@ export const api = {
     lookbackBars: number;
     initialCapitalUsd: number;
     directionMode?: DirectionMode;
+    strategyMode?: BacktestStrategyMode;
     includeAiReview?: boolean;
     riskOverrides?: Partial<RiskConfig>;
   }) =>
@@ -374,9 +409,37 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  compareBacktest: (body: {
+    assets: AssetSymbol[];
+    timeframe: BacktestTimeframe;
+    lookbackBars: number;
+    initialCapitalUsd: number;
+    directionMode?: DirectionMode;
+    includeAiReview?: boolean;
+    riskOverrides?: Partial<RiskConfig>;
+  }) =>
+    requestJson<{ ok: boolean; comparison: BacktestComparisonResult; state: DashboardState }>('/api/backtest/compare', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  runWalkForward: (body: {
+    assets: AssetSymbol[];
+    timeframe: BacktestTimeframe;
+    lookbackBars: number;
+    initialCapitalUsd: number;
+    directionMode?: DirectionMode;
+    folds?: number;
+  }) =>
+    requestJson<{ ok: boolean; validation: WalkForwardValidationResult }>('/api/backtest/walk-forward', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
   updateAlertPreferences: (body: {
     discordEnabled?: boolean;
     telegramEnabled?: boolean;
+    webhookEnabled?: boolean;
     events?: Partial<Record<AlertEventKey, boolean>>;
   }) =>
     requestJson<{ ok: boolean; alerts: AlertStatusPublic; state: DashboardState }>('/api/alerts/preferences', {
@@ -394,6 +457,23 @@ export const api = {
     requestJson<{ ok: boolean; alerts: AlertStatusPublic; state: DashboardState }>('/api/alerts/telegram', {
       method: 'POST',
       body: JSON.stringify({ botToken, chatId }),
+    }),
+
+  setGenericWebhook: (webhookUrl: string | null, signingSecret?: string | null) =>
+    requestJson<{ ok: boolean; alerts: AlertStatusPublic; state: DashboardState }>('/api/alerts/webhook', {
+      method: 'POST',
+      body: JSON.stringify({ webhookUrl, signingSecret: signingSecret ?? null }),
+    }),
+
+  sendDailyPnlSummary: (channel?: AlertChannelType) =>
+    requestJson<{ ok: boolean; records: Array<{ channel: string; status: string; error: string | null }>; alerts: AlertStatusPublic; state: DashboardState }>('/api/alerts/daily-summary', {
+      method: 'POST',
+      body: JSON.stringify(channel ? { channel } : {}),
+    }),
+
+  flushAlertQueue: () =>
+    requestJson<{ ok: boolean; flush: { processed: number; sent: number; requeued: number; failed: number }; alerts: AlertStatusPublic; state: DashboardState }>('/api/alerts/queue/flush', {
+      method: 'POST',
     }),
 
   testAlert: (channel?: AlertChannelType) =>

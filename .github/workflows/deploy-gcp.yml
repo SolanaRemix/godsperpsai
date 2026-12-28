@@ -172,6 +172,8 @@ jobs:
 
       - name: Build & deploy Firebase Hosting (preview channel for dev/staging; live for owner-approved prod)
         if: ${{ inputs.deploy_hosting }}
+        env:
+          VITE_FIREBASE_APP_CHECK_SITE_KEY: ${{ vars.VITE_FIREBASE_APP_CHECK_SITE_KEY }}
         run: |
           PROJECT="${{ vars.GCP_PROJECT_ID || 'flowing-camera-sskhn' }}"
           bun install --frozen-lockfile

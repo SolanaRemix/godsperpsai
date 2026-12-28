@@ -51,6 +51,24 @@ spec:
               value: "__GCP_REGION__"
             - name: FIREBASE_PROJECT_ID
               value: "__GCP_PROJECT_ID__"
+            - name: FIREBASE_APP_ID
+              value: "1:1028784174656:web:ffac66e47ed059dc0a51a5"
+            - name: FIREBASE_APP_CHECK_ENFORCED
+              value: "true"
+            - name: SQL_HOST
+              value: "/cloudsql/__CLOUDSQL_CONN__"
+            - name: SQL_PORT
+              value: "5432"
+            - name: SQL_DB_NAME
+              value: "cloud_sql_development_database"
+            - name: SQL_SSL
+              value: "true"
+            - name: WALLET_ENCRYPTION_VERSION
+              value: "1"
+            - name: WORKER_OIDC_AUDIENCE
+              value: "__CLOUD_RUN_URL__"
+            - name: WORKER_OIDC_SERVICE_ACCOUNT
+              value: "__SCHEDULER_SA_EMAIL__"
             - name: JUPITER_PERPS_API_URL
               value: "https://perps-api.jup.ag"
             - name: SOLANA_DEVNET_RPC_URL
@@ -67,6 +85,12 @@ spec:
                 secretKeyRef:
                   name: gods-perps-worker-dispatch-secret
                   key: latest
+            # Mount SQL_USER, SQL_PASSWORD (or DATABASE_URL), GCP_KMS_KEY_RESOURCE, and dedicated SOLANA_RPC_URL via Secret Manager:
+            # - name: GCP_KMS_KEY_RESOURCE
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: gods-perps-kms-key-resource
+            #       key: latest
           startupProbe:
             httpGet:
               path: /api/health

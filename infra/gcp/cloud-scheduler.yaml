@@ -1,12 +1,12 @@
-# GODS PERPS AI V1.5.1 — Google Cloud Scheduler Durable Worker Triggers Template
+# GODS PERPS AI V1.6 — Google Cloud Scheduler Durable Worker Triggers Template
 # Render with your deployed values before applying:
 #   __CLOUD_RUN_URL__      e.g. https://gods-perps-api-<service-hash>.a.run.app
 #   __GCP_REGION__         e.g. us-west1
 #   __SCHEDULER_SA_EMAIL__ dedicated Cloud Scheduler invoker service account
 # Never relies on a long-lived browser HTTP connection for 1h/4h/8h/24h automation sessions.
-# Each trigger authenticates via Google Cloud OIDC token (and/or Secret Manager X-Worker-Secret
-# injected at deploy time) and acquires a PostgreSQL distributed lock (`worker_execution_locks`)
-# so duplicate runs never double-execute.
+# Each trigger authenticates via Google Cloud OIDC token (verified against WORKER_OIDC_AUDIENCE
+# + WORKER_OIDC_SERVICE_ACCOUNT or Secret Manager X-Worker-Secret) and acquires a PostgreSQL
+# distributed lock (`worker_execution_locks`) so duplicate runs never double-execute.
 jobs:
   - name: gods-perps-market-tick
     region: __GCP_REGION__

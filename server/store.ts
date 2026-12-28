@@ -307,7 +307,7 @@ export function createInitialReleaseGates(): ReleaseGate[] {
       description: 'Independent audit confirming KMS/HSM encrypted storage, no browser keys, restricted spending limits, and revocation.',
       status: 'BLOCKED',
       verifiedAt: null,
-      evidence: 'Policy guard implemented in server/signer.ts. External HSM/KMS signer key reference and independent review pending.',
+      evidence: 'Policy guard, program allowlist, and GCP_KMS_ENVELOPE wrapping implemented in server/signer.ts & server/walletVault.ts (audit package in SECURITY.md, WALLET_SECURITY.md, WALLET_ACCEPTANCE_EVIDENCE.md). Blocked pending owner Cloud KMS provisioning (GCP_KMS_KEY_RESOURCE) and independent external security sign-off.',
       blocksMainnet: true,
     },
     {
@@ -317,7 +317,7 @@ export function createInitialReleaseGates(): ReleaseGate[] {
       description: 'Preflight simulateTransaction succeeds on Solana Mainnet RPC for open/increase/decrease/close.',
       status: 'BLOCKED',
       verifiedAt: null,
-      evidence: 'Blocked until dedicated SOLANA_RPC_URL and TRADING_SIGNER_PUBKEY are configured.',
+      evidence: 'Read-only preflight simulateTransaction endpoint (/api/jupiter/simulate) enforces program allowlists and Solana cluster genesis-hash verification before simulation. Blocked until dedicated SOLANA_RPC_URL, funded signer pubkey, and live Mainnet RPC preflight succeed.',
       blocksMainnet: true,
     },
     {
@@ -327,7 +327,7 @@ export function createInitialReleaseGates(): ReleaseGate[] {
       description: 'Verified canary mainnet trade executed with strict notional cap under owner supervision.',
       status: 'BLOCKED',
       verifiedAt: null,
-      evidence: 'Blocked by MAINNET_EXECUTION_LOCK=true.',
+      evidence: 'Hard-locked by MAINNET_EXECUTION_LOCK=true across API, presets, Risk Engine, and SmartWallet vault. Unlocks only after independent audit, Devnet verification, and explicit owner governance.',
       blocksMainnet: true,
     },
     {
@@ -337,7 +337,7 @@ export function createInitialReleaseGates(): ReleaseGate[] {
       description: 'On-chain signature confirmation at finalized commitment verified before state transition.',
       status: 'BLOCKED',
       verifiedAt: null,
-      evidence: 'Paper confirmation path tested. Live finalized confirmation awaits canary execution.',
+      evidence: 'Signature confirmation polling at finalized commitment and discrepancy detection implemented in server/jupiter.ts. Live confirmation awaits Gate 4 canary execution.',
       blocksMainnet: true,
     },
     {
@@ -347,7 +347,7 @@ export function createInitialReleaseGates(): ReleaseGate[] {
       description: 'PDA Position account decoded and reconciled directly from Solana Mainnet RPC.',
       status: 'IMPLEMENTED',
       verifiedAt: null,
-      evidence: 'Read-only RPC lookup implemented in server/jupiter.ts. Awaiting funded signer wallet read-back test.',
+      evidence: 'Read-only RPC lookup & startup reconciliation implemented in server/jupiter.ts & server/worker.ts. Awaiting funded signer wallet read-back verification.',
       blocksMainnet: true,
     },
     {
@@ -357,7 +357,7 @@ export function createInitialReleaseGates(): ReleaseGate[] {
       description: 'Take-profit and stop-loss orders trigger reliably on-chain or via Jupiter TPSL request accounts.',
       status: 'TESTED',
       verifiedAt: null,
-      evidence: 'Verified in Paper mode worker loop & unit tests. Live on-chain TPSL execution blocked.',
+      evidence: 'Verified in Paper mode worker loop, startup reconciliation, and automated risk/worker suite (tests/risk-engine-and-worker.test.ts). Live on-chain TPSL execution remains Mainnet-locked.',
       blocksMainnet: true,
     },
     {
@@ -367,7 +367,7 @@ export function createInitialReleaseGates(): ReleaseGate[] {
       description: 'Autonomous exit closes positions and verifies zero remaining size before reopening.',
       status: 'TESTED',
       verifiedAt: null,
-      evidence: 'Verified in deterministic state machine tests and Paper mode lifecycle.',
+      evidence: 'Verified in deterministic state machine tests, PAPER mode lifecycle, and persistent worker checkpoint restart recovery.',
       blocksMainnet: true,
     },
     {
@@ -480,6 +480,7 @@ export function createDefaultState(now = Date.now()): PersistedState {
     alertPreferences: {
       discordEnabled: true,
       telegramEnabled: true,
+      webhookEnabled: true,
       events: {
         positionOpened: true,
         positionClosed: true,
@@ -487,6 +488,7 @@ export function createDefaultState(now = Date.now()): PersistedState {
         riskBreach: true,
         emergencyShutdown: true,
         mainnetBlocked: true,
+        dailyPnlSummary: true,
         backtestComplete: false,
       },
     },

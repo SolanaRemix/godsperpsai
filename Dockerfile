@@ -1,4 +1,4 @@
-# GODS PERPS AI V1.5.1 — Bun-Compatible Reproducible Multi-Stage Cloud Run Dockerfile
+# GODS PERPS AI V1.6 — Bun-Compatible Reproducible Multi-Stage Cloud Run Dockerfile
 FROM oven/bun:1.4-alpine AS builder
 WORKDIR /app
 

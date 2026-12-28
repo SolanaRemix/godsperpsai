@@ -16,7 +16,7 @@ import {
   computeRiskTelemetry,
   evaluateTradeRisk,
 } from './risk.ts';
-import { AlertWebhookService } from './alerts.ts';
+import { AlertWebhookService, DailyPnlSummaryInput } from './alerts.ts';
 import { SmartMoneyProvider } from './smartMoney.ts';
 import { DurableStore, getTodayUtcKey } from './store.ts';
 import {
@@ -626,6 +626,34 @@ export class AutopilotWorker {
     };
   }
 
+  buildDailyPnlSummary(dayKeyOverride?: string): DailyPnlSummaryInput {
+    const s = this.store.getState();
+    const dayKey = dayKeyOverride ?? s.capital.realizedProfitDayKey ?? getTodayUtcKey();
+    const closedOnDay = s.positions.filter(
+      (p) =>
+        p.status === 'CLOSED' &&
+        p.closedAt !== null &&
+        getTodayUtcKey(p.closedAt) === dayKey
+    );
+    const winsToday = closedOnDay.filter((p) => (p.realizedPnlUsd ?? 0) > 0).length;
+    const lossesToday = closedOnDay.filter((p) => (p.realizedPnlUsd ?? 0) <= 0).length;
+    const openPositionsCount = s.positions.filter((p) => p.status !== 'CLOSED').length;
+    return {
+      dayKey,
+      network: s.activeNetwork ?? s.config.requestedMode,
+      realizedPnlUsd: Number(s.capital.realizedProfitTodayUsd.toFixed(2)),
+      unrealizedPnlUsd: Number(s.capital.unrealizedPnlUsd.toFixed(2)),
+      totalEquityUsd: Number(computeEquityUsd(s.capital).toFixed(2)),
+      drawdownPct: s.capital.currentDrawdownPct,
+      openPositionsCount,
+      tradesClosedToday: closedOnDay.length,
+      winsToday,
+      lossesToday,
+      feesPaidTotalUsd: Number(s.capital.totalFeesPaidUsd.toFixed(2)),
+      consecutiveLosses: s.capital.consecutiveLosses,
+    };
+  }
+
   private scheduleNextMonitor() {
     if (!this.running) return;
     if (this.monitorTimer) clearTimeout(this.monitorTimer);
@@ -1166,14 +1194,36 @@ export class AutopilotWorker {
     const toClose: Array<{ positionId: string; price: number; reason: string }> = [];
     const toPartialClose: Array<{ positionId: string; fraction: number; price: number; reason: string }> = [];
     const protectionEvents: Array<{ asset: AssetSymbol; message: string; data: Record<string, unknown> }> = [];
+    let rolloverSummaryToSend: DailyPnlSummaryInput | null = null;
 
     this.store.mutate((s) => {
       if (s.positions.some((p) => p.status !== 'CLOSED')) {
         s.worker.lifecycleState = 'EXIT_EVALUATION';
       }
-      // Daily rollover check
+      // Daily rollover check (capture previous UTC day summary before resetting counters)
       const today = getTodayUtcKey(now);
       if (s.capital.realizedProfitDayKey !== today) {
+        const prevDayKey = s.capital.realizedProfitDayKey;
+        const closedPrevDay = s.positions.filter(
+          (p) =>
+            p.status === 'CLOSED' &&
+            p.closedAt !== null &&
+            getTodayUtcKey(p.closedAt) === prevDayKey
+        );
+        rolloverSummaryToSend = {
+          dayKey: prevDayKey,
+          network: s.activeNetwork ?? s.config.requestedMode,
+          realizedPnlUsd: Number(s.capital.realizedProfitTodayUsd.toFixed(2)),
+          unrealizedPnlUsd: Number(s.capital.unrealizedPnlUsd.toFixed(2)),
+          totalEquityUsd: Number(computeEquityUsd(s.capital).toFixed(2)),
+          drawdownPct: s.capital.currentDrawdownPct,
+          openPositionsCount: s.positions.filter((p) => p.status !== 'CLOSED').length,
+          tradesClosedToday: closedPrevDay.length,
+          winsToday: closedPrevDay.filter((p) => (p.realizedPnlUsd ?? 0) > 0).length,
+          lossesToday: closedPrevDay.filter((p) => (p.realizedPnlUsd ?? 0) <= 0).length,
+          feesPaidTotalUsd: Number(s.capital.totalFeesPaidUsd.toFixed(2)),
+          consecutiveLosses: s.capital.consecutiveLosses,
+        };
         s.capital.realizedProfitDayKey = today;
         s.capital.realizedProfitTodayUsd = 0;
       }
@@ -1356,6 +1406,10 @@ export class AutopilotWorker {
           : 0;
     });
 
+    if (rolloverSummaryToSend && this.alerts) {
+      void this.alerts.sendDailyPnlSummary(rolloverSummaryToSend);
+    }
+
     for (const ev of protectionEvents) {
       this.store.appendAudit({
         category: 'RISK_INTERVENTION',
@@ -1364,6 +1418,15 @@ export class AutopilotWorker {
         message: ev.message,
         data: ev.data,
       });
+      if (this.alerts) {
+        void this.alerts.dispatch({
+          eventKey: 'stopLossOrTakeProfit',
+          severity: 'INFO',
+          title: `Risk Protection Updated · ${ev.asset}`,
+          body: ev.message,
+          dedupeKey: `protection:${ev.asset}:${ev.message.slice(0, 40)}`,
+        });
+      }
     }
 
     const closingIds = new Set(toClose.map((c) => c.positionId));

@@ -604,7 +604,7 @@ export interface ProtocolMetadata {
   }>;
 }
 
-export type AlertChannelType = 'DISCORD' | 'TELEGRAM';
+export type AlertChannelType = 'DISCORD' | 'TELEGRAM' | 'WEBHOOK';
 
 export type AlertEventKey =
   | 'positionOpened'
@@ -613,11 +613,13 @@ export type AlertEventKey =
   | 'riskBreach'
   | 'emergencyShutdown'
   | 'mainnetBlocked'
+  | 'dailyPnlSummary'
   | 'backtestComplete';
 
 export interface AlertPreferences {
   discordEnabled: boolean;
   telegramEnabled: boolean;
+  webhookEnabled?: boolean;
   events: Record<AlertEventKey, boolean>;
 }
 
@@ -628,10 +630,24 @@ export interface AlertDeliveryRecord {
   eventKey: AlertEventKey | 'test';
   severity: 'INFO' | 'WARN' | 'RISK' | 'CRITICAL' | 'BLOCKED';
   title: string;
-  status: 'SENT' | 'FAILED' | 'SKIPPED';
+  status: 'QUEUED' | 'SENT' | 'RETRYING' | 'FAILED' | 'SKIPPED';
   httpStatus: number | null;
   latencyMs: number | null;
+  attempts?: number;
+  maxAttempts?: number;
   error: string | null;
+}
+
+export interface NotificationWorkerStats {
+  workerRunning: boolean;
+  queueDepth: number;
+  sentCount: number;
+  retriedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  dedupedCount: number;
+  lastDispatchAt: number | null;
+  lastDailySummaryDayKey: string | null;
 }
 
 export interface AlertStatusPublic {
@@ -643,10 +659,16 @@ export interface AlertStatusPublic {
   telegramSource: 'ENV' | 'MEMORY' | 'NONE';
   telegramBotMasked: string | null;
   telegramChatMasked: string | null;
+  webhookConfigured?: boolean;
+  webhookSource?: 'ENV' | 'MEMORY' | 'NONE';
+  webhookMasked?: string | null;
+  webhookSigningEnabled?: boolean;
+  worker?: NotificationWorkerStats;
   history: AlertDeliveryRecord[];
 }
 
 export type BacktestTimeframe = '15m' | '1h' | '4h';
+export type BacktestStrategyMode = 'DETERMINISTIC' | 'HYBRID_AI';
 
 export interface BacktestTrade {
   id: string;
@@ -660,6 +682,13 @@ export interface BacktestTrade {
   sizeUsd: number;
   leverage: number;
   feesUsd: number;
+  fundingPaidUsd?: number;
+  borrowFeeUsd?: number;
+  slippageBpsApplied?: number;
+  volatilityPctAtEntry?: number;
+  volatilityRegimeAtEntry?: 'LOW' | 'NORMAL' | 'ELEVATED' | 'EXTREME';
+  fundingBps8hAtEntry?: number;
+  aiConfidenceAdjusted?: number;
   netPnlUsd: number;
   returnPct: number;
   closeReason: string;
@@ -671,16 +700,30 @@ export interface BacktestEquityPoint {
   equityUsd: number;
   drawdownPct: number;
   benchmarkEquityUsd: number;
+  volatilityPct?: number;
+  fundingBps8h?: number;
 }
 
 export interface BacktestAssetSummary {
   asset: AssetSymbol;
   source: string;
+  fundingSource?: 'LIVE_BINANCE_FUNDING' | 'MODELED_FROM_VOLATILITY';
   bars: number;
   trades: number;
   winRatePct: number;
   netPnlUsd: number;
   buyAndHoldPct: number;
+  avgAnnualizedVolPct?: number;
+  avgFundingBps8h?: number;
+  totalFundingPaidUsd?: number;
+}
+
+export interface BacktestVolatilityBucket {
+  regime: 'LOW' | 'NORMAL' | 'ELEVATED' | 'EXTREME';
+  trades: number;
+  winRatePct: number;
+  netPnlUsd: number;
+  avgReturnPct: number;
 }
 
 export interface BacktestAIReview {
@@ -696,9 +739,12 @@ export interface BacktestAIReview {
 export interface BacktestRunResult {
   id: string;
   createdAt: number;
+  strategyMode?: BacktestStrategyMode;
   assets: AssetSymbol[];
   timeframe: BacktestTimeframe;
   lookbackBars: number;
+  dateRangeStart?: number | null;
+  dateRangeEnd?: number | null;
   initialCapitalUsd: number;
   finalEquityUsd: number;
   totalReturnUsd: number;
@@ -714,17 +760,73 @@ export interface BacktestRunResult {
   shortWinRatePct: number;
   profitFactor: number | null;
   expectancyUsd: number;
+  avgWinUsd?: number;
+  avgLossUsd?: number;
+  payoffRatio?: number | null;
+  maxConsecutiveWins?: number;
+  maxConsecutiveLosses?: number;
   maxDrawdownPct: number;
   sharpeRatio: number | null;
+  sortinoRatio?: number | null;
+  calmarRatio?: number | null;
+  avgAnnualizedVolPct?: number;
+  peakAnnualizedVolPct?: number;
+  totalFundingPaidUsd?: number;
   totalFeesUsd: number;
   avgBarsHeld: number;
   signalsEvaluated: number;
   signalsRejected: number;
+  aiFilteredSignals?: number;
   rejectionBreakdown: Record<string, number>;
+  volatilityBreakdown?: BacktestVolatilityBucket[];
   assetSummaries: BacktestAssetSummary[];
   equityCurve: BacktestEquityPoint[];
   trades: BacktestTrade[];
   aiReview: BacktestAIReview;
+}
+
+export interface BacktestComparisonResult {
+  createdAt: number;
+  assets: AssetSymbol[];
+  timeframe: BacktestTimeframe;
+  lookbackBars: number;
+  deterministic: BacktestRunResult;
+  hybridAi: BacktestRunResult;
+  deltas: {
+    returnPctDelta: number;
+    winRatePctDelta: number;
+    maxDrawdownPctDelta: number;
+    sharpeDelta: number | null;
+    tradesDelta: number;
+  };
+}
+
+export interface WalkForwardFoldResult {
+  foldIndex: number;
+  trainBars: number;
+  testBars: number;
+  inSampleReturnPct: number;
+  outOfSampleReturnPct: number;
+  inSampleWinRatePct: number;
+  outOfSampleWinRatePct: number;
+  outOfSampleTrades: number;
+  outOfSampleExpectancyUsd: number;
+  outOfSampleMaxDrawdownPct: number;
+  outOfSampleSharpe: number | null;
+}
+
+export interface WalkForwardValidationResult {
+  assets: AssetSymbol[];
+  timeframe: BacktestTimeframe;
+  folds: WalkForwardFoldResult[];
+  aggregateOosReturnPct: number;
+  aggregateOosWinRatePct: number;
+  aggregateOosTrades: number;
+  aggregateOosExpectancyUsd: number;
+  aggregateOosMaxDrawdownPct: number;
+  overfittingRatio: number | null;
+  passedValidation: boolean;
+  notes: string[];
 }
 
 export interface DashboardState {

@@ -80,4 +80,31 @@
 | GitHub WIF variables & live remote workflow run | **OWNER ACTION** | Set `GCP_PROJECT_ID`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_DEPLOY_SERVICE_ACCOUNT` in GitHub |
 | `MAINNET_EXECUTION_LOCK=true` safety enforcement | **LOCKED BY POLICY** | Visually disabled in UI (`NetworkBadge.tsx`) and `HTTP 403` blocked across API & vault |
 
+---
+
+## V1.6.0-rc.1 Production Gap Closure & Readiness Matrix (2026-12-27)
+
+### Production Readiness Verdict
+- **PAPER Mode**: **PRODUCTION-READY** (real live market feeds, deterministic risk limits, persistent worker execution checkpoints, double-entry ledger, automated test suite passing).
+- **DEVNET Mode**: **CERTIFICATION-READY** (genesis-hash verified RPC health, isolated per-user Ed25519 wallets, KMS envelope vault, allowlist-guarded preflight `/api/jupiter/simulate`, awaiting owner KMS keyring + live Devnet run).
+- **MAINNET Mode**: **HARD-LOCKED (`MAINNET_EXECUTION_LOCK=true`)** until independent signer audit, live KMS/dedicated RPC/simulation verification, and explicit owner governance release.
+
+### Gap Closure Additions (2026-12-27)
+| Capability | Status | Evidence |
+|---|---|---|
+| Headless Background Execution Worker & Startup Reconciliation | **VERIFIED** | `server/workerMain.ts`, `server/worker.ts`, `AutopilotWorker.recoverAndResumeOnStartup()`, `reconcileWithJupiterOnChain` |
+| Deterministic Risk Engine + Worker Integration Suite | **VERIFIED** | `tests/risk-engine-and-worker.test.ts` (daily loss halt, streak cooldown, RPC circuit breaker, kill switch, checkpoint resume) |
+| Firebase App Check Client + Server Wiring | **VERIFIED** | `src/lib/firebase.ts` (`ReCaptchaEnterpriseProvider`), `src/lib/api.ts` (`X-Firebase-AppCheck`), `server/firebaseAuth.ts` (`FIREBASE_APP_CHECK_ENFORCED=true` tested fail-closed) |
+| Preflight Transaction Simulation Endpoint (`POST /api/jupiter/simulate`) | **VERIFIED** | Program allowlist + cluster genesis-hash verification + audit logging tested in `tests/devnet-verification.test.ts` |
+| Cloud Scheduler Google OIDC Verification & Readiness Metadata | **VERIFIED** | `verifyGoogleOidcTokenWithCerts` in `server/firebaseAuth.ts`, wired into `/api/internal/workers/*` & `/api/internal/kms/health`; `region: us-west1` + `kmsConfigured` + `appCheckEnforced` in probes |
+| Fail-Closed `REQUIRE_POSTGRES=true` Boot & Cloud Run Alignment | **VERIFIED** | Tested fail-closed rejection in `tests/devnet-verification.test.ts`; aligned `infra/gcp/cloudrun-service.yaml`, `cloud-scheduler.yaml`, and `.env*.example` |
+
+### Remaining Manual Owner Actions (External Cloud / GitHub Infrastructure Only)
+Because the AI Studio workspace does not expose `gcloud`, `docker`, `gh`, or `.git`, the following external steps require execution from the owner's authenticated workstation / cloud consoles:
+1. **Cloud KMS Provisioning (`us-west1`)**: Run `bun scripts/provision-kms.ts --apply`, grant `roles/cloudkms.cryptoKeyEncrypterDecrypter` to the Cloud Run runtime service account, bind `GCP_KMS_KEY_RESOURCE` in Secret Manager, and confirm `POST /api/internal/kms/health` returns `status: "HEALTHY"`.
+2. **GitHub Workload Identity Federation & Remote Workflows**: Configure `GCP_PROJECT_ID=flowing-camera-sskhn`, `GCP_REGION=us-west1`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_DEPLOY_SERVICE_ACCOUNT`, and `CLOUDSQL_INSTANCE_CONNECTION=flowing-camera-sskhn:us-west1:ai-studio-fb7fe249` in GitHub Settings, then run `.github/workflows/ci.yml`, `.github/workflows/release.yml` (`PAPER` then `DEVNET`), and `.github/workflows/deploy-gcp.yml`.
+3. **Firebase Auth & App Check Console**: Add Cloud Run + Hosting + preview authorized domains in Firebase Auth, register a **reCAPTCHA Enterprise** site key on Web App `1:1028784174656:web:ffac66e47ed059dc0a51a5`, and supply `VITE_FIREBASE_APP_CHECK_SITE_KEY` as a GitHub repo variable before enabling production App Check enforcement.
+4. **External Security Audit & Dedicated RPC (Before Any Future Mainnet Review)**: Commission independent review of `SECURITY.md`, `WALLET_SECURITY.md`, and `WALLET_ACCEPTANCE_EVIDENCE.md`, and configure dedicated `SOLANA_RPC_URL` in Secret Manager (`MAINNET_EXECUTION_LOCK=true` stays enforced).
+
+
 

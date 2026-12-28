@@ -6,6 +6,7 @@ import { UserRole } from './types.ts';
 
 const FIREBASE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+const GOOGLE_OAUTH_CERTS_URL = 'https://www.googleapis.com/oauth2/v1/certs';
 
 export interface VerifiedFirebaseToken {
   uid: string;
@@ -307,3 +308,147 @@ export async function verifyAppCheckToken(
     };
   }
 }
+
+export interface VerifiedGoogleOidcToken {
+  email: string | null;
+  emailVerified: boolean;
+  sub: string;
+  aud: string;
+  iss: string;
+  expiresAt: number;
+  issuedAt: number;
+}
+
+let googleOauthCertCache: CertCache | null = null;
+
+async function fetchGoogleOauthPublicCerts(now = Date.now()): Promise<Record<string, string>> {
+  if (googleOauthCertCache && now < googleOauthCertCache.expiresAt) {
+    return googleOauthCertCache.certs;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(GOOGLE_OAUTH_CERTS_URL, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch Google OAuth X.509 certs (HTTP ${res.status})`);
+    }
+    const certs = (await res.json()) as Record<string, string>;
+    const maxAgeSec = parseMaxAgeSeconds(res.headers.get('cache-control'));
+    googleOauthCertCache = {
+      certs,
+      expiresAt: now + maxAgeSec * 1000,
+    };
+    return certs;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function normalizeAudience(aud: string): string {
+  return aud.trim().replace(/\/+$/, '');
+}
+
+/**
+ * Cryptographically verifies a Google Cloud Scheduler / IAM OIDC Bearer JWT
+ * against Google OAuth2 X.509 certificates. Fails closed on missing/mismatched
+ * audience, issuer, signature, expiry, or service account email.
+ */
+export function verifyGoogleOidcTokenWithCerts(
+  idToken: string,
+  certs: Record<string, string>,
+  options: {
+    expectedAudience: string;
+    expectedEmail?: string;
+    nowMs?: number;
+  }
+): VerifiedGoogleOidcToken | null {
+  const expectedAudience = normalizeAudience(options.expectedAudience);
+  if (!idToken || !expectedAudience) return null;
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+
+  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerB64);
+  if (!header || header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    return null;
+  }
+  const certPem = certs[header.kid];
+  if (!certPem) return null;
+
+  const payload = decodeBase64UrlJson<Record<string, unknown>>(payloadB64);
+  if (!payload) return null;
+
+  const nowSec = Math.floor((options.nowMs ?? Date.now()) / 1000);
+  const exp = Number(payload.exp);
+  const iat = Number(payload.iat);
+  const iss = typeof payload.iss === 'string' ? payload.iss.trim() : '';
+  const aud = typeof payload.aud === 'string' ? normalizeAudience(payload.aud) : '';
+  const sub = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+  const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : null;
+  const emailVerified = Boolean(payload.email_verified);
+
+  if (iss !== 'https://accounts.google.com' && iss !== 'accounts.google.com') return null;
+  if (!aud || aud !== expectedAudience) return null;
+  if (!sub || sub.length > 128) return null;
+  if (!Number.isFinite(exp) || exp <= nowSec) return null;
+  if (!Number.isFinite(iat) || iat > nowSec + 300) return null;
+
+  const expectedEmail = (options.expectedEmail ?? '').trim().toLowerCase();
+  if (expectedEmail && (!emailVerified || email !== expectedEmail)) {
+    return null;
+  }
+
+  try {
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`, 'utf8');
+    verifier.end();
+    const sigBuf = Buffer.from(sigB64, 'base64url');
+    if (!verifier.verify(certPem, sigBuf)) return null;
+  } catch {
+    return null;
+  }
+
+  return {
+    email,
+    emailVerified,
+    sub,
+    aud,
+    iss,
+    expiresAt: exp,
+    issuedAt: iat,
+  };
+}
+
+export async function verifyGoogleOidcToken(
+  idToken: string,
+  options?: { expectedAudience?: string; expectedEmail?: string; nowMs?: number }
+): Promise<VerifiedGoogleOidcToken | null> {
+  const expectedAudience = (
+    options?.expectedAudience ??
+    process.env.WORKER_OIDC_AUDIENCE ??
+    ''
+  ).trim();
+  if (!expectedAudience) return null;
+  const expectedEmail = (
+    options?.expectedEmail ??
+    process.env.WORKER_OIDC_SERVICE_ACCOUNT ??
+    ''
+  ).trim();
+  try {
+    const certs = await fetchGoogleOauthPublicCerts(options?.nowMs);
+    return verifyGoogleOidcTokenWithCerts(idToken, certs, {
+      expectedAudience,
+      expectedEmail: expectedEmail || undefined,
+      nowMs: options?.nowMs,
+    });
+  } catch (err) {
+    logStructured('warn', 'google_oidc_verify_error', {
+      message: err instanceof Error ? err.message : 'unknown',
+    });
+    return null;
+  }
+}
+
