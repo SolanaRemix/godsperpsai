@@ -351,6 +351,7 @@ export interface CapitalState {
   lastClosedAt: number | null;
   dailyNotionalUsedUsd: number;
   dailyNotionalDayKey: string;
+  dayStartEquityUsd?: number;
 }
 
 export type AuditSeverity = 'INFO' | 'WARN' | 'RISK' | 'CRITICAL' | 'BLOCKED';
@@ -431,6 +432,9 @@ export interface WorkerHealth {
 export interface RiskTelemetrySnapshot {
   dailyLossUsd: number;
   dailyLossPct: number;
+  dailyDrawdownUsd?: number;
+  dailyDrawdownPct?: number;
+  dailyDrawdownBreached?: boolean;
   maxDailyLossPct: number;
   dailyLossRemainingPct: number;
   dailyLossBreached: boolean;
@@ -737,8 +741,8 @@ export interface NetworkPresetSpec {
 
 export interface NetworkStatusPublic {
   activeNetwork: NetworkMode;
-  mainnetLock: true;
-  lockReason: string;
+  mainnetLock: boolean;
+  lockReason: string | null;
   devnetProgramExecutable: boolean | null;
   devnetRpcConfigured: boolean;
   devnetRpcSource: 'ENV' | 'PUBLIC_DEFAULT';
@@ -783,8 +787,8 @@ export interface DbHealthStatus {
 
 export interface PersistedState {
   schemaVersion: number;
-  mainnetLock: true; // Compile-time and runtime immutable lock until owner release gate sign-off
-  ownerApprovedMainnet: false;
+  mainnetLock: boolean;
+  ownerApprovedMainnet: boolean;
   activeNetwork?: NetworkMode;
   config: AutopilotConfig;
   capital: CapitalState;

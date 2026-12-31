@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import {
   ArrowDownRight,
   ArrowUpRight,
+  ChevronDown,
+  ChevronUp,
   Clock,
   ListChecks,
   Lock,
@@ -10,6 +12,8 @@ import {
   Play,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
   Square,
   Zap,
 } from 'lucide-react';
@@ -32,6 +36,46 @@ interface OverviewViewProps {
   onOpenWizard?: () => void;
 }
 
+interface ProfitPreset {
+  id: 'steady' | 'balanced' | 'turbo';
+  label: string;
+  summary: string;
+  defaultLeverage: number;
+  maxLeverageCap: number;
+  minConfidenceScore: number;
+  reinvestRealizedProfitPct: number;
+}
+
+const PROFIT_PRESETS: ProfitPreset[] = [
+  {
+    id: 'steady',
+    label: 'Steady Compound · 2x',
+    summary: 'Conservative entries · 75% profit compounding',
+    defaultLeverage: 2,
+    maxLeverageCap: 3,
+    minConfidenceScore: 68,
+    reinvestRealizedProfitPct: 75,
+  },
+  {
+    id: 'balanced',
+    label: 'Smart Profit · 3x',
+    summary: 'Balanced Jupiter Perps edge · 85% compounding',
+    defaultLeverage: 3,
+    maxLeverageCap: 5,
+    minConfidenceScore: 62,
+    reinvestRealizedProfitPct: 85,
+  },
+  {
+    id: 'turbo',
+    label: 'Max Profit · 5x Cap',
+    summary: 'High-conviction momentum · 100% compounding',
+    defaultLeverage: 4,
+    maxLeverageCap: 5,
+    minConfidenceScore: 58,
+    reinvestRealizedProfitPct: 100,
+  },
+];
+
 function fmtCountdown(msRemaining: number): string {
   const totalSec = Math.max(0, Math.floor(msRemaining / 1000));
   const hrs = Math.floor(totalSec / 3600);
@@ -48,6 +92,7 @@ export function OverviewView({
   onOpenWizard,
 }: OverviewViewProps) {
   const [busy, setBusy] = useState(false);
+  const [proOpen, setProOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [selectedDuration, setSelectedDuration] = useState<AutomationDurationHours>(4);
   const [selectedExpPolicy, setSelectedExpPolicy] = useState<SessionExpirationPolicy>(
@@ -59,7 +104,7 @@ export function OverviewView({
     return () => clearInterval(id);
   }, []);
 
-  const { config, capital, markets, positions, decisions, worker, smartMoney } = state;
+  const { config, capital, markets, positions, decisions, worker } = state;
   const openPositions = positions.filter((p) => p.status !== 'CLOSED');
   const totalEquity =
     capital.availableCollateralUsd +
@@ -76,13 +121,19 @@ export function OverviewView({
   const targetNotionalUsd = config.risk.targetNotionalUsd ?? 10000;
   const maxNotionalUsd = config.risk.maxNotionalUsd ?? 10000;
   const riskPerTradeUsd = Number(((totalEquity * (config.risk.riskPerTradePct ?? 0.25)) / 100).toFixed(2));
-  const maxOpenRiskUsd = Number(((totalEquity * (config.risk.maxAggregateOpenRiskPct ?? 0.5)) / 100).toFixed(2));
   const autoSession = state.automationSession ?? null;
   const sessionActive = autoSession?.status === 'ACTIVE';
   const sessionRemainingMs =
     autoSession && autoSession.status === 'ACTIVE'
       ? Math.max(0, autoSession.expiresAt - nowMs)
       : 0;
+
+  const activePresetId =
+    PROFIT_PRESETS.find(
+      (p) =>
+        Math.abs(config.risk.defaultLeverage - p.defaultLeverage) < 0.25 &&
+        Math.abs(config.risk.maxLeverageCap - p.maxLeverageCap) < 0.25
+    )?.id ?? null;
 
   async function updateConfig(patch: Parameters<typeof api.patchConfig>[0], label: string) {
     setBusy(true);
@@ -95,6 +146,22 @@ export function OverviewView({
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleApplyPreset(preset: ProfitPreset) {
+    await updateConfig(
+      {
+        directionMode: 'BOTH',
+        risk: {
+          defaultLeverage: preset.defaultLeverage,
+          maxLeverageCap: preset.maxLeverageCap,
+          minConfidenceScore: preset.minConfidenceScore,
+          reinvestRealizedProfitPct: preset.reinvestRealizedProfitPct,
+          experimentalX250Enabled: false,
+        },
+      },
+      `Applied ${preset.label} smart profit profile.`
+    );
   }
 
   async function handleToggleAsset(asset: AssetSymbol) {
@@ -117,7 +184,7 @@ export function OverviewView({
     try {
       const next = await api.refreshMarket();
       onState(next);
-      onNotify('Live market prices refreshed.', 'info');
+      onNotify('Live Jupiter market prices refreshed.', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Refresh failed', 'error');
     } finally {
@@ -130,7 +197,7 @@ export function OverviewView({
     try {
       const res = await api.runAnalysis();
       onState(res.state);
-      onNotify('AI and risk analysis completed for active markets.', 'info');
+      onNotify('Native Jupiter Smart AI scan completed.', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Analysis failed', 'error');
     } finally {
@@ -154,14 +221,14 @@ export function OverviewView({
   async function handleEmergencyStopAll() {
     setBusy(true);
     try {
-      const res = await api.setKillSwitch(true, 'Operator activated Emergency STOP ALL');
+      const res = await api.setKillSwitch(true, 'Operator activated Emergency Stop All');
       onState(res.state);
       onNotify(
-        `Emergency STOP ALL engaged. Closed ${res.closedCount ?? 0} position(s) and halted Autopilot.`,
+        `Emergency Stop engaged. Closed ${res.closedCount ?? 0} position(s) and halted Smart Bot.`,
         'warn'
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Emergency STOP ALL failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Emergency Stop failed', 'error');
     } finally {
       setBusy(false);
     }
@@ -178,10 +245,7 @@ export function OverviewView({
         maxLeverage: config.risk.maxLeverageCap,
       });
       onState(res.state);
-      onNotify(
-        `Started ${selectedDuration}h timed automation session (${selectedExpPolicy === 'CLOSE_AT_EXPIRATION' ? 'Close positions at expiry' : 'Stop new entries & manage open positions'}).`,
-        'info'
-      );
+      onNotify(`Started ${selectedDuration}h timed automation session.`, 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to start timed session.', 'error');
     } finally {
@@ -209,7 +273,7 @@ export function OverviewView({
     try {
       const res = await api.updateAutomationPolicy(policy);
       onState(res.state);
-      onNotify(`Active session expiration policy updated to ${policy}.`, 'info');
+      onNotify('Active session expiration policy updated.', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to update session policy.', 'error');
     } finally {
@@ -224,17 +288,17 @@ export function OverviewView({
 
   return (
     <div className="space-y-6">
-      {/* Kill Switch / Mainnet Lock Notice */}
+      {/* Kill Switch Banner */}
       {config.killSwitchActive && (
-        <div className="glass-panel-crimson rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="glass-panel-crimson rounded-3xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
-            <ShieldAlert className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+            <ShieldAlert className="w-5 h-5 text-[#F43F9E] shrink-0 mt-0.5" />
             <div>
-              <h2 className="text-sm font-semibold text-red-200">
+              <h2 className="text-sm font-semibold text-pink-100">
                 Global Kill Switch Active
               </h2>
-              <p className="text-xs text-red-300/80 mt-0.5">
-                {config.killSwitchReason ?? 'Emergency halt engaged.'} All new entries are blocked.
+              <p className="text-xs text-pink-200/80 mt-0.5">
+                {config.killSwitchReason ?? 'Emergency halt engaged.'} All automated entries are paused.
               </p>
             </div>
           </div>
@@ -246,59 +310,72 @@ export function OverviewView({
               try {
                 const res = await api.setKillSwitch(false);
                 onState(res.state);
-                onNotify('Kill switch cleared. Autopilot remains paused.', 'warn');
+                onNotify('Kill switch cleared. Smart Bot ready to resume.', 'warn');
               } catch (err) {
                 onNotify(err instanceof Error ? err.message : 'Failed to clear kill switch', 'error');
               } finally {
                 setBusy(false);
               }
             }}
-            className="min-h-[44px] px-4 py-2 rounded-xl bg-red-500/20 hover:bg-red-500/30 border border-red-400/40 text-xs font-medium text-red-100 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#F43F9E]/25 hover:bg-[#F43F9E]/35 border border-[#F43F9E]/45 text-xs font-semibold text-pink-100 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             Clear Kill Switch
           </button>
         </div>
       )}
 
-      {/* Primary Hero Panel: Autopilot Control Center */}
-      <section className="glass-panel-amber rounded-2xl p-5 sm:p-6">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5 pb-5 border-b border-white/10">
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400">
-              <span className="font-medium text-amber-300">
+      {/* Hero: Simple Smart Profit Bot Command Deck */}
+      <section className="glass-panel-quantum solana-border-glow rounded-3xl p-5 sm:p-7">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6 pb-6 border-b border-white/10">
+          <div className="space-y-2">
+            {/* Clean Unboxed Metadata Line */}
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#a8a3c4]">
+              <span className="font-medium text-[#14F195]">
                 {state.activeNetwork === 'PAPER'
-                  ? 'PAPER SIMULATED'
+                  ? 'Paper Mode'
                   : state.activeNetwork === 'DEVNET'
-                  ? 'DEVNET (READ-ONLY)'
-                  : 'MAINNET BLOCKED'}
+                  ? 'Solana Devnet'
+                  : 'Solana Mainnet'}
               </span>
               <span aria-hidden="true">·</span>
-              <span className="inline-flex items-center gap-1 text-slate-300">
-                <Lock className="w-3 h-3 text-amber-400" />
-                Mainnet Locked
+              <span className="inline-flex items-center gap-1 text-[#d9d4f7]">
+                {state.mainnetLock ? (
+                  <>
+                    <Lock className="w-3 h-3 text-[#F43F9E]" />
+                    Mainnet Locked
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="w-3 h-3 text-[#14F195]" />
+                    Mainnet Ready
+                  </>
+                )}
               </span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono-tabular">
-                State: {worker.lifecycleState.replaceAll('_', ' ')}
-              </span>
+              <span>Native Jupiter Smart AI</span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono-tabular text-slate-300">
-                Feed: {worker.wsConnected ? 'WS Live' : 'REST Fallback'}
+              <span className="font-mono-tabular text-[#D8B4FE]">
+                {nextEvalSec > 0 ? `Next scan ${nextEvalSec}s` : 'Scanning live'}
               </span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono-tabular text-amber-200/90">
-                Next Eval: {nextEvalSec > 0 ? `${nextEvalSec}s` : 'Running'}
-              </span>
+              {sessionActive && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono-tabular text-[#14F195]">
+                    Session {fmtCountdown(sessionRemainingMs)}
+                  </span>
+                </>
+              )}
             </div>
-            <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-white">
-              Autopilot is{' '}
+
+            <h2 className="text-2xl sm:text-4xl font-semibold tracking-tight text-white">
+              Smart Profit Bot is{' '}
               <span
                 className={
                   config.status === 'RUNNING'
-                    ? 'text-emerald-400'
+                    ? 'solana-text-gradient'
                     : config.status === 'PAUSED'
-                    ? 'text-amber-300'
-                    : 'text-red-400'
+                    ? 'text-[#D8B4FE]'
+                    : 'text-[#F43F9E]'
                 }
               >
                 {config.status === 'RUNNING'
@@ -308,271 +385,115 @@ export function OverviewView({
                   : 'Stopped'}
               </span>
             </h2>
-            <p className="text-sm text-slate-400 max-w-2xl">
-              Dynamic LONG/SHORT monitoring across Jupiter Perpetuals SOL, BTC, and ETH with up to{' '}
-              {fmtUsd(targetNotionalUsd, 0)} risk-capped maximum notional ceiling (derived from realized equity &amp; collateral — never guaranteed borrowed capital).
+
+            <p className="text-sm text-[#b6b1d1] max-w-2xl leading-relaxed">
+              Autonomous Solana Jupiter Perpetuals trading across {config.selectedAssets.join(', ')} with automatic
+              stop-loss, take-profit, profit compounding ({config.risk.reinvestRealizedProfitPct}%), and a strict{' '}
+              {config.risk.maxLeverageCap}x safety ceiling.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {onOpenWizard && (
-              <button
-                type="button"
-                onClick={onOpenWizard}
-                className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-amber-400/30 text-amber-200 font-medium text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-              >
-                <ListChecks className="w-4 h-4" />
-                13-Step Setup
-              </button>
-            )}
+          {/* Primary Action Controls */}
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <button
               type="button"
               disabled={busy || config.status === 'RUNNING' || config.killSwitchActive || config.signerRevoked}
-              onClick={() => updateConfig({ status: 'RUNNING' }, 'Autopilot started in Paper mode.')}
-              className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-semibold text-sm whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              onClick={() => updateConfig({ status: 'RUNNING' }, `Smart Profit Bot started on ${state.activeNetwork}.`)}
+              className="solana-cta-btn min-h-[46px] inline-flex items-center gap-2 px-6 py-2.5 rounded-2xl disabled:opacity-40 disabled:cursor-not-allowed font-semibold text-sm whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Play className="w-4 h-4 fill-current" />
-              Start
+              Start Bot
             </button>
+
             <button
               type="button"
               disabled={busy || config.status === 'PAUSED'}
-              onClick={() => updateConfig({ status: 'PAUSED' }, 'Autopilot paused.')}
-              className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-40 disabled:cursor-not-allowed border border-white/10 text-slate-100 font-medium text-sm whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              onClick={() => updateConfig({ status: 'PAUSED' }, 'Smart Bot paused.')}
+              className="min-h-[46px] inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-white/[0.06] hover:bg-[#9945FF]/20 disabled:opacity-40 disabled:cursor-not-allowed border border-white/12 hover:border-[#9945FF]/40 text-white font-medium text-sm whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
-              <Pause className="w-4 h-4" />
+              <Pause className="w-4 h-4 text-[#D8B4FE]" />
               Pause
             </button>
+
             <button
               type="button"
               disabled={busy || config.status === 'STOPPED'}
-              onClick={() => updateConfig({ status: 'STOPPED' }, 'Autopilot stopped.')}
-              className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-40 disabled:cursor-not-allowed border border-white/10 text-slate-100 font-medium text-sm whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              onClick={() => updateConfig({ status: 'STOPPED' }, 'Smart Bot stopped.')}
+              className="min-h-[46px] inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-white/[0.05] hover:bg-white/[0.1] disabled:opacity-40 disabled:cursor-not-allowed border border-white/12 text-[#d9d4f7] font-medium text-sm whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
               <Square className="w-4 h-4" />
               Stop
             </button>
+
             <button
               type="button"
               disabled={busy}
               onClick={handleEmergencyStopAll}
-              className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-red-500/20 hover:bg-red-500/35 disabled:opacity-40 border border-red-400/50 text-red-100 font-semibold text-sm whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              className="min-h-[46px] inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-[#F43F9E]/18 hover:bg-[#F43F9E]/32 disabled:opacity-40 border border-[#F43F9E]/45 text-pink-100 font-semibold text-sm whitespace-nowrap shrink-0 cursor-pointer transition-colors"
               title="Immediately close all open positions and halt automated trading."
             >
-              <OctagonAlert className="w-4 h-4 text-red-400" />
-              STOP ALL
+              <OctagonAlert className="w-4 h-4 text-[#F43F9E]" />
+              Stop All
             </button>
           </div>
         </div>
 
-        {/* Control Grid: Direction / Assets / Leverage */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-5 pt-5">
-          <div className="space-y-2">
-            <label className="text-xs font-medium text-slate-400 block">
-              Direction Permission
-            </label>
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-black/40 border border-white/10">
-              {(['LONG', 'SHORT', 'BOTH'] as DirectionMode[]).map((mode) => {
-                const active = config.directionMode === mode;
-                return (
-                  <button
-                    key={mode}
-                    type="button"
-                    disabled={busy}
-                    onClick={() =>
-                      updateConfig({ directionMode: mode }, `Direction mode set to ${mode}.`)
-                    }
-                    className={`min-h-[38px] rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                      active
-                        ? 'bg-amber-500 text-slate-950 font-semibold'
-                        : 'text-slate-300 hover:bg-white/5'
-                    }`}
-                  >
-                    {mode === 'BOTH' ? 'DYNAMIC' : mode}
-                  </button>
-                );
-              })}
-            </div>
+        {/* Simple One-Click Smart Profit Profiles */}
+        <div className="pt-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[#c7c2e2]">
+              One-Click Profit Mode
+            </span>
+            <span className="text-xs font-mono-tabular text-[#a8a3c4]">
+              Active: {config.risk.defaultLeverage}x default · {config.risk.maxLeverageCap}x cap · {config.directionMode === 'BOTH' ? 'Auto Long/Short' : config.directionMode}
+            </span>
           </div>
 
-          <div className="space-y-2">
-            <label className="text-xs font-medium text-slate-400 block">
-              Active Perpetual Markets
-            </label>
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-black/40 border border-white/10">
-              {(['SOL', 'BTC', 'ETH'] as AssetSymbol[]).map((asset) => {
-                const active = config.selectedAssets.includes(asset);
-                return (
-                  <button
-                    key={asset}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => handleToggleAsset(asset)}
-                    className={`min-h-[38px] rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
-                      active
-                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
-                        : 'text-slate-400 hover:bg-white/5 border border-transparent'
-                    }`}
-                  >
-                    {asset}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-400">
-                Leverage Ceiling
-              </span>
-              <span className="font-mono-tabular text-amber-300">
-                Default {config.risk.defaultLeverage}x · Cap {config.risk.maxLeverageCap}x
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() =>
-                  updateConfig(
-                    { risk: { defaultLeverage: 2, maxLeverageCap: 5, experimentalX250Enabled: false } },
-                    'Reset to V1.0 safety profile (2x default, 5x hard max).'
-                  )
-                }
-                className="min-h-[40px] flex-1 px-3 rounded-xl text-xs font-medium border cursor-pointer transition-colors whitespace-nowrap bg-emerald-500/15 border-emerald-400/35 text-emerald-200 hover:bg-emerald-500/20"
-              >
-                2x / 5x Safety Profile
-              </button>
-              <div
-                className="min-h-[40px] flex-1 inline-flex items-center justify-center gap-1.5 px-3 rounded-xl text-xs font-medium border bg-black/40 border-white/10 text-slate-400 whitespace-nowrap"
-                title="Universal GODS V1.0 hard ceiling: X250 is permanently disabled."
-              >
-                <Zap className="w-3.5 h-3.5 text-slate-500" />
-                X250 Disabled (Max 5x)
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* V1.4 Timed Automation Duration & Safe Expiration Policy */}
-        <div className="mt-5 pt-5 border-t border-white/10 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <Clock className="w-3.5 h-3.5 text-amber-300" />
-              <span className="font-semibold text-white">Timed Automation Session</span>
-              {autoSession && (
-                <span
-                  className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
-                    autoSession.status === 'ACTIVE'
-                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
-                      : autoSession.status === 'EXPIRED'
-                      ? 'bg-amber-500/15 text-amber-200 border-amber-400/35'
-                      : 'bg-white/5 text-slate-300 border-white/15'
-                  }`}
-                >
-                  {autoSession.status} · {autoSession.durationHours}H
-                </span>
-              )}
-              {sessionActive && (
-                <span className="font-mono-tabular text-amber-200 font-semibold">
-                  {fmtCountdown(sessionRemainingMs)} remaining
-                </span>
-              )}
-              {autoSession && (
-                <span className="font-mono-tabular text-slate-400">
-                  Trades: {autoSession.tradeCount} · Session PnL:{' '}
-                  <strong className={autoSession.sessionPnlUsd >= 0 ? 'text-emerald-300' : 'text-red-300'}>
-                    {autoSession.sessionPnlUsd >= 0 ? '+' : ''}
-                    {fmtUsd(autoSession.sessionPnlUsd)}
-                  </strong>
-                </span>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex rounded-xl bg-black/40 border border-white/10 p-0.5">
-                {([1, 4, 8, 24] as AutomationDurationHours[]).map((hrs) => (
-                  <button
-                    key={hrs}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setSelectedDuration(hrs)}
-                    className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-mono-tabular font-semibold cursor-pointer ${
-                      selectedDuration === hrs
-                        ? 'bg-amber-500 text-slate-950'
-                        : 'text-slate-300 hover:bg-white/5'
-                    }`}
-                  >
-                    {hrs}H
-                  </button>
-                ))}
-              </div>
-
-              <div className="inline-flex flex-wrap rounded-xl bg-black/40 border border-white/10 p-0.5 gap-0.5">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {PROFIT_PRESETS.map((preset) => {
+              const selected = activePresetId === preset.id;
+              return (
                 <button
+                  key={preset.id}
                   type="button"
                   disabled={busy}
-                  onClick={() => void handleChangeSessionPolicy('STOP_NEW_ENTRIES_MANAGE_OPEN')}
-                  className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-medium cursor-pointer ${
-                    (sessionActive ? autoSession?.expirationPolicy : selectedExpPolicy) ===
-                    'STOP_NEW_ENTRIES_MANAGE_OPEN'
-                      ? 'bg-sky-500/25 text-sky-200 border border-sky-400/35'
-                      : 'text-slate-400 hover:text-white'
+                  onClick={() => void handleApplyPreset(preset)}
+                  className={`text-left rounded-2xl px-4 py-3.5 border transition-all duration-150 cursor-pointer ${
+                    selected
+                      ? 'bg-gradient-to-r from-[#14F195]/14 via-[#9945FF]/16 to-[#F43F9E]/12 border-[#14F195]/50 shadow-[0_8px_24px_-12px_rgba(20,241,149,0.45)]'
+                      : 'bg-white/[0.03] hover:bg-white/[0.06] border-white/10 hover:border-[#9945FF]/35'
                   }`}
                 >
-                  Expiry: Stop New Entries &amp; Keep SL/TP Active
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-white">{preset.label}</span>
+                    <span
+                      className={`text-[11px] font-mono-tabular font-medium ${
+                        selected ? 'text-[#14F195]' : 'text-[#8f89b0]'
+                      }`}
+                    >
+                      {selected ? 'Active' : 'Select'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#a8a3c4] mt-1">{preset.summary}</p>
                 </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleChangeSessionPolicy('CLOSE_AT_EXPIRATION')}
-                  className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-medium cursor-pointer ${
-                    (sessionActive ? autoSession?.expirationPolicy : selectedExpPolicy) ===
-                    'CLOSE_AT_EXPIRATION'
-                      ? 'bg-amber-500/25 text-amber-200 border border-amber-400/35'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Expiry: Close Positions Automatically
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={busy || config.killSwitchActive || config.signerRevoked}
-              onClick={() => void handleStartTimedSession()}
-              className="min-h-[40px] px-4 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-40 border border-emerald-400/40 text-xs font-semibold text-emerald-200 whitespace-nowrap cursor-pointer"
-            >
-              {sessionActive ? `Restart ${selectedDuration}H Session` : `Start ${selectedDuration}H Session`}
-            </button>
-            {sessionActive && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleStopTimedSession()}
-                className="min-h-[40px] px-3.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-xs font-medium text-slate-200 whitespace-nowrap cursor-pointer"
-              >
-                End Session
-              </button>
-            )}
+              );
+            })}
           </div>
         </div>
       </section>
 
-      {/* 4-Column Capital KPI Strip */}
+      {/* 4-Column Quantum Glass Equity & Profit Metrics */}
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="glass-panel rounded-2xl p-4 sm:p-5">
-          <div className="text-xs text-slate-400">Account Equity (Paper)</div>
-          <div className="text-2xl font-semibold font-mono-tabular text-white mt-1">
+        <div className="glass-panel rounded-2xl p-5">
+          <div className="text-xs text-[#a8a3c4]">
+            Account Equity ({state.activeNetwork === 'PAPER' ? 'Paper' : state.activeNetwork === 'DEVNET' ? 'Devnet' : 'Mainnet'})
+          </div>
+          <div className="text-2xl sm:text-3xl font-semibold font-mono-tabular text-white mt-1.5">
             {fmtUsd(totalEquity)}
           </div>
           <div
-            className={`text-xs font-mono-tabular mt-1 ${
-              netReturnPct >= 0 ? 'text-emerald-400' : 'text-red-400'
+            className={`text-xs font-mono-tabular mt-1.5 ${
+              netReturnPct >= 0 ? 'text-[#14F195]' : 'text-[#F43F9E]'
             }`}
           >
             {netReturnPct >= 0 ? '+' : ''}
@@ -580,52 +501,47 @@ export function OverviewView({
           </div>
         </div>
 
-        <div className="glass-panel rounded-2xl p-4 sm:p-5">
-          <div className="text-xs text-slate-400">Available Collateral</div>
-          <div className="text-2xl font-semibold font-mono-tabular text-white mt-1">
-            {fmtUsd(capital.availableCollateralUsd)}
-          </div>
-          <div className="text-xs font-mono-tabular text-slate-400 mt-1">
-            Locked {fmtUsd(capital.lockedCollateralUsd)}
-          </div>
-        </div>
-
-        <div className="glass-panel rounded-2xl p-4 sm:p-5">
-          <div className="text-xs text-slate-400">Realized Profit Total</div>
+        <div className="glass-panel rounded-2xl p-5">
+          <div className="text-xs text-[#a8a3c4]">Realized Profit</div>
           <div
-            className={`text-2xl font-semibold font-mono-tabular mt-1 ${
-              capital.realizedProfitTotalUsd >= 0 ? 'text-emerald-400' : 'text-red-400'
+            className={`text-2xl sm:text-3xl font-semibold font-mono-tabular mt-1.5 ${
+              capital.realizedProfitTotalUsd >= 0 ? 'text-[#14F195]' : 'text-[#F43F9E]'
             }`}
           >
             {capital.realizedProfitTotalUsd >= 0 ? '+' : ''}
             {fmtUsd(capital.realizedProfitTotalUsd)}
           </div>
-          <div className="text-xs font-mono-tabular text-slate-400 mt-1">
-            Unrealized {capital.unrealizedPnlUsd >= 0 ? '+' : ''}
-            {fmtUsd(capital.unrealizedPnlUsd)}
+          <div className="text-xs font-mono-tabular text-[#a8a3c4] mt-1.5">
+            Open PnL{' '}
+            <span className={capital.unrealizedPnlUsd >= 0 ? 'text-[#14F195]' : 'text-[#F43F9E]'}>
+              {capital.unrealizedPnlUsd >= 0 ? '+' : ''}
+              {fmtUsd(capital.unrealizedPnlUsd)}
+            </span>
           </div>
         </div>
 
-        <div className="glass-panel rounded-2xl p-4 sm:p-5">
-          <div className="text-xs text-slate-400">Risk Budget &amp; Capacity</div>
-          <div
-            className={`text-2xl font-semibold font-mono-tabular mt-1 ${
-              capital.currentDrawdownPct >= config.risk.maxAccountDrawdownPct * 0.7
-                ? 'text-red-400'
-                : 'text-white'
-            }`}
-          >
-            {fmtUsd(targetNotionalUsd, 0)}
-            <span className="text-xs font-normal text-slate-400 ml-1.5">
-              max {fmtUsd(maxNotionalUsd, 0)}
-            </span>
+        <div className="glass-panel rounded-2xl p-5">
+          <div className="text-xs text-[#a8a3c4]">Available Collateral</div>
+          <div className="text-2xl sm:text-3xl font-semibold font-mono-tabular text-white mt-1.5">
+            {fmtUsd(capital.availableCollateralUsd)}
           </div>
-          <div className="text-xs font-mono-tabular text-slate-400 mt-1">
-            Risk {fmtUsd(riskPerTradeUsd)} ({config.risk.riskPerTradePct ?? 0.25}%) · Open cap {fmtUsd(maxOpenRiskUsd)} · DD {capital.currentDrawdownPct.toFixed(1)}%/{config.risk.maxAccountDrawdownPct}%
+          <div className="text-xs font-mono-tabular text-[#a8a3c4] mt-1.5">
+            In trades {fmtUsd(capital.lockedCollateralUsd)}
+          </div>
+        </div>
+
+        <div className="glass-panel rounded-2xl p-5">
+          <div className="text-xs text-[#a8a3c4]">Trade Capacity</div>
+          <div className="text-2xl sm:text-3xl font-semibold font-mono-tabular text-white mt-1.5">
+            {fmtUsd(targetNotionalUsd, 0)}
+          </div>
+          <div className="text-xs font-mono-tabular text-[#a8a3c4] mt-1.5">
+            Risk {fmtUsd(riskPerTradeUsd)}/trade · Cap {fmtUsd(maxNotionalUsd, 0)}
           </div>
         </div>
       </section>
 
+      {/* Precision SVG Radial Quantum Gauges */}
       <RiskProtectionGauges
         state={state}
         onState={onState}
@@ -633,12 +549,12 @@ export function OverviewView({
         onNavigate={(tab) => onNavigate(tab)}
       />
 
-      {/* Cooldown notice if active */}
+      {/* Cooldown Notice (only when triggered) */}
       {(cooldownActive || capital.consecutiveLosses >= config.risk.maxConsecutiveLosses) && (
-        <div className="glass-panel rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="text-xs text-amber-200">
-            Risk brake engaged: {cooldownActive ? `Cooldown ${cooldownMins}m remaining` : 'Consecutive loss limit reached'}.
-            No new entries allowed until cleared or expired.
+        <div className="glass-panel-crimson rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-xs text-pink-100">
+            Protection pause active: {cooldownActive ? `${cooldownMins}m cooldown remaining` : 'Consecutive loss limit reached'}.
+            New entries resume automatically once cleared.
           </div>
           <button
             type="button"
@@ -647,7 +563,7 @@ export function OverviewView({
               setBusy(true);
               try {
                 onState(await api.resetCooldown());
-                onNotify('Cooldown and consecutive loss counter reset.', 'warn');
+                onNotify('Cooldown and loss streak reset.', 'warn');
               } catch (err) {
                 onNotify(err instanceof Error ? err.message : 'Reset failed', 'error');
               } finally {
@@ -656,29 +572,30 @@ export function OverviewView({
             }}
             className="min-h-[38px] px-4 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white whitespace-nowrap cursor-pointer"
           >
-            Reset Risk Brake
+            Reset Cooldown
           </button>
         </div>
       )}
 
-      {/* Live Market Strip */}
-      <section className="space-y-3">
+      {/* Live Jupiter Perpetual Markets (SOL / BTC / ETH) */}
+      <section className="space-y-3.5">
         <div className="flex items-center justify-between gap-4">
-          <h3 className="text-base font-semibold text-white">Live Perpetual Markets</h3>
+          <h3 className="text-base font-semibold text-white">Live Solana Perpetual Markets</h3>
           <div className="flex items-center gap-2">
             <button
               type="button"
               disabled={busy}
               onClick={handleAnalyzeNow}
-              className="min-h-[38px] px-3.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/30 text-xs font-medium text-amber-200 whitespace-nowrap cursor-pointer transition-colors"
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 rounded-xl bg-[#9945FF]/20 hover:bg-[#9945FF]/32 border border-[#9945FF]/40 text-xs font-medium text-[#e9ddff] whitespace-nowrap cursor-pointer transition-colors"
             >
-              Run AI Analysis
+              <Zap className="w-3.5 h-3.5 text-[#14F195]" />
+              Scan AI Signals
             </button>
             <button
               type="button"
               disabled={busy}
               onClick={handleRefreshMarkets}
-              className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 cursor-pointer transition-colors"
+              className="min-h-[38px] min-w-[38px] inline-flex items-center justify-center rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/10 text-[#c7c2e2] cursor-pointer transition-colors"
               aria-label="Refresh market prices"
             >
               <RefreshCw className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} />
@@ -690,21 +607,25 @@ export function OverviewView({
           {(['SOL', 'BTC', 'ETH'] as AssetSymbol[]).map((asset) => {
             const snap = markets.find((m) => m.asset === asset);
             const latestDecision = decisions.find((d) => d.asset === asset);
-            const smSig = smartMoney?.signals?.[asset];
             const positive = (snap?.change24hPct ?? 0) >= 0;
+            const longScore = latestDecision?.longScore ?? 50;
+            const shortScore = latestDecision?.shortScore ?? 50;
+            const totalScore = Math.max(1, longScore + shortScore);
+            const longPct = Math.round((longScore / totalScore) * 100);
             const mtf = snap?.multiTimeframe;
+
             return (
               <button
                 key={asset}
                 type="button"
                 onClick={() => onNavigate('markets', asset)}
-                className="glass-panel hover:border-amber-400/40 text-left rounded-2xl p-5 cursor-pointer transition-colors"
+                className="glass-panel hover:border-[#9945FF]/45 text-left rounded-2xl p-5 cursor-pointer transition-all duration-150 hover:-translate-y-0.5"
               >
                 <div className="flex items-baseline justify-between gap-2">
                   <div className="text-base font-semibold text-white">{asset}-PERP</div>
                   <div
-                    className={`inline-flex items-center text-xs font-mono-tabular ${
-                      positive ? 'text-emerald-400' : 'text-red-400'
+                    className={`inline-flex items-center text-xs font-mono-tabular font-medium ${
+                      positive ? 'text-[#14F195]' : 'text-[#F43F9E]'
                     }`}
                   >
                     {positive ? (
@@ -718,117 +639,86 @@ export function OverviewView({
                   </div>
                 </div>
 
-                <div className="text-2xl font-semibold font-mono-tabular text-white mt-2">
+                <div className="text-2xl sm:text-3xl font-semibold font-mono-tabular text-white mt-2">
                   {snap && snap.price > 0 ? fmtPrice(snap.price, asset) : 'Unavailable'}
                 </div>
 
-                {/* Independent LONG / SHORT Score & Confidence */}
-                <div className="grid grid-cols-2 gap-2 mt-3">
-                  <div className="rounded-lg bg-black/35 border border-white/10 px-2.5 py-1.5">
-                    <div className="text-[10px] uppercase tracking-wide text-slate-400">LONG Score</div>
-                    <div className="text-xs font-semibold font-mono-tabular text-emerald-300">
-                      {latestDecision?.longScore !== undefined ? `${latestDecision.longScore}/100` : '—'}
-                    </div>
+                {/* Clean Long vs Short Pressure Bar */}
+                <div className="mt-4 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-mono-tabular">
+                    <span className="text-[#14F195]">Long {longScore}</span>
+                    <span className="text-[#a8a3c4]">
+                      {latestDecision ? `${latestDecision.action} · ${latestDecision.confidence}%` : 'Scanning'}
+                    </span>
+                    <span className="text-[#F43F9E]">Short {shortScore}</span>
                   </div>
-                  <div className="rounded-lg bg-black/35 border border-white/10 px-2.5 py-1.5">
-                    <div className="text-[10px] uppercase tracking-wide text-slate-400">SHORT Score</div>
-                    <div className="text-xs font-semibold font-mono-tabular text-red-300">
-                      {latestDecision?.shortScore !== undefined ? `${latestDecision.shortScore}/100` : '—'}
-                    </div>
+                  <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden flex">
+                    <div
+                      className="h-full bg-gradient-to-r from-[#14F195] to-[#9945FF]"
+                      style={{ width: `${longPct}%` }}
+                    />
+                    <div
+                      className="h-full bg-gradient-to-r from-[#9945FF] to-[#F43F9E]"
+                      style={{ width: `${100 - longPct}%` }}
+                    />
                   </div>
                 </div>
 
-                {/* Multi-Timeframe Agreement (1m / 5m / 15m / 1h / 4h) */}
-                {mtf && mtf.timeframes.length > 0 && (
-                  <div className="flex items-center justify-between gap-1.5 mt-2.5">
-                    <div className="flex items-center gap-1">
-                      {mtf.timeframes.map((tf) => (
-                        <span
-                          key={tf.timeframe}
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono-tabular border ${
-                            tf.bias === 'BULLISH'
-                              ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
-                              : tf.bias === 'BEARISH'
-                              ? 'bg-red-500/15 border-red-400/30 text-red-300'
-                              : 'bg-white/5 border-white/10 text-slate-400'
-                          }`}
-                        >
-                          {tf.timeframe}
-                        </span>
-                      ))}
-                    </div>
-                    <span className="text-[10px] font-mono-tabular text-slate-400">
-                      MTF {mtf.agreementPct}%
-                    </span>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400 mt-3 pt-3 border-t border-white/10">
+                {/* Unboxed clean metadata */}
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#a8a3c4] mt-3.5 pt-3 border-t border-white/10">
                   <span>
-                    Bias:{' '}
+                    Trend{' '}
                     <strong
                       className={
                         snap?.indicators.trendBias === 'BULLISH'
-                          ? 'text-emerald-300 font-medium'
+                          ? 'text-[#14F195] font-medium'
                           : snap?.indicators.trendBias === 'BEARISH'
-                          ? 'text-red-300 font-medium'
-                          : 'text-slate-200 font-medium'
+                          ? 'text-[#F43F9E] font-medium'
+                          : 'text-white font-medium'
                       }
                     >
-                      {snap?.indicators.trendBias ?? '—'}
+                      {snap?.indicators.trendBias ?? 'Neutral'}
                     </strong>
                   </span>
+                  {mtf && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-tabular">MTF {mtf.agreementPct}%</span>
+                    </>
+                  )}
                   <span aria-hidden="true">·</span>
-                  <span className="font-mono-tabular">
-                    Signal:{' '}
-                    {latestDecision
-                      ? `${latestDecision.action} ${latestDecision.confidence}%`
-                      : 'Pending'}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono-tabular">
-                    SM:{' '}
-                    {smartMoney?.status === 'ACTIVE' && smSig && !smSig.stale && smSig.side !== 'NEUTRAL'
-                      ? `${smSig.side} (${smSig.supportingWallets})`
-                      : smartMoney?.status ?? 'NOT_CONFIGURED'}
-                  </span>
+                  <span className="text-[#D8B4FE]">Open chart</span>
                 </div>
-
-                {snap?.error && (
-                  <p className="text-[11px] text-amber-300/90 mt-2 truncate">
-                    Feed notice: {snap.error}
-                  </p>
-                )}
               </button>
             );
           })}
         </div>
       </section>
 
-      {/* Bottom 2-column split: Open Positions & Recent Decisions */}
+      {/* Open Positions & Recent Smart AI Decisions */}
       <section className="grid grid-cols-1 xl:grid-cols-2 gap-5">
-        <div className="glass-panel rounded-2xl p-5 flex flex-col">
-          <div className="flex items-center justify-between pb-3 border-b border-white/10">
+        <div className="glass-panel rounded-3xl p-5 sm:p-6 flex flex-col">
+          <div className="flex items-center justify-between pb-3.5 border-b border-white/10">
             <h3 className="text-base font-semibold text-white">
               Open Positions ({openPositions.length}/{config.risk.maxOpenPositions})
             </h3>
             <button
               type="button"
               onClick={() => onNavigate('positions')}
-              className="text-xs font-medium text-amber-300 hover:text-amber-200 cursor-pointer"
+              className="text-xs font-medium text-[#14F195] hover:underline cursor-pointer"
             >
               Manage all
             </button>
           </div>
           {openPositions.length === 0 ? (
             <div className="py-10 text-center space-y-2">
-              <p className="text-sm text-slate-300">No open perpetual positions</p>
-              <p className="text-xs text-slate-500">
-                Start Autopilot or submit a risk-checked paper order in Markets &amp; AI.
+              <p className="text-sm text-[#d9d4f7]">No open positions right now</p>
+              <p className="text-xs text-[#8f89b0]">
+                Smart Bot monitors SOL, BTC, and ETH continuously and enters automatically on high-confidence signals.
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-white/10 mt-1">
+            <div className="divide-y divide-white/[0.08] mt-1">
               {openPositions.map((pos) => (
                 <div
                   key={pos.id}
@@ -838,41 +728,31 @@ export function OverviewView({
                     <div className="flex flex-wrap items-center gap-2 text-sm">
                       <span
                         className={`font-semibold ${
-                          pos.side === 'LONG' ? 'text-emerald-400' : 'text-red-400'
+                          pos.side === 'LONG' ? 'text-[#14F195]' : 'text-[#F43F9E]'
                         }`}
                       >
                         {pos.side}
                       </span>
                       <span className="font-semibold text-white">{pos.asset}-PERP</span>
-                      <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/30 text-[10px] font-mono-tabular text-amber-200">
-                        PAPER SIMULATED
+                      <span className="text-xs font-mono-tabular text-[#D8B4FE]">
+                        {pos.leverage}x
                       </span>
-                      {pos.breakEvenActivated && (
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-mono-tabular text-emerald-200">
-                          BE
-                        </span>
-                      )}
                       {pos.trailingStopActive && (
-                        <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/30 text-[10px] font-mono-tabular text-cyan-200">
-                          TRAILING
-                        </span>
+                        <span className="text-xs text-[#14F195]">· Trailing</span>
                       )}
-                      {pos.partialTpTaken && (
-                        <span className="px-1.5 py-0.5 rounded bg-white/10 border border-white/15 text-[10px] font-mono-tabular text-slate-200">
-                          PARTIAL TP
-                        </span>
+                      {pos.breakEvenActivated && (
+                        <span className="text-xs text-[#a8a3c4]">· Break-Even</span>
                       )}
                     </div>
-                    <div className="text-xs font-mono-tabular text-slate-400 mt-1">
-                      {pos.leverage}x · Size {fmtUsd(pos.sizeUsd)} · Entry {fmtPrice(pos.entryPrice, pos.asset)} · Mark{' '}
-                      {fmtPrice(pos.markPrice, pos.asset)} · SL {fmtPrice(pos.stopLossPrice, pos.asset)} · Liq{' '}
-                      {fmtPrice(pos.liquidationPrice, pos.asset)}
+                    <div className="text-xs font-mono-tabular text-[#a8a3c4] mt-1">
+                      Size {fmtUsd(pos.sizeUsd)} · Entry {fmtPrice(pos.entryPrice, pos.asset)} · Mark{' '}
+                      {fmtPrice(pos.markPrice, pos.asset)} · SL {fmtPrice(pos.stopLossPrice, pos.asset)}
                     </div>
                   </div>
                   <div className="flex items-center gap-3 shrink-0">
                     <div
                       className={`text-sm font-semibold font-mono-tabular ${
-                        pos.unrealizedPnlUsd >= 0 ? 'text-emerald-400' : 'text-red-400'
+                        pos.unrealizedPnlUsd >= 0 ? 'text-[#14F195]' : 'text-[#F43F9E]'
                       }`}
                     >
                       {pos.unrealizedPnlUsd >= 0 ? '+' : ''}
@@ -882,7 +762,7 @@ export function OverviewView({
                       type="button"
                       disabled={busy}
                       onClick={() => handleClosePosition(pos.id)}
-                      className="min-h-[36px] px-3 rounded-lg bg-white/10 hover:bg-red-500/20 border border-white/10 hover:border-red-400/40 text-xs font-medium text-white cursor-pointer transition-colors"
+                      className="min-h-[36px] px-3.5 rounded-xl bg-white/[0.06] hover:bg-[#F43F9E]/22 border border-white/12 hover:border-[#F43F9E]/45 text-xs font-medium text-white cursor-pointer transition-colors"
                     >
                       Close
                     </button>
@@ -893,26 +773,26 @@ export function OverviewView({
           )}
         </div>
 
-        <div className="glass-panel rounded-2xl p-5 flex flex-col">
-          <div className="flex items-center justify-between pb-3 border-b border-white/10">
-            <h3 className="text-base font-semibold text-white">Recent AI Decisions</h3>
+        <div className="glass-panel rounded-3xl p-5 sm:p-6 flex flex-col">
+          <div className="flex items-center justify-between pb-3.5 border-b border-white/10">
+            <h3 className="text-base font-semibold text-white">Recent Smart AI Signals</h3>
             <button
               type="button"
               onClick={() => onNavigate('activity')}
-              className="text-xs font-medium text-amber-300 hover:text-amber-200 cursor-pointer"
+              className="text-xs font-medium text-[#D8B4FE] hover:underline cursor-pointer"
             >
               View audit log
             </button>
           </div>
           {decisions.length === 0 ? (
             <div className="py-10 text-center space-y-2">
-              <p className="text-sm text-slate-300">No AI evaluations recorded yet</p>
-              <p className="text-xs text-slate-500">
-                Click &ldquo;Run AI Analysis&rdquo; to evaluate SOL, BTC, and ETH right now.
+              <p className="text-sm text-[#d9d4f7]">No AI signals recorded yet</p>
+              <p className="text-xs text-[#8f89b0]">
+                Click &ldquo;Scan AI Signals&rdquo; to evaluate SOL, BTC, and ETH right now.
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-white/10 mt-1">
+            <div className="divide-y divide-white/[0.08] mt-1">
               {decisions.slice(0, 5).map((dec) => (
                 <div key={dec.id} className="py-3 space-y-1">
                   <div className="flex items-center justify-between gap-2 text-xs">
@@ -920,29 +800,29 @@ export function OverviewView({
                       <span
                         className={`font-semibold ${
                           dec.action === 'LONG'
-                            ? 'text-emerald-400'
+                            ? 'text-[#14F195]'
                             : dec.action === 'SHORT'
-                            ? 'text-red-400'
+                            ? 'text-[#F43F9E]'
                             : dec.action === 'CLOSE'
-                            ? 'text-amber-300'
-                            : 'text-slate-300'
+                            ? 'text-[#D8B4FE]'
+                            : 'text-[#c7c2e2]'
                         }`}
                       >
                         {dec.action}
                       </span>
                       <span className="font-medium text-white">{dec.asset}</span>
-                      <span className="font-mono-tabular text-slate-400">
-                        {dec.confidence}% conf · {dec.engineSource === 'HYBRID_GEMINI' ? 'Gemini Hybrid' : 'Deterministic'}
+                      <span className="font-mono-tabular text-[#a8a3c4]">
+                        {dec.confidence}% conf
                       </span>
                     </div>
-                    <span className="font-mono-tabular text-slate-500">
+                    <span className="font-mono-tabular text-[#7a7498]">
                       {fmtTime(dec.timestamp)}
                     </span>
                   </div>
-                  <p className="text-xs text-slate-400 leading-relaxed">{dec.reason}</p>
+                  <p className="text-xs text-[#a8a3c4] leading-relaxed">{dec.reason}</p>
                   {dec.riskRejectionReasons.length > 0 && (
-                    <p className="text-[11px] text-amber-300/90">
-                      Risk rejected: {dec.riskRejectionReasons[0]}
+                    <p className="text-[11px] text-[#F9A8D4]">
+                      Shield blocked: {dec.riskRejectionReasons[0]}
                     </p>
                   )}
                 </div>
@@ -952,120 +832,310 @@ export function OverviewView({
         </div>
       </section>
 
-      {/* Editable Deterministic Risk Rules Summary */}
-      <section className="glass-panel rounded-2xl p-5 sm:p-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-white/10">
-          <div>
-            <h3 className="text-base font-semibold text-white">Deterministic Risk Parameters</h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Enforced server-side before every trade. AI proposals cannot override these limits.
-            </p>
+      {/* Collapsible "Under the Hood · Pro Controls" — Keeps UI Simple Yet Full-Power */}
+      <section className="glass-panel rounded-3xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setProOpen((v) => !v)}
+          aria-expanded={proOpen}
+          className="w-full px-5 sm:px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-white/[0.03] transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3">
+            <SlidersHorizontal className="w-4 h-4 text-[#9945FF] shrink-0" />
+            <div>
+              <h3 className="text-sm sm:text-base font-semibold text-white">
+                Under the Hood · Pro Automation &amp; Risk Controls
+              </h3>
+              <p className="text-xs text-[#a8a3c4]">
+                Timed sessions, market filters, direction overrides, and all 8 deterministic risk limits
+              </p>
+            </div>
           </div>
-          <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer min-h-[38px]">
-            <input
-              type="checkbox"
-              checked={config.useGeminiAnalysis}
-              onChange={(e) =>
-                updateConfig(
-                  { useGeminiAnalysis: e.target.checked },
-                  e.target.checked
-                    ? 'Gemini hybrid market analysis enabled.'
-                    : 'Switched to deterministic-only signal engine.'
-                )
-              }
-              className="accent-amber-500 w-4 h-4"
-            />
-            Hybrid Gemini AI
-            <span className="text-slate-500">
-              ({state.geminiConfigured ? 'Key ready' : 'Deterministic fallback'})
-            </span>
-          </label>
-        </div>
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#D8B4FE] whitespace-nowrap shrink-0">
+            {proOpen ? 'Hide' : 'Configure'}
+            {proOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </span>
+        </button>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-4 pt-4">
-          <RiskNumberField
-            label="Target Notional $"
-            value={targetNotionalUsd}
-            disabled={busy}
-            min={50}
-            max={10000}
-            step={250}
-            onCommit={(v) =>
-              updateConfig(
-                { risk: { targetNotionalUsd: Math.min(10000, Math.max(50, v)) } },
-                `Target notional ceiling set to $${Math.min(10000, Math.max(50, v)).toLocaleString()}.`
-              )
-            }
-          />
-          <RiskNumberField
-            label="Max Notional $"
-            value={maxNotionalUsd}
-            disabled={busy}
-            min={50}
-            max={10000}
-            step={250}
-            onCommit={(v) =>
-              updateConfig(
-                { risk: { maxNotionalUsd: Math.min(10000, Math.max(50, v)) } },
-                `Max notional ceiling set to $${Math.min(10000, Math.max(50, v)).toLocaleString()}.`
-              )
-            }
-          />
-          <RiskNumberField
-            label="Max Drawdown %"
-            value={config.risk.maxAccountDrawdownPct}
-            disabled={busy}
-            min={1}
-            max={80}
-            step={1}
-            onCommit={(v) => updateConfig({ risk: { maxAccountDrawdownPct: v } }, `Max drawdown set to ${v}%.`)}
-          />
-          <RiskNumberField
-            label="Max Daily Loss %"
-            value={config.risk.maxDailyLossPct}
-            disabled={busy}
-            min={0.5}
-            max={50}
-            step={0.5}
-            onCommit={(v) => updateConfig({ risk: { maxDailyLossPct: v } }, `Max daily loss set to ${v}%.`)}
-          />
-          <RiskNumberField
-            label="Max Exposure %"
-            value={config.risk.maxPositionExposurePct}
-            disabled={busy}
-            min={5}
-            max={100}
-            step={5}
-            onCommit={(v) => updateConfig({ risk: { maxPositionExposurePct: v } }, `Max exposure set to ${v}%.`)}
-          />
-          <RiskNumberField
-            label="Max Leverage"
-            value={config.risk.maxLeverageCap}
-            disabled={busy}
-            min={1.1}
-            max={5}
-            step={0.5}
-            onCommit={(v) => updateConfig({ risk: { maxLeverageCap: Math.min(5, v) } }, `Max leverage cap set to ${Math.min(5, v)}x.`)}
-          />
-          <RiskNumberField
-            label="Min Confidence %"
-            value={config.risk.minConfidenceScore}
-            disabled={busy}
-            min={30}
-            max={95}
-            step={1}
-            onCommit={(v) => updateConfig({ risk: { minConfidenceScore: v } }, `Min confidence set to ${v}%.`)}
-          />
-          <RiskNumberField
-            label="Reinvest Profits %"
-            value={config.risk.reinvestRealizedProfitPct}
-            disabled={busy}
-            min={0}
-            max={100}
-            step={5}
-            onCommit={(v) => updateConfig({ risk: { reinvestRealizedProfitPct: v } }, `Realized profit reinvestment set to ${v}%.`)}
-          />
-        </div>
+        {proOpen && (
+          <div className="px-5 sm:px-6 pb-6 pt-4 border-t border-white/10 space-y-6">
+            {/* Direction & Active Markets */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-[#a8a3c4] block">
+                  Direction Permission
+                </label>
+                <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-black/35 border border-white/10">
+                  {(['LONG', 'SHORT', 'BOTH'] as DirectionMode[]).map((mode) => {
+                    const active = config.directionMode === mode;
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          updateConfig({ directionMode: mode }, `Direction mode set to ${mode}.`)
+                        }
+                        className={`min-h-[38px] rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                          active
+                            ? 'bg-[#9945FF] text-white font-semibold'
+                            : 'text-[#a8a3c4] hover:text-white'
+                        }`}
+                      >
+                        {mode === 'BOTH' ? 'Auto Both' : mode}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-[#a8a3c4] block">
+                  Active Perpetual Markets
+                </label>
+                <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-black/35 border border-white/10">
+                  {(['SOL', 'BTC', 'ETH'] as AssetSymbol[]).map((asset) => {
+                    const active = config.selectedAssets.includes(asset);
+                    return (
+                      <button
+                        key={asset}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleToggleAsset(asset)}
+                        className={`min-h-[38px] rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                          active
+                            ? 'bg-[#14F195]/20 text-[#14F195] border border-[#14F195]/40'
+                            : 'text-[#8f89b0] hover:text-white border border-transparent'
+                        }`}
+                      >
+                        {asset}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Timed Automation Session */}
+            <div className="pt-5 border-t border-white/10 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <Clock className="w-3.5 h-3.5 text-[#14F195]" />
+                  <span className="font-semibold text-white">Timed Automation Session</span>
+                  {sessionActive && (
+                    <span className="font-mono-tabular text-[#14F195]">
+                      {fmtCountdown(sessionRemainingMs)} remaining
+                    </span>
+                  )}
+                  {autoSession && (
+                    <span className="font-mono-tabular text-[#a8a3c4]">
+                      · {autoSession.tradeCount} trades · PnL{' '}
+                      <strong className={autoSession.sessionPnlUsd >= 0 ? 'text-[#14F195]' : 'text-[#F43F9E]'}>
+                        {autoSession.sessionPnlUsd >= 0 ? '+' : ''}
+                        {fmtUsd(autoSession.sessionPnlUsd)}
+                      </strong>
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex rounded-xl bg-black/35 border border-white/10 p-0.5">
+                    {([1, 4, 8, 24] as AutomationDurationHours[]).map((hrs) => (
+                      <button
+                        key={hrs}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setSelectedDuration(hrs)}
+                        className={`min-h-[34px] px-3 rounded-lg text-[11px] font-mono-tabular font-semibold cursor-pointer ${
+                          selectedDuration === hrs
+                            ? 'bg-[#9945FF] text-white'
+                            : 'text-[#a8a3c4] hover:text-white'
+                        }`}
+                      >
+                        {hrs}H
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="inline-flex flex-wrap rounded-xl bg-black/35 border border-white/10 p-0.5 gap-0.5">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleChangeSessionPolicy('STOP_NEW_ENTRIES_MANAGE_OPEN')}
+                      className={`min-h-[34px] px-3 rounded-lg text-[11px] font-medium cursor-pointer ${
+                        (sessionActive ? autoSession?.expirationPolicy : selectedExpPolicy) ===
+                        'STOP_NEW_ENTRIES_MANAGE_OPEN'
+                          ? 'bg-[#14F195]/20 text-[#14F195]'
+                          : 'text-[#a8a3c4] hover:text-white'
+                      }`}
+                    >
+                      Keep SL/TP on Expiry
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleChangeSessionPolicy('CLOSE_AT_EXPIRATION')}
+                      className={`min-h-[34px] px-3 rounded-lg text-[11px] font-medium cursor-pointer ${
+                        (sessionActive ? autoSession?.expirationPolicy : selectedExpPolicy) ===
+                        'CLOSE_AT_EXPIRATION'
+                          ? 'bg-[#F43F9E]/22 text-pink-100'
+                          : 'text-[#a8a3c4] hover:text-white'
+                      }`}
+                    >
+                      Auto-Close on Expiry
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={busy || config.killSwitchActive || config.signerRevoked}
+                  onClick={() => void handleStartTimedSession()}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#14F195]/20 hover:bg-[#14F195]/30 disabled:opacity-40 border border-[#14F195]/40 text-xs font-semibold text-[#14F195] whitespace-nowrap cursor-pointer"
+                >
+                  {sessionActive ? `Restart ${selectedDuration}H` : `Start ${selectedDuration}H Session`}
+                </button>
+                {sessionActive && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleStopTimedSession()}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-xs font-medium text-white whitespace-nowrap cursor-pointer"
+                  >
+                    End Session
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* 8 Deterministic Risk Controls */}
+            <div className="pt-5 border-t border-white/10 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-semibold text-white">Deterministic Risk Parameters</h4>
+                  <p className="text-xs text-[#a8a3c4]">
+                    Enforced server-side before every trade. AI signals cannot override these limits.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  {onOpenWizard && (
+                    <button
+                      type="button"
+                      onClick={onOpenWizard}
+                      className="min-h-[36px] inline-flex items-center gap-1.5 px-3 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/12 text-xs text-[#e9ddff] cursor-pointer"
+                    >
+                      <ListChecks className="w-3.5 h-3.5 text-[#14F195]" />
+                      Setup Wizard
+                    </button>
+                  )}
+                  <label className="inline-flex items-center gap-2 text-xs text-[#d9d4f7] cursor-pointer min-h-[36px]">
+                    <input
+                      type="checkbox"
+                      checked={config.useGeminiAnalysis}
+                      onChange={(e) =>
+                        updateConfig(
+                          { useGeminiAnalysis: e.target.checked },
+                          e.target.checked
+                            ? 'Native Smart AI + Hybrid analysis enabled.'
+                            : 'Switched to pure Native Quant engine.'
+                        )
+                      }
+                      className="accent-[#14F195] w-4 h-4"
+                    />
+                    Smart AI Engine
+                  </label>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3.5">
+                <RiskNumberField
+                  label="Target Notional $"
+                  value={targetNotionalUsd}
+                  disabled={busy}
+                  min={50}
+                  max={10000}
+                  step={250}
+                  onCommit={(v) =>
+                    updateConfig(
+                      { risk: { targetNotionalUsd: Math.min(10000, Math.max(50, v)) } },
+                      `Target notional set to $${Math.min(10000, Math.max(50, v)).toLocaleString()}.`
+                    )
+                  }
+                />
+                <RiskNumberField
+                  label="Max Notional $"
+                  value={maxNotionalUsd}
+                  disabled={busy}
+                  min={50}
+                  max={10000}
+                  step={250}
+                  onCommit={(v) =>
+                    updateConfig(
+                      { risk: { maxNotionalUsd: Math.min(10000, Math.max(50, v)) } },
+                      `Max notional set to $${Math.min(10000, Math.max(50, v)).toLocaleString()}.`
+                    )
+                  }
+                />
+                <RiskNumberField
+                  label="Max Drawdown %"
+                  value={config.risk.maxAccountDrawdownPct}
+                  disabled={busy}
+                  min={1}
+                  max={80}
+                  step={1}
+                  onCommit={(v) => updateConfig({ risk: { maxAccountDrawdownPct: v } }, `Max drawdown set to ${v}%.`)}
+                />
+                <RiskNumberField
+                  label="Max Daily Loss %"
+                  value={config.risk.maxDailyLossPct}
+                  disabled={busy}
+                  min={0.5}
+                  max={50}
+                  step={0.5}
+                  onCommit={(v) => updateConfig({ risk: { maxDailyLossPct: v } }, `Max daily loss set to ${v}%.`)}
+                />
+                <RiskNumberField
+                  label="Max Exposure %"
+                  value={config.risk.maxPositionExposurePct}
+                  disabled={busy}
+                  min={5}
+                  max={100}
+                  step={5}
+                  onCommit={(v) => updateConfig({ risk: { maxPositionExposurePct: v } }, `Max exposure set to ${v}%.`)}
+                />
+                <RiskNumberField
+                  label="Max Leverage"
+                  value={config.risk.maxLeverageCap}
+                  disabled={busy}
+                  min={1.1}
+                  max={5}
+                  step={0.5}
+                  onCommit={(v) => updateConfig({ risk: { maxLeverageCap: Math.min(5, v) } }, `Max leverage cap set to ${Math.min(5, v)}x.`)}
+                />
+                <RiskNumberField
+                  label="Min Confidence %"
+                  value={config.risk.minConfidenceScore}
+                  disabled={busy}
+                  min={30}
+                  max={95}
+                  step={1}
+                  onCommit={(v) => updateConfig({ risk: { minConfidenceScore: v } }, `Min confidence set to ${v}%.`)}
+                />
+                <RiskNumberField
+                  label="Compound Profit %"
+                  value={config.risk.reinvestRealizedProfitPct}
+                  disabled={busy}
+                  min={0}
+                  max={100}
+                  step={5}
+                  onCommit={(v) => updateConfig({ risk: { reinvestRealizedProfitPct: v } }, `Profit compounding set to ${v}%.`)}
+                />
+              </div>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );
@@ -1090,7 +1160,7 @@ function RiskNumberField({
 }) {
   return (
     <label className="block space-y-1.5">
-      <span className="text-xs text-slate-400">{label}</span>
+      <span className="text-[11px] text-[#a8a3c4]">{label}</span>
       <input
         type="number"
         disabled={disabled}
@@ -1105,7 +1175,7 @@ function RiskNumberField({
             onCommit(parsed);
           }
         }}
-        className="w-full min-h-[40px] px-3 rounded-xl bg-black/40 border border-white/10 focus:border-amber-400/60 focus:outline-none text-sm font-mono-tabular text-white"
+        className="w-full min-h-[40px] px-3 rounded-xl bg-black/40 border border-white/12 focus:border-[#14F195]/70 focus:outline-none text-sm font-mono-tabular text-white"
       />
     </label>
   );

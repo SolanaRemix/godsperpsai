@@ -181,16 +181,30 @@ test('V1.6 Devnet Suite: Devnet wallets are strictly isolated from Mainnet signi
     assert.equal(mainOnDevnet.ok, false);
     assert.match(mainOnDevnet.error ?? '', /never sign Devnet/);
 
-    // Switch to MAINNET stays HTTP 403 locked
-    const switchAttempt = netCtrl.switchNetwork('MAINNET', 'test-operator');
-    assert.equal(switchAttempt.ok, false);
-    assert.equal(switchAttempt.status, 403);
+    // Switch to MAINNET succeeds when enabled by default, and returns HTTP 403 when MAINNET_EXECUTION_LOCK=true
+    const prevLock = process.env.MAINNET_EXECUTION_LOCK;
+    try {
+      delete process.env.MAINNET_EXECUTION_LOCK;
+      const status = netCtrl.getPublicStatus();
+      assert.equal(status.mainnetLock, false);
+      assert.equal(NETWORK_PRESETS.MAINNET.executionAllowed, true);
+      assert.equal(status.presets?.MAINNET.executionAllowed, true);
+      assert.equal(status.presets?.DEVNET.expectedGenesisHash, SOLANA_GENESIS_HASHES.DEVNET);
 
-    const status = netCtrl.getPublicStatus();
-    assert.equal(status.mainnetLock, true);
-    assert.equal(NETWORK_PRESETS.MAINNET.executionAllowed, false);
-    assert.equal(status.presets?.MAINNET.executionAllowed, false);
-    assert.equal(status.presets?.DEVNET.expectedGenesisHash, SOLANA_GENESIS_HASHES.DEVNET);
+      const switchEnabled = netCtrl.switchNetwork('MAINNET', 'test-operator');
+      assert.equal(switchEnabled.ok, true);
+      assert.equal(netCtrl.getActiveNetwork(), 'MAINNET');
+      netCtrl.switchNetwork('PAPER', 'test-operator');
+
+      process.env.MAINNET_EXECUTION_LOCK = 'true';
+      const switchBlocked = netCtrl.switchNetwork('MAINNET', 'test-operator');
+      assert.equal(switchBlocked.ok, false);
+      assert.equal(switchBlocked.status, 403);
+      assert.equal(netCtrl.getPublicStatus().mainnetLock, true);
+    } finally {
+      if (prevLock === undefined) delete process.env.MAINNET_EXECUTION_LOCK;
+      else process.env.MAINNET_EXECUTION_LOCK = prevLock;
+    }
   } finally {
     if (prevDev === undefined) delete process.env.DEVNET_SIGNER_PUBKEY;
     else process.env.DEVNET_SIGNER_PUBKEY = prevDev;
@@ -307,9 +321,9 @@ test('V1.6 Production Gap Suite: /api/jupiter/simulate, /api/health, /api/ready,
       mainnetLock: boolean;
     };
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, '1.6.0-rc.1');
+    assert.equal(healthJson.version, '1.6.0');
     assert.equal(healthJson.region, 'us-west1');
-    assert.equal(healthJson.mainnetLock, true);
+    assert.equal(healthJson.mainnetLock, false);
 
     const readyRes = await fetch(`${base}/api/ready`);
     assert.equal(readyRes.status, 200);
@@ -321,7 +335,7 @@ test('V1.6 Production Gap Suite: /api/jupiter/simulate, /api/health, /api/ready,
     };
     assert.equal(readyJson.ready, true);
     assert.equal(readyJson.region, 'us-west1');
-    assert.equal(readyJson.mainnetLock, true);
+    assert.equal(readyJson.mainnetLock, false);
     assert.equal(readyJson.appCheckEnforced, false);
 
     // 2. Claim initial owner token
@@ -390,7 +404,7 @@ test('V1.6 Production Gap Suite: /api/jupiter/simulate, /api/health, /api/ready,
       simulation: { ok: boolean; networkIdentityVerified: boolean; programIdsFound: string[] };
     };
     assert.equal(devnetJson.ok, true);
-    assert.equal(devnetJson.mainnetLock, true);
+    assert.equal(devnetJson.mainnetLock, false);
     assert.equal(devnetJson.simulation.ok, true);
     assert.equal(devnetJson.simulation.networkIdentityVerified, true);
     assert(devnetJson.simulation.programIdsFound.includes(JUPITER_PERPS_PROGRAM_ID));

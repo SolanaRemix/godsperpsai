@@ -14,7 +14,7 @@ import {
   SOLANA_GENESIS_HASHES,
 } from './env.ts';
 import { getCloudKmsKeyResourceName } from './gcpKms.ts';
-import { ALLOWED_SOLANA_PROGRAM_IDS } from './signer.ts';
+import { ALLOWED_SOLANA_PROGRAM_IDS, AutomationSignerPolicyGuard } from './signer.ts';
 import { createEmptyMultiUserWalletState, DurableStore, getTodayUtcKey, redactSecrets } from './store.ts';
 import {
   AssetSymbol,
@@ -412,6 +412,7 @@ export class SmartWalletService {
   private rpcClient: SolanaWalletRpcClient;
   private priceLookup: PriceLookupFn;
   private fetchFn: typeof fetch;
+  private signerGuard = new AutomationSignerPolicyGuard();
 
   constructor(params: {
     store: DurableStore;
@@ -1572,6 +1573,45 @@ export class SmartWalletService {
         .reverse()
         .sort((a, b) => b.grantedAt - a.grantedAt)[0] ?? null;
 
+    // 0. Enforce global backend secure automation signer policy (kill switch, signer revocation,
+    // deterministic daily drawdown / account drawdown / consecutive-loss cooldown, replay protection, drain/ALT guard)
+    const appState = this.store.getState();
+    const globalSignerDecision = this.signerGuard.evaluate(
+      {
+        network: params.network,
+        action: params.action,
+        serializedTxBase64: params.serializedTxBase64,
+        notionalUsd: params.notionalUsd,
+        requestedLeverage: params.requestedLeverage,
+        config: appState.config,
+        capital: appState.capital,
+        dailyTxCount: appState.dailyTxCount ?? 0,
+        walletPubkey: wallet.tradingAuthorityPublicKey,
+        allowEmergencyReduceOnly:
+          params.action === 'CLOSE_POSITION' ||
+          params.action === 'REDUCE_POSITION' ||
+          params.action === 'CANCEL_TPSL',
+        now,
+      },
+      { recordOnApproval: false }
+    );
+    if (!globalSignerDecision.allowed) {
+      this.store.mutate((s) => {
+        const state = s.userWalletsState ?? createEmptyMultiUserWalletState();
+        s.userWalletsState = state;
+        this.appendWalletAudit(state, {
+          walletId: wallet.id,
+          userId: actor.id,
+          network: params.network,
+          category: 'SIGNING_BLOCKED',
+          severity: 'BLOCKED',
+          message: `Global automation signer guard rejected (${globalSignerDecision.code}): ${globalSignerDecision.reason}`,
+          data: { action: params.action, notionalUsd: params.notionalUsd, requestedLeverage: params.requestedLeverage },
+        });
+      });
+      return { ok: false, status: 403, code: globalSignerDecision.code, error: globalSignerDecision.reason };
+    }
+
     // 1. Validate delegated policy, expiry, revocation, prohibited actions, capital allocation, and Solana tx program allowlist
     const policyCheck = validateDelegatedSigningRequest({
       network: params.network,
@@ -1693,6 +1733,10 @@ export class SmartWalletService {
         simulation: signRes.simulation,
         error: signRes.error ?? 'Native vault declined to sign transaction.',
       };
+    }
+
+    if (globalSignerDecision.txDigest) {
+      this.signerGuard.recordApprovedDigest(globalSignerDecision.txDigest, undefined, now);
     }
 
     // Update session usage counters + append audit

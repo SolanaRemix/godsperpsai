@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import pg from 'pg';
-import { logStructured, parseSqlPort, parseSqlSsl } from './env.ts';
+import { isPostgresEnabledByConfig, logStructured, parseSqlPort, parseSqlSsl } from './env.ts';
 import { sanitizeRiskConfigFromDb } from './store.ts';
 import {
   AuditEvent,
@@ -281,6 +281,9 @@ export function parseDatabaseUrlConfig(rawUrl: string | undefined): pg.PoolConfi
 }
 
 function readPgConfig(): pg.PoolConfig | null {
+  if (!isPostgresEnabledByConfig()) {
+    return null;
+  }
   const host = (process.env.SQL_HOST ?? '').trim();
   const user = (process.env.SQL_USER ?? '').trim();
   const password = (process.env.SQL_PASSWORD ?? '').trim();

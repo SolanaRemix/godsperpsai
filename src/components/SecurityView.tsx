@@ -9,6 +9,7 @@ import {
   Radio,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
 } from 'lucide-react';
 import { api, fmtDateTime } from '../lib/api';
 import {
@@ -229,29 +230,56 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
 
   return (
     <div className="space-y-6">
-      {/* Mainnet Lock Hero */}
-      <section className="glass-panel-crimson rounded-2xl p-5 sm:p-6">
+      {/* Mainnet Status Hero */}
+      <section
+        className={`rounded-2xl p-5 sm:p-6 ${
+          state.mainnetLock
+            ? 'glass-panel-crimson'
+            : 'glass-panel border border-emerald-400/30 bg-emerald-950/20'
+        }`}
+      >
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1">
-            <div className="inline-flex items-center gap-1.5 text-xs font-medium text-red-300">
-              <Lock className="w-3.5 h-3.5" />
-              MAINNET_EXECUTION_LOCK = TRUE
+            <div
+              className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                state.mainnetLock ? 'text-red-300' : 'text-emerald-300'
+              }`}
+            >
+              {state.mainnetLock ? (
+                <Lock className="w-3.5 h-3.5" />
+              ) : (
+                <ShieldCheck className="w-3.5 h-3.5" />
+              )}
+              {state.mainnetLock
+                ? 'MAINNET_EXECUTION_LOCK = TRUE'
+                : 'MAINNET ENABLED · CAPITAL GUARDRAILS ACTIVE'}
             </div>
             <h2 className="text-xl sm:text-2xl font-semibold text-white">
-              Mainnet Execution Is Strictly Locked
+              {state.mainnetLock
+                ? 'Mainnet Execution Is Strictly Locked'
+                : 'Solana Mainnet Enabled (Jupiter Perps v1)'}
             </h2>
-            <p className="text-xs sm:text-sm text-red-100/80 max-w-2xl">
-              {blockedCount} release gates remain blocked. Real orders cannot execute and are never
-              silently simulated as live. Every blocked attempt is written to the SHA-256 audit log.
+            <p
+              className={`text-xs sm:text-sm max-w-2xl ${
+                state.mainnetLock ? 'text-red-100/80' : 'text-emerald-100/80'
+              }`}
+            >
+              {state.mainnetLock
+                ? `${blockedCount} release gates remain blocked. Real orders cannot execute while locked. Every blocked attempt is written to the SHA-256 audit log.`
+                : 'Solana Mainnet-Beta is unlocked and verified with genesis-hash checks, universal 5x leverage cap, $10,000 notional ceiling, daily drawdown protection, and emergency kill switch.'}
             </p>
           </div>
           <button
             type="button"
             disabled={busy}
             onClick={handleTestMainnetLock}
-            className="min-h-[44px] px-4 rounded-xl bg-red-500/20 hover:bg-red-500/30 border border-red-400/40 text-xs font-semibold text-red-100 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            className={`min-h-[44px] px-4 rounded-xl border text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              state.mainnetLock
+                ? 'bg-red-500/20 hover:bg-red-500/30 border-red-400/40 text-red-100'
+                : 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-100'
+            }`}
           >
-            Test Mainnet Lock
+            {state.mainnetLock ? 'Test Mainnet Lock' : 'Run Mainnet Pre-Flight Check'}
           </button>
         </div>
 

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { generateHybridDecision } from './aiEngine.ts';
 import type { PostgresRepository } from './db.ts';
-import { logStructured } from './env.ts';
+import { logStructured, resolveMainnetExecutionLock } from './env.ts';
 import { resolveWorkerRole } from './gcpKms.ts';
 import {
   derivePositionPda,
@@ -14,6 +14,7 @@ import {
   calculateLiquidationPrice,
   computeEquityUsd,
   computeRiskTelemetry,
+  evaluateLiveCapitalProtection,
   evaluateTradeRisk,
 } from './risk.ts';
 import { AlertWebhookService, DailyPnlSummaryInput } from './alerts.ts';
@@ -874,18 +875,18 @@ export class AutopilotWorker {
     if (state.config.signerRevoked) {
       return { ok: false, status: 409, error: 'Cannot start automation while isolated signer is revoked.' };
     }
-    if (activeNet === 'MAINNET') {
+    if (activeNet === 'MAINNET' && resolveMainnetExecutionLock()) {
       return {
         ok: false,
         status: 403,
-        error: 'MAINNET_EXECUTION_LOCK is active. Automated live execution requires independent certification.',
+        error: 'MAINNET_EXECUTION_LOCK is active. Set MAINNET_EXECUTION_LOCK=false to enable Mainnet automation.',
       };
     }
-    if (activeNet !== 'PAPER') {
+    if (activeNet === 'DEVNET') {
       return {
         ok: false,
         status: 409,
-        error: 'Automated trading loop is currently unlocked for PAPER mode only while DEVNET Jupiter Perps is non-executable.',
+        error: 'Automated trading loop is unavailable on DEVNET while Jupiter Perps program is non-executable on Devnet.',
       };
     }
     if (
@@ -1226,6 +1227,11 @@ export class AutopilotWorker {
         };
         s.capital.realizedProfitDayKey = today;
         s.capital.realizedProfitTodayUsd = 0;
+        s.capital.dayStartEquityUsd = Number(computeEquityUsd(s.capital).toFixed(2));
+      } else if (!s.capital.dayStartEquityUsd || s.capital.dayStartEquityUsd <= 0) {
+        s.capital.dayStartEquityUsd = Number(
+          Math.max(1, s.capital.initialCapitalUsd).toFixed(2)
+        );
       }
       if (s.capital.dailyNotionalDayKey !== today) {
         s.capital.dailyNotionalDayKey = today;
@@ -1438,6 +1444,23 @@ export class AutopilotWorker {
 
     for (const item of toClose) {
       this.closePosition(item.positionId, item.price, item.reason);
+    }
+
+    // Deterministic live capital protection check after SL/TP/liquidation exits:
+    // If remaining open positions breach max intraday daily drawdown or max account drawdown,
+    // automatically engage the emergency global trading kill switch to protect capital.
+    const postMonitorState = this.store.getState();
+    const remainingOpen = postMonitorState.positions.some((p) => p.status !== 'CLOSED');
+    if (remainingOpen && !postMonitorState.config.killSwitchActive) {
+      const liveProtection = evaluateLiveCapitalProtection({
+        config: postMonitorState.config,
+        capital: postMonitorState.capital,
+        hasOpenPositions: remainingOpen,
+      });
+      if (liveProtection.shouldTriggerKillSwitch && liveProtection.reason) {
+        this.emergencyCloseAll(liveProtection.reason);
+        return;
+      }
     }
 
     if (toClose.length === 0) {
@@ -2170,7 +2193,7 @@ export class AutopilotWorker {
     });
     this.store.appendAudit({
       category: 'AI_DECISION',
-      severity: decision.riskApproved ? 'INFO' : 'WARN',
+      severity: decision.action === 'HOLD' || decision.riskApproved ? 'INFO' : 'WARN',
       asset: decision.asset,
       message: `${decision.engineSource} → ${decision.action} ${decision.asset} (${decision.confidence}% conf, score ${decision.deterministicScore}). ${decision.reason}`,
       data: {

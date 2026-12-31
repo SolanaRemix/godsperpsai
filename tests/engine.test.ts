@@ -383,20 +383,18 @@ describe('GODS PERPS AI V1.4 — Owner Bootstrap, Account Security, Timed Automa
       'PORT=',
       'ACTIVE_NETWORK=',
       'MAINNET_EXECUTION_LOCK=',
+      'AUTO_START_AUTOMATION=true',
+      'STORAGE_MODE=BROWSER_CACHE',
       'SOLANA_RPC_URL=',
       'SOLANA_DEVNET_RPC_URL=',
       'JUPITER_PERPS_API_URL=',
-      'DATABASE_URL=',
       'SESSION_SECRET=',
       'WALLET_MASTER_KEY=',
-      'GEMINI_API_KEY=',
-      'FIREBASE_PROJECT_ID=',
-      'GCP_KMS_KEY_RESOURCE=',
-      'WORKER_ROLE=',
     ]) {
       assert.ok(envExample.includes(reqKey), `.env.example missing ${reqKey}`);
     }
     assert.ok(!/turnkey|privy/i.test(envExample), '.env.example must have zero Turnkey/Privy variables');
+    assert.ok(!/GEMINI_API_KEY|DISCORD_WEBHOOK_URL|TELEGRAM_BOT_TOKEN|DATABASE_URL/i.test(envExample), '.env.example must stay lean without unnecessary 3rd-party API or database vars');
   });
 });
 
@@ -674,7 +672,7 @@ describe('GODS PERPS AI V1.5 — Google Cloud, Firebase Auth, Double-Entry Ledge
     // Verify 5-tier environment setup classification & GCP auto-configuration status
     const envReport = validateEnvironment();
     assert.equal(envReport.paperReady, true);
-    assert.equal(envReport.mainnetExecutionLock, true);
+    assert.equal(envReport.mainnetExecutionLock, false);
     assert.ok(envReport.categoryCounts.AUTO_CONFIGURED >= 5);
     assert.ok(envReport.categoryCounts.NOT_REQUIRED >= 2);
     assert.ok(
@@ -835,7 +833,7 @@ describe('GODS PERPS AI V1.5.1 Complete Repair & Security Regressions', () => {
       version: string;
     };
     assert.equal(pkg.name, 'gods-perps-ai');
-    assert.equal(pkg.version, '1.6.0-rc.1');
+    assert.equal(pkg.version, '1.6.0');
 
     const ci = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/ci.yml'), 'utf8');
     const release = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/release.yml'), 'utf8');
@@ -1003,15 +1001,19 @@ describe('GODS PERPS AI V1.5.2 — Release Hardening, KMS Wallet Lifecycle & Env
       assert.ok(dockerignore.includes(requiredPattern), `.dockerignore missing ${requiredPattern}`);
     }
 
-    // 2. Env templates contain zero secrets and keep MAINNET_EXECUTION_LOCK=true + us-west1
+    // 2. Env templates contain zero secrets (cloud templates keep MAINNET_EXECUTION_LOCK=true + us-west1 + empty DATABASE_URL; lean .env.example enables Mainnet)
     for (const envFile of ['.env.example', '.env.development.example', '.env.production.example']) {
       const content = fs.readFileSync(path.join(root, envFile), 'utf8');
-      assert.ok(content.includes('MAINNET_EXECUTION_LOCK=true'), `${envFile} must lock mainnet`);
-      assert.ok(content.includes('GCP_REGION=us-west1'), `${envFile} must use us-west1`);
+      assert.ok(content.includes('MAINNET_EXECUTION_LOCK='), `${envFile} must define MAINNET_EXECUTION_LOCK`);
       assert.ok(!content.includes('us-central1'), `${envFile} must not reference us-central1`);
-      assert.ok(/DATABASE_URL=\s*\n/.test(content), `${envFile} must not contain plaintext DATABASE_URL`);
       assert.ok(/SESSION_SECRET=\s*\n/.test(content), `${envFile} must not contain plaintext SESSION_SECRET`);
       assert.ok(/WALLET_MASTER_KEY=\s*\n/.test(content), `${envFile} must not contain plaintext WALLET_MASTER_KEY`);
+    }
+    for (const cloudEnvFile of ['.env.development.example', '.env.production.example']) {
+      const content = fs.readFileSync(path.join(root, cloudEnvFile), 'utf8');
+      assert.ok(content.includes('MAINNET_EXECUTION_LOCK=true'), `${cloudEnvFile} must lock mainnet`);
+      assert.ok(content.includes('GCP_REGION=us-west1'), `${cloudEnvFile} must use us-west1`);
+      assert.ok(/DATABASE_URL=\s*\n/.test(content), `${cloudEnvFile} must not contain plaintext DATABASE_URL`);
     }
     const prodEnv = fs.readFileSync(path.join(root, '.env.production.example'), 'utf8');
     assert.ok(prodEnv.includes('REQUIRE_POSTGRES=true'));
@@ -1041,9 +1043,9 @@ describe('GODS PERPS AI V1.5.2 — Release Hardening, KMS Wallet Lifecycle & Env
     assert.ok(readme.includes('MAINNET_EXECUTION_LOCK=true'));
     assert.ok(readme.includes('ai-studio-fb7fe249'));
 
-    // 5. server.ts reports 1.6.0-rc.1 and checks requirePostgres on boot
+    // 5. server.ts reports stable 1.6.0 and checks requirePostgres on boot
     const serverSrc = fs.readFileSync(path.join(root, 'server.ts'), 'utf8');
-    assert.ok(serverSrc.includes("version: '1.6.0-rc.1'"));
+    assert.ok(serverSrc.includes("version: '1.6.0'"));
     assert.ok(serverSrc.includes('REQUIRE_POSTGRES=true'));
   });
 

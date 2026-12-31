@@ -581,7 +581,7 @@ export interface WalletProviderHealth {
   masterKeyConfigured: boolean;
   masterKeyFingerprint: string | null;
   externalProviderDependencies: readonly [];
-  mainnetExecutionLock: true;
+  mainnetExecutionLock: boolean;
   reason: string;
   requiredEnvVars: string[];
   configuredEnvVars: string[];

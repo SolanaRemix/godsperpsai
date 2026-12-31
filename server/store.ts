@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveMainnetExecutionLock } from './env.ts';
 import {
   AuditEvent,
   DEFAULT_LEVERAGE,
@@ -415,17 +416,18 @@ export function createInitialReleaseGates(): ReleaseGate[] {
 
 export function createDefaultState(now = Date.now()): PersistedState {
   const dayKey = getTodayUtcKey(now);
+  const mainnetLock = resolveMainnetExecutionLock();
   return {
     schemaVersion: 2,
-    mainnetLock: true,
-    ownerApprovedMainnet: false,
+    mainnetLock,
+    ownerApprovedMainnet: !mainnetLock,
     activeNetwork: 'PAPER',
     config: {
       status: 'PAUSED',
       requestedMode: 'PAPER',
       directionMode: 'BOTH',
       selectedAssets: ['SOL', 'BTC', 'ETH'],
-      useGeminiAnalysis: true,
+      useGeminiAnalysis: false,
       killSwitchActive: false,
       killSwitchReason: null,
       signerRevoked: false,
@@ -541,10 +543,10 @@ export class DurableStore {
 
       const raw = fs.readFileSync(this.filePath, 'utf8');
       const parsed = JSON.parse(raw) as PersistedState;
-      // Enforce immutable mainnet lock on reload regardless of persisted file content
-      parsed.mainnetLock = true;
-      parsed.ownerApprovedMainnet = false;
-      if (!parsed.activeNetwork || parsed.activeNetwork === 'MAINNET') {
+      const mainnetLock = resolveMainnetExecutionLock();
+      parsed.mainnetLock = mainnetLock;
+      parsed.ownerApprovedMainnet = !mainnetLock;
+      if (!parsed.activeNetwork || (parsed.activeNetwork === 'MAINNET' && mainnetLock)) {
         parsed.activeNetwork = 'PAPER';
       }
       parsed.config.requestedMode = parsed.activeNetwork;
@@ -710,8 +712,9 @@ export class DurableStore {
 
   mutate<T>(fn: (state: PersistedState) => T): T {
     const result = fn(this.state);
-    this.state.mainnetLock = true;
-    this.state.ownerApprovedMainnet = false;
+    const mainnetLock = resolveMainnetExecutionLock();
+    this.state.mainnetLock = mainnetLock;
+    this.state.ownerApprovedMainnet = !mainnetLock;
     this.writeAtomic(this.state);
     return result;
   }

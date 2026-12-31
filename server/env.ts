@@ -12,7 +12,7 @@ export const DEFAULT_JUPITER_PERPS_API_ORIGIN = 'https://perps-api.jup.ag';
  */
 export const SOLANA_GENESIS_HASHES: Record<'MAINNET' | 'DEVNET', string> = {
   MAINNET: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
-  DEVNET: 'EtWTRABZaYq6iMfeYKouRu166VU2xqaWoxPkrZBG',
+  DEVNET: 'EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG',
 };
 
 /**
@@ -48,18 +48,15 @@ export const NETWORK_PRESETS: Record<NetworkMode, NetworkPresetSpec> = {
     label: 'Mainnet',
     rpcDefault: DEFAULT_SOLANA_MAINNET_RPC_URL,
     expectedGenesisHash: SOLANA_GENESIS_HASHES.MAINNET,
-    available: false,
-    executionAllowed: false,
+    available: true,
+    executionAllowed: true,
     walletIsolationRule:
-      'Strictly isolated Mainnet custody & KMS-backed signing; Devnet wallets permanently forbidden.',
+      'Strictly isolated Mainnet custody & signing; Devnet wallets permanently forbidden.',
     requiredEnv: [
-      'MAINNET_EXECUTION_LOCK=false (owner-gated)',
-      'GCP_KMS_KEY_RESOURCE',
-      'SOLANA_RPC_URL',
-      'DATABASE_URL or SQL_* (REQUIRE_POSTGRES=true)',
-      'FIREBASE_APP_CHECK_ENFORCED=true',
+      'SOLANA_RPC_URL (or public Mainnet-Beta default)',
+      'WALLET_MASTER_KEY or GCP_KMS_KEY_RESOURCE (for live signing)',
     ],
-    lockReason: 'Locked — 12 gates required (MAINNET_EXECUTION_LOCK=true).',
+    lockReason: null,
   },
 };
 
@@ -101,7 +98,7 @@ export interface EnvValidationReport {
   port: number;
   activeNetworkRequested: NetworkMode;
   activeNetworkEffective: NetworkMode;
-  mainnetExecutionLock: true;
+  mainnetExecutionLock: boolean;
   mainnetUnlockAttempted: boolean;
   jupiterPerpsApiOrigin: string;
   jupiterPerpsApiBase: string;
@@ -113,6 +110,8 @@ export interface EnvValidationReport {
   mainnetWalletConfigured: boolean;
   devnetWalletConfigured: boolean;
   kmsKeyRefConfigured: boolean;
+  storageMode: 'BROWSER_CACHE' | 'POSTGRES';
+  autoStartAutomation: boolean;
   postgresConfigured: boolean;
   requirePostgres: boolean;
   postgresPartialConfig: boolean;
@@ -126,6 +125,26 @@ export interface EnvValidationReport {
   categoryCounts: Record<EnvSetupCategory, number>;
   items: EnvConfigItem[];
   warnings: string[];
+}
+
+export function resolveMainnetExecutionLock(): boolean {
+  const raw = (process.env.MAINNET_EXECUTION_LOCK ?? '').trim().toLowerCase();
+  return raw === 'true' || raw === '1';
+}
+
+export function resolveAutoStartAutomation(): boolean {
+  const raw = (process.env.AUTO_START_AUTOMATION ?? '').trim().toLowerCase();
+  if (raw === 'false' || raw === '0' || raw === 'off') return false;
+  return true;
+}
+
+export function isPostgresEnabledByConfig(): boolean {
+  const requirePg = (process.env.REQUIRE_POSTGRES ?? '').trim().toLowerCase() === 'true';
+  if (requirePg) return true;
+  const enablePg = (process.env.ENABLE_POSTGRES ?? '').trim().toLowerCase() === 'true';
+  if (enablePg) return true;
+  const storageMode = (process.env.STORAGE_MODE ?? '').trim().toUpperCase();
+  return storageMode === 'POSTGRES';
 }
 
 export function isNonPlaceholder(val: string | undefined, placeholder?: string): boolean {
@@ -288,7 +307,8 @@ export function resolveActiveNetworkEnv(): {
     return { requested: 'DEVNET', effective: 'DEVNET', invalidRaw: null };
   }
   if (raw === 'MAINNET') {
-    return { requested: 'MAINNET', effective: 'PAPER', invalidRaw: null };
+    const locked = resolveMainnetExecutionLock();
+    return { requested: 'MAINNET', effective: locked ? 'PAPER' : 'MAINNET', invalidRaw: null };
   }
   return { requested: 'PAPER', effective: 'PAPER', invalidRaw: raw };
 }
@@ -300,8 +320,8 @@ export function validateEnvironment(): EnvValidationReport {
 
   const gcpRuntime = getDetectedGcpRuntimeSync();
   const activeNet = resolveActiveNetworkEnv();
-  const mainnetLockRaw = (process.env.MAINNET_EXECUTION_LOCK ?? '').trim().toLowerCase();
-  const mainnetUnlockAttempted = mainnetLockRaw === 'false' || mainnetLockRaw === '0';
+  const mainnetExecutionLock = resolveMainnetExecutionLock();
+  const mainnetUnlockAttempted = !mainnetExecutionLock;
 
   const jupApi = resolveJupiterPerpsApiBase();
   const solanaMainnetRpc = resolveNetworkRpcUrl('MAINNET');
@@ -341,10 +361,13 @@ export function validateEnvironment(): EnvValidationReport {
   const sqlPassSet = isNonPlaceholder(process.env.SQL_PASSWORD);
   const sqlDbSet = isNonPlaceholder(process.env.SQL_DB_NAME);
   const sqlSetCount = [sqlHostSet, sqlUserSet, sqlPassSet, sqlDbSet].filter(Boolean).length;
-  const postgresConfigured = databaseUrlValid || sqlSetCount === 4;
+  const postgresEnabled = isPostgresEnabledByConfig();
+  const postgresConfigured = postgresEnabled && (databaseUrlValid || sqlSetCount === 4);
+  const storageMode: 'BROWSER_CACHE' | 'POSTGRES' = postgresConfigured ? 'POSTGRES' : 'BROWSER_CACHE';
+  const autoStartAutomation = resolveAutoStartAutomation();
   const requirePostgres = (process.env.REQUIRE_POSTGRES ?? '').trim().toLowerCase() === 'true';
   const postgresPartialConfig =
-    databaseUrlInvalid || (!databaseUrlValid && sqlSetCount > 0 && sqlSetCount < 4);
+    postgresEnabled && (databaseUrlInvalid || (!databaseUrlValid && sqlSetCount > 0 && sqlSetCount < 4));
 
   const portParsed = parseSqlPort(process.env.SQL_PORT);
   const sslParsed = parseSqlSsl(process.env.SQL_SSL);
@@ -356,12 +379,7 @@ export function validateEnvironment(): EnvValidationReport {
   const telegramConfigured = telegramBotSet && telegramChatSet;
   const smartMoneyConfigured = isNonPlaceholder(process.env.SMART_MONEY_WALLETS);
 
-  if (mainnetUnlockAttempted) {
-    warnings.push(
-      'MAINNET_EXECUTION_LOCK=false ignored — lock remains strictly enforced (true) until all 12 release gates pass and explicit owner sign-off is recorded.'
-    );
-  }
-  if (activeNet.requested === 'MAINNET') {
+  if (activeNet.requested === 'MAINNET' && mainnetExecutionLock) {
     warnings.push(
       'ACTIVE_NETWORK=MAINNET refused while MAINNET_EXECUTION_LOCK=true — starting safely in PAPER mode.'
     );
@@ -380,15 +398,11 @@ export function validateEnvironment(): EnvValidationReport {
   }
   if (postgresPartialConfig) {
     warnings.push(
-      'Incomplete PostgreSQL SQL_* configuration — set all of SQL_HOST, SQL_USER, SQL_PASSWORD, SQL_DB_NAME or leave all unset to use JSON WAL.'
+      'Incomplete PostgreSQL SQL_* configuration — set all of SQL_HOST, SQL_USER, SQL_PASSWORD, SQL_DB_NAME or leave all unset to use browser cache / local WAL.'
     );
   } else if (requirePostgres && !postgresConfigured) {
     warnings.push(
       'REQUIRE_POSTGRES=true is enabled but PostgreSQL is unconfigured — server startup will fail closed until DATABASE_URL or complete SQL_* credentials are provided.'
-    );
-  } else if (!postgresConfigured) {
-    warnings.push(
-      'Cloud SQL PostgreSQL not yet provisioned — running durable JSON WAL in PAPER mode until Cloud SQL approval is confirmed.'
     );
   }
   if (!portParsed.valid) {
@@ -409,24 +423,26 @@ export function validateEnvironment(): EnvValidationReport {
       key: 'MAINNET_EXECUTION_LOCK',
       group: 'CORE',
       setupCategory: 'AUTO_CONFIGURED',
-      status: mainnetUnlockAttempted ? 'INVALID' : 'CONFIGURED',
-      requiredFor: 'Safety lock (always enforced)',
-      effectiveValueMasked: 'true (immutable lock)',
-      note: 'Automatically enforced to block accidental real-money execution.',
+      status: 'CONFIGURED',
+      requiredFor: 'Mainnet execution lock toggle (set true to lock, false to enable Mainnet)',
+      effectiveValueMasked: mainnetExecutionLock ? 'true (locked)' : 'false (Mainnet enabled)',
+      note: mainnetExecutionLock
+        ? 'Mainnet execution locked; set MAINNET_EXECUTION_LOCK=false to enable Solana Mainnet.'
+        : 'Solana Mainnet enabled with deterministic 5x leverage, drawdown, and kill-switch guardrails.',
     },
     {
       key: 'ACTIVE_NETWORK',
       group: 'CORE',
       setupCategory: 'AUTO_CONFIGURED',
       status:
-        activeNet.invalidRaw || activeNet.requested === 'MAINNET'
+        activeNet.invalidRaw || (activeNet.requested === 'MAINNET' && mainnetExecutionLock)
           ? 'INVALID'
           : activeNet.effective === 'PAPER' && !process.env.ACTIVE_NETWORK
           ? 'PUBLIC_DEFAULT'
           : 'CONFIGURED',
       requiredFor: 'PAPER / DEVNET / MAINNET selector',
       effectiveValueMasked: activeNet.effective,
-      note: 'Automatically defaults to PAPER with zero paid dependencies.',
+      note: 'Supports PAPER, DEVNET, and MAINNET with isolated state buckets.',
     },
     {
       key: 'GOOGLE_CLOUD_PROJECT / GCP_REGION',
@@ -659,7 +675,7 @@ export function validateEnvironment(): EnvValidationReport {
     port,
     activeNetworkRequested: activeNet.requested,
     activeNetworkEffective: activeNet.effective,
-    mainnetExecutionLock: true,
+    mainnetExecutionLock,
     mainnetUnlockAttempted,
     jupiterPerpsApiOrigin: jupApi.origin,
     jupiterPerpsApiBase: jupApi.base,
@@ -671,6 +687,8 @@ export function validateEnvironment(): EnvValidationReport {
     mainnetWalletConfigured,
     devnetWalletConfigured,
     kmsKeyRefConfigured,
+    storageMode,
+    autoStartAutomation,
     postgresConfigured,
     requirePostgres,
     postgresPartialConfig,

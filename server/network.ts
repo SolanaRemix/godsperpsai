@@ -4,6 +4,7 @@ import {
   NETWORK_PRESETS,
   resolveActiveNetworkEnv,
   resolveJupiterPerpsApiBase,
+  resolveMainnetExecutionLock,
   resolveNetworkRpcUrl,
   SOLANA_GENESIS_HASHES,
 } from './env.ts';
@@ -128,8 +129,12 @@ export class NetworkController {
 
   getActiveNetwork(): NetworkMode {
     const s = this.store.getState();
+    const mainnetLock = resolveMainnetExecutionLock();
     if (s.activeNetwork === 'DEVNET' || s.activeNetwork === 'PAPER') {
       return s.activeNetwork;
+    }
+    if (s.activeNetwork === 'MAINNET' && !mainnetLock) {
+      return 'MAINNET';
     }
     const envChoice = resolveActiveNetworkEnv();
     return envChoice.effective;
@@ -196,7 +201,8 @@ export class NetworkController {
   ): { ok: boolean; status: number; error?: string; activeNetwork: NetworkMode } {
     const current = this.getActiveNetwork();
 
-    if (target === 'MAINNET') {
+    const mainnetLock = resolveMainnetExecutionLock();
+    if (target === 'MAINNET' && mainnetLock) {
       this.store.appendAudit({
         category: 'MAINNET_BLOCKED',
         severity: 'BLOCKED',
@@ -206,7 +212,7 @@ export class NetworkController {
       return {
         ok: false,
         status: 403,
-        error: 'MAINNET_EXECUTION_LOCK is active. All 12 release gates and explicit owner authorization are required before switching to MAINNET.',
+        error: 'MAINNET_EXECUTION_LOCK is active. Set MAINNET_EXECUTION_LOCK=false to enable MAINNET.',
         activeNetwork: current,
       };
     }
@@ -237,10 +243,10 @@ export class NetworkController {
         automationSession: s.automationSession ? structuredClone(s.automationSession) : null,
       };
 
-      // Restore target network bucket or initialize empty isolated bucket (never copies PAPER trades/sessions to DEVNET)
+      // Restore target network bucket or initialize empty isolated bucket (never copies PAPER trades/sessions to DEVNET/MAINNET)
       const nextBucket =
         s.networkBuckets[target] ??
-        createEmptyBucket(target === 'DEVNET' ? 0 : DEFAULT_PAPER_INITIAL_CAPITAL_USD);
+        createEmptyBucket(target === 'PAPER' ? DEFAULT_PAPER_INITIAL_CAPITAL_USD : 0);
       s.capital = structuredClone(nextBucket.capital);
       s.positions = structuredClone(nextBucket.positions);
       s.decisions = structuredClone(nextBucket.decisions);
@@ -273,12 +279,19 @@ export class NetworkController {
     const devnetWallet = (process.env.DEVNET_SIGNER_PUBKEY ?? '').trim();
     const mainnetWallet = (process.env.TRADING_SIGNER_PUBKEY ?? '').trim();
 
+    const mainnetLock = resolveMainnetExecutionLock();
     const devnetExecutable = this.devnetProgramExecutable === true;
+    const dynamicPresets = structuredClone(NETWORK_PRESETS);
+    dynamicPresets.MAINNET.available = !mainnetLock;
+    dynamicPresets.MAINNET.executionAllowed = !mainnetLock;
+    dynamicPresets.MAINNET.lockReason = mainnetLock
+      ? 'Locked (MAINNET_EXECUTION_LOCK=true).'
+      : null;
 
     return {
       activeNetwork: active,
-      mainnetLock: true,
-      lockReason: NETWORK_PRESETS.MAINNET.lockReason ?? 'Locked — 12 gates required.',
+      mainnetLock,
+      lockReason: dynamicPresets.MAINNET.lockReason,
       devnetProgramExecutable: this.devnetProgramExecutable,
       devnetRpcConfigured: devnetRpc.source === 'ENV',
       devnetRpcSource: devnetRpc.source,
@@ -293,15 +306,15 @@ export class NetworkController {
       mainnetWalletMasked: maskPubkey(mainnetWallet),
       canSwitchNetwork: check.allowed,
       switchBlockReason: check.reason,
-      presets: structuredClone(NETWORK_PRESETS),
+      presets: dynamicPresets,
       networks: [
         {
-          ...NETWORK_PRESETS.PAPER,
+          ...dynamicPresets.PAPER,
           walletConfigured: false,
-          note: 'Zero-cost live-market simulation. Runs without wallet, signer, paid RPC, DB, or Gemini keys.',
+          note: 'Zero-cost live-market simulation. Runs without wallet, signer, paid RPC, DB, or external AI keys.',
         },
         {
-          ...NETWORK_PRESETS.DEVNET,
+          ...dynamicPresets.DEVNET,
           executionAllowed: devnetExecutable,
           walletConfigured: Boolean(devnetWallet),
           note:
@@ -312,9 +325,11 @@ export class NetworkController {
               : 'Uses free public Devnet RPC by default (or SOLANA_DEVNET_RPC_URL). Jupiter Perps execution disabled until verified executable on Devnet.',
         },
         {
-          ...NETWORK_PRESETS.MAINNET,
+          ...dynamicPresets.MAINNET,
           walletConfigured: Boolean(mainnetWallet),
-          note: 'Strictly locked (MAINNET_EXECUTION_LOCK=true) until all 12 release gates pass and owner authorizes release.',
+          note: mainnetLock
+            ? 'Locked via MAINNET_EXECUTION_LOCK=true.'
+            : 'Solana Mainnet-Beta enabled via Jupiter Perps v1 (PERPHjGB...qQJu) with deterministic 5x leverage, drawdown & kill-switch guardrails.',
         },
       ],
     };

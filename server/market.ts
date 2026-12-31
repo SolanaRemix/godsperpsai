@@ -539,6 +539,7 @@ const PRODUCT_TO_ASSET: Record<string, AssetSymbol> = {
 
 export class LiveMarketFeed {
   private snapshots = new Map<AssetSymbol, MarketSnapshot>();
+  private jupiterCandleCache = new Map<AssetSymbol, Candle[]>();
   private maxStaleMs: number;
   private listeners = new Set<PriceTickListener>();
   private ws: WebSocket | null = null;
@@ -551,6 +552,35 @@ export class LiveMarketFeed {
 
   constructor(maxStaleMs = 120_000) {
     this.maxStaleMs = maxStaleMs;
+  }
+
+  private recordJupiterTickCandle(asset: AssetSymbol, price: number, now: number, volumeHintUsd = 0): Candle[] {
+    const bucketMs = 15 * 60 * 1000;
+    const barTs = Math.floor(now / bucketMs) * bucketMs;
+    const list = (this.jupiterCandleCache.get(asset) ?? []).slice();
+    const volBase = price > 0 && volumeHintUsd > 0 ? volumeHintUsd / 96 / price : 1;
+    const last = list[list.length - 1];
+    if (last && last.timestamp === barTs) {
+      list[list.length - 1] = {
+        ...last,
+        high: Math.max(last.high, price),
+        low: Math.min(last.low, price),
+        close: price,
+        volume: Math.max(last.volume, volBase),
+      };
+    } else {
+      list.push({
+        timestamp: barTs,
+        open: last ? last.close : price,
+        high: price,
+        low: price,
+        close: price,
+        volume: volBase,
+      });
+    }
+    const trimmed = list.slice(-220);
+    this.jupiterCandleCache.set(asset, trimmed);
+    return trimmed;
   }
 
   setMaxStaleMs(ms: number) {
@@ -587,8 +617,8 @@ export class LiveMarketFeed {
   }
 
   /**
-   * Event-driven Coinbase Exchange WebSocket ticker feed with automatic
-   * exponential backoff reconnection and seamless REST fallback.
+   * Event-driven public WebSocket ticker feed with automatic
+   * exponential backoff reconnection and seamless Jupiter REST fallback.
    */
   startStream(wsUrl = 'wss://ws-feed.exchange.coinbase.com') {
     if (this.streamEnabled) return;
@@ -706,6 +736,7 @@ export class LiveMarketFeed {
     const prev = this.snapshots.get(asset);
     const prevPrice = prev?.price ?? nextPrice;
     const pctMove = prevPrice > 0 ? ((nextPrice - prevPrice) / prevPrice) * 100 : 0;
+    this.recordJupiterTickCandle(asset, nextPrice, now, prev?.volume24hUsd ?? 0);
     if (prev && prev.price > 0) {
       this.snapshots.set(asset, {
         ...prev,
@@ -745,26 +776,37 @@ export class LiveMarketFeed {
   async refreshAsset(asset: AssetSymbol): Promise<MarketSnapshot> {
     const now = Date.now();
     try {
-      let candleData: { candles: Candle[]; source: string };
-      try {
-        candleData = await fetchCoinbaseCandles(asset);
-      } catch {
-        candleData = await fetchBinanceKlines(asset);
-      }
-
-      // Fetch authoritative Jupiter Perps v1 market-stats, pool-info, and best-effort 1m candles in parallel
-      const [jupStatsRes, jupPoolRes, candles1mRes] = await Promise.allSettled([
+      // Jupiter-Perps-first: fetch authoritative Jupiter Perps v1 market-stats & pool-info
+      // in parallel with keyless public OHLCV warmup for technical indicator seeding.
+      const [jupStatsRes, jupPoolRes, warmupCandlesRes, candles1mRes] = await Promise.allSettled([
         fetchJupiterMarketStats(asset),
         fetchJupiterPoolInfo(asset),
+        fetchCoinbaseCandles(asset).catch(() => fetchBinanceKlines(asset)),
         fetchCoinbase1mCandles(asset),
       ]);
 
       const jupStats = jupStatsRes.status === 'fulfilled' ? jupStatsRes.value : null;
       const poolInfo: JupiterPoolInfo | null =
         jupPoolRes.status === 'fulfilled' ? jupPoolRes.value : null;
+      const warmupCandles =
+        warmupCandlesRes.status === 'fulfilled' ? warmupCandlesRes.value : null;
       const candles1m = candles1mRes.status === 'fulfilled' ? candles1mRes.value : null;
 
-      const candles = candleData.candles;
+      let candles: Candle[];
+      let candleSource: string;
+
+      if (warmupCandles && warmupCandles.candles.length >= 30) {
+        candles = warmupCandles.candles.slice();
+        candleSource = warmupCandles.source;
+        this.jupiterCandleCache.set(asset, candles.slice(-220));
+      } else if (jupStats && jupStats.price > 0) {
+        // Pure Jupiter Perps v1 rolling candle builder (zero external exchange dependency)
+        candles = this.recordJupiterTickCandle(asset, jupStats.price, now, jupStats.volume24hUsd);
+        candleSource = 'Jupiter Perps v1 Rolling Feed';
+      } else {
+        throw new Error('Jupiter Perps v1 market feed and OHLCV warmup both unreachable');
+      }
+
       const lastCandle = candles[candles.length - 1];
       const analyticalPrice = lastCandle.close;
       const jupiterPrice = jupStats?.price ?? null;
@@ -775,8 +817,10 @@ export class LiveMarketFeed {
           : null;
 
       const sourceLabel = jupStats
-        ? `Jupiter Perps v1 + ${candleData.source}`
-        : candleData.source;
+        ? candleSource === 'Jupiter Perps v1 Rolling Feed'
+          ? 'Jupiter Perps v1 (Native)'
+          : `Jupiter Perps v1 + ${candleSource}`
+        : candleSource;
 
       const window24h = candles.slice(-96);
       const open24h = window24h[0]?.open ?? livePrice;
@@ -788,7 +832,7 @@ export class LiveMarketFeed {
       const volume24hBase = window24h.reduce((sum, c) => sum + c.volume, 0);
       const volume24hUsd = jupStats?.volume24hUsd || volume24hBase * livePrice;
 
-      // Keep analytical candle history aligned with exchange candles (avoid distorting RSI/EMA if oracle diverges)
+      // Keep analytical candle history aligned with Jupiter Perps mark price
       const adjustedCandles = candles.slice();
       if (jupiterPrice && (priceDivergencePct === null || Math.abs(priceDivergencePct) < 5)) {
         adjustedCandles[adjustedCandles.length - 1] = {

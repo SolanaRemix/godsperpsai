@@ -693,14 +693,14 @@ describe('GODS PERPS AI — Live Server Risk Controls, Release Gates & Headless 
       assert.equal(opLogin.status, 200);
       const opToken = opLogin.data.token;
 
-      // 2) Release gates #10/#11 verified TESTED and Mainnet strictly locked (403 BLOCKED)
+      // 2) Release gates #10/#11 verified TESTED and Mainnet enabled with strict notional ceiling enforcement
       const stateRes = await callApi<{
         mainnetLock: boolean;
         releaseGates: Array<{ id: number; key: string; status: string; blocksMainnet: boolean }>;
         riskTelemetry: ReturnType<typeof computeRiskTelemetry>;
       }>('GET', '/api/state', undefined, ownerToken);
       assert.equal(stateRes.status, 200);
-      assert.equal(stateRes.data.mainnetLock, true);
+      assert.equal(stateRes.data.mainnetLock, false);
       const gateKill = stateRes.data.releaseGates.find((g) => g.key === 'kill_switch_verified');
       const gateRisk = stateRes.data.releaseGates.find((g) => g.key === 'server_side_risk_enforced');
       assert.equal(gateKill?.status, 'TESTED');
@@ -715,9 +715,19 @@ describe('GODS PERPS AI — Live Server Risk Controls, Release Gates & Headless 
         { asset: 'SOL', side: 'LONG', sizeUsd: 500 },
         ownerToken
       );
-      assert.equal(mainnetAttempt.status, 403);
-      assert.equal(mainnetAttempt.data.status, 'BLOCKED');
-      assert.equal(mainnetAttempt.data.mainnetLock, true);
+      assert.equal(mainnetAttempt.status, 200);
+      assert.equal(mainnetAttempt.data.status, 'READY');
+      assert.equal(mainnetAttempt.data.mainnetLock, false);
+
+      // Oversized Mainnet order above $10,000 universal cap must still fail closed (403 BLOCKED)
+      const mainnetOversized = await callApi<{ status: string; mainnetLock: boolean }>(
+        'POST',
+        '/api/mainnet/attempt-order',
+        { asset: 'SOL', side: 'LONG', sizeUsd: 25_000 },
+        ownerToken
+      );
+      assert.equal(mainnetOversized.status, 403);
+      assert.equal(mainnetOversized.data.status, 'BLOCKED');
 
       // 3) RPC Failure Protection 3-strike circuit breaker + live recovery over HTTP
       mockRpc.setBehavior({ httpStatus: 503 });

@@ -333,38 +333,38 @@ export function AuthModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label="Account & RBAC Security"
+      aria-label="Account & Admin Access"
     >
       <div
-        className="w-full max-w-md rounded-2xl bg-[#0b1019] border border-white/15 p-5 sm:p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto"
+        className="w-full max-w-md rounded-3xl glass-panel-quantum p-5 sm:p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3">
+        <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3.5">
           <div className="space-y-0.5">
-            <div className="flex items-center gap-2 text-amber-300 text-xs font-medium">
+            <div className="flex items-center gap-2 text-[#14F195] text-xs font-medium">
               <KeyRound className="w-3.5 h-3.5" />
-              Account &amp; RBAC Security
+              Account &amp; Admin Access
             </div>
             <h2 className="text-lg font-semibold text-white">
               {authStatus.authenticated
-                ? `Active Session · ${authStatus.user?.role}`
+                ? `Active Session · ${authStatus.user?.role === 'OWNER' ? 'Admin (Owner)' : authStatus.user?.role}`
                 : authStatus.setupRequired
-                ? 'First-Run Owner Bootstrap'
+                ? 'Admin Account Setup'
                 : authMode === 'reset'
                 ? 'Reset Account Password'
                 : authMode === 'register'
                 ? 'Create Trader Account'
-                : 'Operator Sign In'}
+                : 'Sign In'}
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 cursor-pointer"
+            className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-xl text-[#a8a3c4] hover:text-white hover:bg-white/10 cursor-pointer"
             aria-label="Close modal"
           >
             <X className="w-4 h-4" />
@@ -372,31 +372,31 @@ export function AuthModal({
         </div>
 
         {promptReason && !authStatus.authenticated && (
-          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 text-xs text-amber-100">
+          <div className="p-3 rounded-xl bg-[#9945FF]/15 border border-[#9945FF]/35 text-xs text-[#e9ddff]">
             {promptReason}
           </div>
         )}
 
         {infoMsg && (
-          <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-400/30 text-xs text-emerald-200 break-words">
+          <div className="p-3 rounded-xl bg-[#14F195]/12 border border-[#14F195]/35 text-xs text-emerald-100 break-words">
             {infoMsg}
           </div>
         )}
 
         {error && (
-          <div className="p-3 rounded-xl bg-red-500/10 border border-red-400/30 text-xs text-red-200">
+          <div className="p-3 rounded-xl bg-[#F43F9E]/15 border border-[#F43F9E]/40 text-xs text-pink-100">
             {error}
           </div>
         )}
 
         {authStatus.authenticated && authStatus.user ? (
           <div className="space-y-4">
-            <div className="grid grid-cols-3 gap-1 rounded-xl bg-white/[0.04] border border-white/10 p-1">
+            <div className="grid grid-cols-3 gap-1 rounded-xl bg-black/35 border border-white/10 p-1">
               <button
                 type="button"
                 onClick={() => setSecTab('account')}
                 className={`min-h-[34px] rounded-lg text-xs font-semibold cursor-pointer ${
-                  secTab === 'account' ? 'bg-amber-500/20 text-amber-200' : 'text-slate-400 hover:text-white'
+                  secTab === 'account' ? 'bg-[#9945FF]/30 text-white' : 'text-[#a8a3c4] hover:text-white'
                 }`}
               >
                 Session
@@ -405,7 +405,7 @@ export function AuthModal({
                 type="button"
                 onClick={() => setSecTab('security')}
                 className={`min-h-[34px] rounded-lg text-xs font-semibold cursor-pointer ${
-                  secTab === 'security' ? 'bg-amber-500/20 text-amber-200' : 'text-slate-400 hover:text-white'
+                  secTab === 'security' ? 'bg-[#9945FF]/30 text-white' : 'text-[#a8a3c4] hover:text-white'
                 }`}
               >
                 Security
@@ -415,10 +415,10 @@ export function AuthModal({
                 disabled={authStatus.user.role !== 'OWNER'}
                 onClick={() => setSecTab('users')}
                 className={`min-h-[34px] rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-35 ${
-                  secTab === 'users' ? 'bg-amber-500/20 text-amber-200' : 'text-slate-400 hover:text-white'
+                  secTab === 'users' ? 'bg-[#9945FF]/30 text-white' : 'text-[#a8a3c4] hover:text-white'
                 }`}
               >
-                Users
+                Admin Users
               </button>
             </div>
 
@@ -680,10 +680,10 @@ export function AuthModal({
             <button
               type="submit"
               disabled={busy}
-              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm cursor-pointer disabled:opacity-45"
+              className="solana-cta-btn w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl font-semibold text-sm cursor-pointer disabled:opacity-45"
             >
               <ShieldCheck className="w-4 h-4" />
-              {busy ? 'Claiming…' : 'Claim Initial Owner Account'}
+              {busy ? 'Claiming…' : 'Claim Admin Account'}
             </button>
             <button
               type="button"
@@ -691,9 +691,9 @@ export function AuthModal({
               onClick={handleGoogleSignIn}
               className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-semibold text-sm cursor-pointer disabled:opacity-45"
             >
-              Continue with Google (Firebase Auth)
+              Continue with Google (Admin: {authStatus.defaultOwnerEmail ?? 'gxqstudio@gmail.com'})
             </button>
-            <p className="text-[11px] text-slate-500">
+            <p className="text-[11px] text-[#8f89b0]">
               Tokens are stored strictly in runtime memory and never persisted to browser storage.
             </p>
           </form>
@@ -703,11 +703,11 @@ export function AuthModal({
               type="button"
               disabled={busy}
               onClick={handleGoogleSignIn}
-              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-white text-slate-950 hover:bg-slate-100 font-semibold text-sm cursor-pointer disabled:opacity-45"
+              className="solana-cta-btn w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl font-semibold text-sm cursor-pointer disabled:opacity-45"
             >
-              Continue with Google (Firebase Auth)
+              Continue with Google (Admin: {authStatus.defaultOwnerEmail ?? 'gxqstudio@gmail.com'})
             </button>
-            <div className="flex items-center gap-2 text-[11px] text-slate-500">
+            <div className="flex items-center gap-2 text-[11px] text-[#8f89b0]">
               <div className="flex-1 h-px bg-white/10" />
               <span>or password sign-in</span>
               <div className="flex-1 h-px bg-white/10" />
@@ -879,7 +879,7 @@ export function AuthModal({
                 <button
                   type="submit"
                   disabled={busy}
-                  className="w-full min-h-[44px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm cursor-pointer disabled:opacity-45"
+                  className="w-full min-h-[44px] rounded-xl bg-[#9945FF] hover:bg-[#a85cff] text-white font-semibold text-sm cursor-pointer disabled:opacity-45 transition-colors"
                 >
                   {busy
                     ? authMode === 'login'

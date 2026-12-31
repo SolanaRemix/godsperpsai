@@ -15,6 +15,13 @@ import {
   X,
 } from 'lucide-react';
 import { api, setUnauthorizedHandler } from './lib/api';
+import {
+  clearBrowserCache,
+  loadCachedDashboardState,
+  loadUiPrefs,
+  saveCachedDashboardState,
+  saveUiPrefs,
+} from './lib/browserCache';
 import { AssetSymbol, DashboardState, NavTab, NetworkMode, UserWalletDashboard } from './types';
 import { OverviewView } from './components/OverviewView';
 import { MarketsView } from './components/MarketsView';
@@ -30,24 +37,24 @@ import { NetworkBadge } from './components/NetworkBadge';
 import { LiveMarketRiskTicker } from './components/LiveTickerAndRiskBar';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; shortLabel: string; icon: typeof LayoutDashboard }> = [
-  { id: 'overview', label: 'Autopilot Overview', shortLabel: 'Overview', icon: LayoutDashboard },
+  { id: 'overview', label: 'Smart Bot', shortLabel: 'Bot', icon: LayoutDashboard },
+  { id: 'markets', label: 'Markets & AI', shortLabel: 'Markets', icon: CandlestickChart },
+  { id: 'positions', label: 'Positions', shortLabel: 'Positions', icon: KeyRound },
   { id: 'wallet', label: 'Smart Wallet', shortLabel: 'Wallet', icon: Wallet },
-  { id: 'markets', label: 'Markets & AI Engine', shortLabel: 'Markets', icon: CandlestickChart },
-  { id: 'positions', label: 'Positions & Capital', shortLabel: 'Positions', icon: KeyRound },
-  { id: 'backtest', label: 'Backtesting Simulator', shortLabel: 'Backtest', icon: History },
-  { id: 'alerts', label: 'Alerting Webhooks', shortLabel: 'Alerts', icon: Bell },
-  { id: 'activity', label: 'Activity & Audit', shortLabel: 'Audit', icon: Activity },
-  { id: 'security', label: 'Security & Gates', shortLabel: 'Security', icon: ShieldCheck },
+  { id: 'backtest', label: 'Backtest Lab', shortLabel: 'Backtest', icon: History },
+  { id: 'alerts', label: 'Alerts', shortLabel: 'Alerts', icon: Bell },
+  { id: 'activity', label: 'Audit Log', shortLabel: 'Audit', icon: Activity },
+  { id: 'security', label: 'Safety & Gates', shortLabel: 'Safety', icon: ShieldCheck },
 ];
 
-const MOBILE_PRIMARY_IDS: NavTab[] = ['overview', 'wallet', 'markets', 'backtest'];
-const MOBILE_SECONDARY_IDS: NavTab[] = ['positions', 'alerts', 'activity', 'security'];
+const MOBILE_PRIMARY_IDS: NavTab[] = ['overview', 'markets', 'positions', 'wallet'];
+const MOBILE_SECONDARY_IDS: NavTab[] = ['backtest', 'alerts', 'activity', 'security'];
 
 export default function App() {
-  const [state, setState] = useState<DashboardState | null>(null);
+  const [state, setState] = useState<DashboardState | null>(() => loadCachedDashboardState());
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<NavTab>('overview');
-  const [selectedAsset, setSelectedAsset] = useState<AssetSymbol>('SOL');
+  const [activeTab, setActiveTab] = useState<NavTab>(() => loadUiPrefs().activeTab);
+  const [selectedAsset, setSelectedAsset] = useState<AssetSymbol>(() => loadUiPrefs().selectedAsset);
   const [moreOpen, setMoreOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'error' | 'warn' } | null>(null);
   const [killBusy, setKillBusy] = useState(false);
@@ -64,15 +71,24 @@ export default function App() {
     }, 4500);
   }, []);
 
+  const applyDashboardState = useCallback((next: DashboardState) => {
+    setState(next);
+    saveCachedDashboardState(next);
+  }, []);
+
   const fetchLatest = useCallback(async () => {
     try {
       const next = await api.getState();
-      setState(next);
+      applyDashboardState(next);
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to reach trading backend.');
     }
-  }, []);
+  }, [applyDashboardState]);
+
+  useEffect(() => {
+    saveUiPrefs({ activeTab, selectedAsset });
+  }, [activeTab, selectedAsset]);
 
   useEffect(() => {
     setUnauthorizedHandler((msg) => {
@@ -113,8 +129,8 @@ export default function App() {
     setNetBusy(true);
     try {
       const res = await api.switchNetwork(network);
-      setState(res.state);
-      notify(`Switched active environment to ${res.activeNetwork}.`, 'info');
+      applyDashboardState(res.state);
+      notify(`Switched active network to ${res.activeNetwork}.`, 'info');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Network switch blocked.', 'warn');
     } finally {
@@ -130,7 +146,7 @@ export default function App() {
         true,
         'Operator activated emergency kill switch from header'
       );
-      setState(res.state);
+      applyDashboardState(res.state);
       notify(
         `Emergency kill switch activated. Closed ${res.closedCount ?? 0} open position(s).`,
         'warn'
@@ -152,24 +168,23 @@ export default function App() {
   const secondaryActive = MOBILE_SECONDARY_IDS.includes(activeTab);
 
   return (
-    <div className="min-h-screen bg-[#07090d] text-[#f1f5f9] flex flex-col lg:flex-row">
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed inset-0 overflow-hidden"
-      >
-        <div className="absolute -top-48 left-1/4 w-[640px] h-[420px] rounded-full bg-amber-500/[0.06] blur-[120px]" />
-        <div className="absolute bottom-0 right-1/4 w-[520px] h-[360px] rounded-full bg-emerald-500/[0.04] blur-[120px]" />
+    <div className="min-h-screen bg-[#06060d] text-[#f4f3ff] flex flex-col lg:flex-row">
+      {/* Ambient Quantum Solana Nebula Field (Purple · Green · Pink) */}
+      <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
+        <div className="absolute -top-44 left-[12%] w-[680px] h-[460px] rounded-full bg-[#9945FF]/[0.11] blur-[140px]" />
+        <div className="absolute top-[18%] -right-32 w-[560px] h-[420px] rounded-full bg-[#14F195]/[0.08] blur-[135px]" />
+        <div className="absolute -bottom-36 left-[38%] w-[620px] h-[380px] rounded-full bg-[#F43F9E]/[0.09] blur-[145px]" />
       </div>
 
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 lg:sticky lg:top-0 lg:h-screen border-r border-white/10 bg-[#090d14]/90 backdrop-blur-xl relative z-20">
-        <div className="px-6 h-16 flex items-center border-b border-white/10">
-          <span className="font-display text-lg font-semibold tracking-tight text-white whitespace-nowrap">
+      {/* Desktop Frosted Glass Sidebar */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 lg:sticky lg:top-0 lg:h-screen border-r border-[#b9abff]/12 bg-[#0a0918]/75 backdrop-blur-2xl relative z-20">
+        <div className="px-6 h-16 flex items-center border-b border-[#b9abff]/12">
+          <span className="font-display text-lg font-bold tracking-tight solana-text-gradient whitespace-nowrap">
             GODS PERPS
           </span>
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-1" aria-label="Control Center navigation">
+        <nav className="flex-1 px-3 py-5 space-y-1" aria-label="Primary navigation">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -178,43 +193,69 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => handleNavigate(item.id)}
-                className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-medium transition-all duration-150 cursor-pointer whitespace-nowrap ${
                   active
-                    ? 'bg-amber-500/15 text-amber-200 border border-amber-400/25'
-                    : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04] border border-transparent'
+                    ? 'bg-gradient-to-r from-[#9945FF]/22 via-[#F43F9E]/14 to-[#14F195]/10 text-white border border-[#c084fc]/35 shadow-[0_8px_24px_-12px_rgba(153,69,255,0.65)]'
+                    : 'text-[#a8a3c4] hover:text-white hover:bg-white/[0.04] border border-transparent'
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
+                <Icon
+                  className={`w-4 h-4 shrink-0 ${
+                    active ? 'text-[#14F195]' : 'text-[#8f89b0]'
+                  }`}
+                />
                 {item.label}
               </button>
             );
           })}
         </nav>
 
-        <div className="p-4 border-t border-white/10 text-xs text-slate-400 space-y-2.5">
+        <div className="p-4 border-t border-[#b9abff]/12 text-xs text-[#a8a3c4] space-y-3">
           <button
             type="button"
             onClick={() => setWizardOpen(true)}
-            className="w-full min-h-[38px] inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-400/25 text-amber-200 font-medium text-xs cursor-pointer transition-colors"
+            className="w-full min-h-[38px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#9945FF]/15 hover:bg-[#9945FF]/25 border border-[#9945FF]/35 text-[#e9ddff] font-medium text-xs cursor-pointer transition-colors"
           >
-            <ListChecks className="w-3.5 h-3.5" />
-            13-Step Setup Wizard
+            <ListChecks className="w-3.5 h-3.5 text-[#14F195]" />
+            Setup Checklist
           </button>
-          <div className="flex items-center gap-1.5 text-amber-300 font-medium">
-            <Lock className="w-3.5 h-3.5 shrink-0" />
-            Mainnet Execution Locked
+
+          <div
+            className={`flex items-center gap-1.5 font-medium ${
+              state?.mainnetLock ? 'text-[#F9A8D4]' : 'text-[#14F195]'
+            }`}
+          >
+            {state?.mainnetLock ? (
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{state?.mainnetLock ? 'Mainnet Locked' : 'Mainnet Enabled · 5x Cap'}</span>
           </div>
-          <p className="text-[11px] text-slate-500 leading-relaxed">
-            Jupiter Perpetuals Solana adapter running with V1.4 risk ceilings.
+
+          <p className="text-[11px] text-[#7a7498] leading-relaxed">
+            Jupiter Perpetuals Smart AI · Browser Cache
           </p>
+
+          <button
+            type="button"
+            onClick={() => {
+              clearBrowserCache();
+              notify('Browser cache cleared. Live Jupiter state refreshed.', 'info');
+              void fetchLatest();
+            }}
+            className="w-full min-h-[34px] rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-[11px] text-[#c7c2e2] cursor-pointer transition-colors"
+          >
+            Clear Local Cache
+          </button>
         </div>
       </aside>
 
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col relative z-10">
-        <header className="sticky top-0 z-30 h-14 lg:h-16 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4 border-b border-white/10 bg-[#07090d]/85 backdrop-blur-xl">
+        <header className="sticky top-0 z-30 h-14 lg:h-16 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4 border-b border-[#b9abff]/12 bg-[#06060d]/78 backdrop-blur-2xl">
           <div className="min-w-0 flex items-center gap-3">
-            <span className="lg:hidden font-display font-semibold text-base text-white whitespace-nowrap shrink-0">
+            <span className="lg:hidden font-display font-bold text-base solana-text-gradient whitespace-nowrap shrink-0">
               GODS PERPS
             </span>
             <h1 className="hidden lg:block font-display text-lg font-semibold text-white truncate">
@@ -239,18 +280,18 @@ export default function App() {
                   setAuthPrompt(null);
                   setAuthOpen(true);
                 }}
-                className={`min-h-[38px] inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 rounded-xl border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                className={`min-h-[38px] inline-flex items-center gap-1.5 px-3 sm:px-3.5 rounded-xl border text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                   state.auth.authenticated
-                    ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                    ? 'bg-[#14F195]/15 border-[#14F195]/35 text-[#14F195]'
                     : state.auth.setupRequired
-                    ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
-                    : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-200'
+                    ? 'bg-[#9945FF]/20 border-[#9945FF]/40 text-[#e9ddff]'
+                    : 'bg-white/[0.05] hover:bg-white/[0.1] border-white/12 text-[#e9e6ff]'
                 }`}
               >
                 <KeyRound className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden sm:inline">
                   {state.auth.authenticated
-                    ? `${state.auth.user?.role}`
+                    ? state.auth.user?.role
                     : state.auth.setupRequired
                     ? 'Setup Owner'
                     : 'Sign In'}
@@ -262,9 +303,9 @@ export default function App() {
               type="button"
               disabled={killBusy || !state || state.config.killSwitchActive}
               onClick={handleKillSwitch}
-              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 sm:px-4 rounded-xl bg-red-500/15 hover:bg-red-500/25 disabled:opacity-45 border border-red-400/35 text-xs font-semibold text-red-200 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 sm:px-4 rounded-xl bg-[#F43F9E]/15 hover:bg-[#F43F9E]/28 disabled:opacity-45 border border-[#F43F9E]/40 text-xs font-semibold text-pink-100 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
-              <Power className="w-3.5 h-3.5" />
+              <Power className="w-3.5 h-3.5 text-[#F43F9E]" />
               <span className="hidden sm:inline">
                 {state?.config.killSwitchActive ? 'Halted' : 'Kill Switch'}
               </span>
@@ -280,10 +321,10 @@ export default function App() {
           />
         )}
 
-        <main className="flex-1 w-full max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 pb-24 lg:pb-10">
+        <main className="flex-1 w-full max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-7 pb-24 lg:pb-12">
           {loadError && !state ? (
-            <div className="glass-panel-crimson rounded-2xl p-8 text-center space-y-3">
-              <p className="text-sm font-medium text-red-200">{loadError}</p>
+            <div className="glass-panel-crimson rounded-3xl p-8 text-center space-y-3">
+              <p className="text-sm font-medium text-pink-100">{loadError}</p>
               <button
                 type="button"
                 onClick={fetchLatest}
@@ -294,7 +335,7 @@ export default function App() {
             </div>
           ) : !state ? (
             <div className="space-y-5">
-              <div className="glass-panel rounded-2xl h-48 animate-pulse" />
+              <div className="glass-panel-quantum rounded-3xl h-52 animate-pulse" />
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 {[1, 2, 3, 4].map((i) => (
                   <div key={i} className="glass-panel rounded-2xl h-28 animate-pulse" />
@@ -304,7 +345,7 @@ export default function App() {
           ) : activeTab === 'overview' ? (
             <OverviewView
               state={state}
-              onState={setState}
+              onState={applyDashboardState}
               onNavigate={handleNavigate}
               onNotify={notify}
               onOpenWizard={() => setWizardOpen(true)}
@@ -312,10 +353,10 @@ export default function App() {
           ) : activeTab === 'wallet' ? (
             <SmartWalletView
               state={state}
-              onState={setState}
+              onState={applyDashboardState}
               onNotify={notify}
               onOpenAuth={() => {
-                setAuthPrompt('Sign in to access your tenant-isolated Smart Wallet.');
+                setAuthPrompt('Sign in to access your isolated Smart Wallet.');
                 setAuthOpen(true);
               }}
             />
@@ -324,27 +365,27 @@ export default function App() {
               state={state}
               selectedAsset={selectedAsset}
               onSelectAsset={setSelectedAsset}
-              onState={setState}
+              onState={applyDashboardState}
               onNotify={notify}
             />
           ) : activeTab === 'positions' ? (
-            <PositionsView state={state} onState={setState} onNotify={notify} />
+            <PositionsView state={state} onState={applyDashboardState} onNotify={notify} />
           ) : activeTab === 'backtest' ? (
-            <BacktestView state={state} onState={setState} onNotify={notify} />
+            <BacktestView state={state} onState={applyDashboardState} onNotify={notify} />
           ) : activeTab === 'alerts' ? (
-            <AlertsView state={state} onState={setState} onNotify={notify} />
+            <AlertsView state={state} onState={applyDashboardState} onNotify={notify} />
           ) : activeTab === 'activity' ? (
             <ActivityView state={state} onNotify={notify} />
           ) : (
-            <SecurityView state={state} onState={setState} onNotify={notify} />
+            <SecurityView state={state} onState={applyDashboardState} onNotify={notify} />
           )}
         </main>
       </div>
 
-      {/* Mobile Bottom Tab Bar (56px height + top bar 56px = 112px <= 15% of viewport) */}
+      {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label="Mobile navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-white/10 bg-[#090d14]/95 backdrop-blur-xl pb-safe"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-[#b9abff]/14 bg-[#0a0918]/92 backdrop-blur-2xl pb-safe"
       >
         <div className="grid grid-cols-5 h-14">
           {MOBILE_PRIMARY_IDS.map((id) => {
@@ -357,7 +398,7 @@ export default function App() {
                 type="button"
                 onClick={() => handleNavigate(id)}
                 className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
-                  active ? 'text-amber-400' : 'text-slate-400'
+                  active ? 'text-[#14F195]' : 'text-[#8f89b0]'
                 }`}
               >
                 <Icon className="w-5 h-5" />
@@ -369,7 +410,7 @@ export default function App() {
             type="button"
             onClick={() => setMoreOpen((v) => !v)}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
-              secondaryActive || moreOpen ? 'text-amber-400' : 'text-slate-400'
+              secondaryActive || moreOpen ? 'text-[#C084FC]' : 'text-[#8f89b0]'
             }`}
           >
             <MoreHorizontal className="w-5 h-5" />
@@ -381,11 +422,11 @@ export default function App() {
       {/* Mobile More Bottom Sheet */}
       {moreOpen && (
         <div
-          className="lg:hidden fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-end"
+          className="lg:hidden fixed inset-0 z-50 bg-black/65 backdrop-blur-md flex items-end"
           onClick={() => setMoreOpen(false)}
         >
           <div
-            className="w-full rounded-t-3xl bg-[#0b1019] border-t border-white/15 p-5 pb-8 space-y-3"
+            className="w-full rounded-t-3xl bg-[#0e0c20]/95 border-t border-[#b9abff]/20 p-5 pb-8 space-y-3"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between pb-2 border-b border-white/10">
@@ -393,7 +434,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setMoreOpen(false)}
-                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl text-slate-400"
+                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl text-[#a8a3c4]"
                 aria-label="Close menu"
               >
                 <X className="w-5 h-5" />
@@ -410,11 +451,11 @@ export default function App() {
                   onClick={() => handleNavigate(id)}
                   className={`w-full min-h-[48px] flex items-center gap-3 px-4 rounded-xl text-sm font-medium ${
                     active
-                      ? 'bg-amber-500/15 text-amber-200 border border-amber-400/25'
-                      : 'text-slate-200 bg-white/[0.03] border border-white/10'
+                      ? 'bg-[#9945FF]/20 text-white border border-[#9945FF]/40'
+                      : 'text-[#d9d4f7] bg-white/[0.03] border border-white/10'
                   }`}
                 >
-                  <Icon className="w-4 h-4 shrink-0" />
+                  <Icon className="w-4 h-4 shrink-0 text-[#14F195]" />
                   {item.label}
                 </button>
               );
@@ -423,7 +464,7 @@ export default function App() {
         </div>
       )}
 
-      {/* RBAC Auth / First-Run Owner Claim Modal */}
+      {/* Auth Modal */}
       {state && (
         <AuthModal
           open={authOpen}
@@ -435,7 +476,7 @@ export default function App() {
         />
       )}
 
-      {/* 13-Step Production Onboarding Wizard */}
+      {/* Setup Wizard */}
       {state && (
         <OnboardingWizard
           open={wizardOpen}
@@ -455,12 +496,12 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-20 lg:bottom-6 right-4 left-4 sm:left-auto sm:max-w-sm z-50 rounded-xl px-4 py-3 text-xs font-medium border backdrop-blur-xl shadow-2xl ${
+          className={`fixed bottom-20 lg:bottom-6 right-4 left-4 sm:left-auto sm:max-w-sm z-50 rounded-2xl px-4 py-3 text-xs font-medium border backdrop-blur-2xl shadow-2xl ${
             toast.tone === 'error'
-              ? 'bg-red-950/90 border-red-400/40 text-red-100'
+              ? 'bg-[#250b1c]/95 border-[#F43F9E]/45 text-pink-100'
               : toast.tone === 'warn'
-              ? 'bg-amber-950/90 border-amber-400/40 text-amber-100'
-              : 'bg-slate-900/95 border-white/15 text-slate-100'
+              ? 'bg-[#1d1130]/95 border-[#9945FF]/45 text-purple-100'
+              : 'bg-[#0e1920]/95 border-[#14F195]/40 text-emerald-100'
           }`}
         >
           {toast.msg}

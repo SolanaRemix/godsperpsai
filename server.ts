@@ -14,7 +14,12 @@ import {
 } from './server/auth.ts';
 import { fetchHistoricalCandles, runBacktestComparison, runHistoricalBacktest } from './server/backtest.ts';
 import { buildVerifiedBackupSnapshot, PostgresRepository } from './server/db.ts';
-import { logStructured, resolveNetworkRpcUrl, validateEnvironment } from './server/env.ts';
+import {
+  logStructured,
+  resolveMainnetExecutionLock,
+  resolveNetworkRpcUrl,
+  validateEnvironment,
+} from './server/env.ts';
 import {
   getFirebaseAuthStatus,
   isFirebaseAppCheckEnforced,
@@ -37,7 +42,7 @@ import {
   runWalkForwardValidation,
 } from './server/profitability.ts';
 import { computeRiskTelemetry } from './server/risk.ts';
-import { getSignerStatus } from './server/signer.ts';
+import { evaluateAutomationSigningPolicy, getSignerStatus } from './server/signer.ts';
 import { JupiterSmartMoneyProvider } from './server/smartMoney.ts';
 import { DurableStore } from './server/store.ts';
 import {
@@ -62,12 +67,7 @@ const SPEC_DOCS = new Set([
   'DATABASE_SPEC.md',
   'SECURITY.md',
   'ACCEPTANCE_EVIDENCE.md',
-  'WALLET_PROVIDER_SETUP.md',
   'WALLET_SECURITY.md',
-  'WALLET_API_SPEC.md',
-  'WALLET_DATABASE_SPEC.md',
-  'WALLET_RECOVERY_SPEC.md',
-  'WALLET_ACCEPTANCE_EVIDENCE.md',
   'GOOGLE_CLOUD_DEPLOYMENT.md',
   'FIREBASE_SETUP.md',
   'CLOUD_RUN_OPERATIONS.md',
@@ -152,7 +152,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       mainnetRpcSource: envReport.solanaMainnetRpc.source,
       geminiConfigured: envReport.geminiConfigured,
       postgresConfigured: envReport.postgresConfigured,
-      mainnetLock: true,
+      mainnetLock: envReport.mainnetExecutionLock,
       warnings: envReport.warnings.length,
     });
     for (const w of envReport.warnings) {
@@ -227,6 +227,33 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       smartMoney.startLoop();
     }
     if (workerRole === 'ALL' || workerRole === 'EXECUTION_WORKER') {
+      // Auto-start Native Jupiter Perps Smart AI automation on boot (PAPER/DEVNET only; MAINNET remains locked)
+      const current = store.getState();
+      const shouldAutoStart =
+        envReport.autoStartAutomation &&
+        current.config.status === 'PAUSED' &&
+        !current.config.killSwitchActive &&
+        (networkCtrl.getActiveNetwork() !== 'MAINNET' || !envReport.mainnetExecutionLock);
+      const externalAiOptIn = (process.env.ENABLE_EXTERNAL_AI ?? '').trim().toLowerCase() === 'true';
+      const shouldSwitchToNativeAi = current.config.useGeminiAnalysis && !externalAiOptIn;
+      const hasLegacyAiErrors =
+        !externalAiOptIn && current.decisions.some((d) => d.aiModel === 'gemini-helium' && Boolean(d.aiError));
+      if (shouldAutoStart || shouldSwitchToNativeAi || hasLegacyAiErrors) {
+        store.mutate((s) => {
+          if (shouldAutoStart) s.config.status = 'RUNNING';
+          if (shouldSwitchToNativeAi) s.config.useGeminiAnalysis = false;
+          if (hasLegacyAiErrors) {
+            s.decisions = s.decisions.filter((d) => !(d.aiModel === 'gemini-helium' && Boolean(d.aiError)));
+          }
+        });
+        if (shouldAutoStart) {
+          store.appendAudit({
+            category: 'SYSTEM',
+            severity: 'INFO',
+            message: `Jupiter Perps Smart AI automation auto-started on boot (${networkCtrl.getActiveNetwork()} mode, storage=${envReport.storageMode}, native engine active).`,
+          });
+        }
+      }
       alerts.startWorker();
       worker.startLoop();
     } else if (workerRole === 'RECONCILIATION_WORKER') {
@@ -330,10 +357,13 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     const gcp = getGcpInfrastructureStatus(db.isConfigured());
     res.json({
       ok: !shuttingDown,
-      version: '1.6.0-rc.1',
+      version: '1.6.0',
+      engine: 'NATIVE_JUPITER_SMART_AI',
+      storageMode: db.isConfigured() ? 'POSTGRES' : 'BROWSER_CACHE',
+      automationStatus: s.config.status,
       region: gcp.region,
       workerRole,
-      mainnetLock: true,
+      mainnetLock: resolveMainnetExecutionLock(),
       mode: networkCtrl.getActiveNetwork(),
       workerId: s.worker.workerId,
       tickCount: s.worker.tickCount,
@@ -356,7 +386,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       ready,
       region: gcp.region,
       workerRole,
-      mainnetLock: true,
+      mainnetLock: resolveMainnetExecutionLock(),
       activeNetwork: networkCtrl.getActiveNetwork(),
       persistenceMode: dbHealth.mode,
       requirePostgres: envReport.requirePostgres,
@@ -1203,6 +1233,70 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json(buildDashboardPayload(req));
   });
 
+  // Backend secure automation signer preflight policy evaluation (dry-run; never signs Mainnet)
+  app.post('/api/signer/evaluate', rateLimit, auth.requireRole('OPERATOR'), (req: AuthedRequest, res) => {
+    const schema = z.object({
+      network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
+      action: z.enum([
+        'OPEN_POSITION',
+        'CLOSE_POSITION',
+        'INCREASE_POSITION',
+        'DECREASE_POSITION',
+        'REDUCE_POSITION',
+        'SET_TPSL',
+        'CANCEL_TPSL',
+        'UPDATE_TPSL',
+        'CANCEL_ORDER',
+      ]),
+      serializedTxBase64: z.string().min(32).max(16_384),
+      notionalUsd: z.number().positive().max(10_000_000),
+      requestedLeverage: z.number().positive().max(500),
+      walletPubkey: z.string().min(32).max(64).optional(),
+      idempotencyKey: z.string().min(4).max(120).optional(),
+      allowEmergencyReduceOnly: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid signer policy evaluation payload' });
+      return;
+    }
+    const state = store.getState();
+    const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
+    const decision = evaluateAutomationSigningPolicy(
+      {
+        network: targetNet,
+        action: parsed.data.action,
+        serializedTxBase64: parsed.data.serializedTxBase64,
+        notionalUsd: parsed.data.notionalUsd,
+        requestedLeverage: parsed.data.requestedLeverage,
+        config: state.config,
+        capital: state.capital,
+        dailyTxCount: state.dailyTxCount ?? 0,
+        walletPubkey: parsed.data.walletPubkey,
+        idempotencyKey: parsed.data.idempotencyKey,
+        allowEmergencyReduceOnly: parsed.data.allowEmergencyReduceOnly,
+      },
+      { recordOnApproval: false }
+    );
+    if (!decision.allowed) {
+      store.appendAudit({
+        category: targetNet === 'MAINNET' ? 'MAINNET_BLOCKED' : 'SIGNER',
+        severity: 'BLOCKED',
+        message: `Automation signer policy blocked ${parsed.data.action} on ${targetNet} (${decision.code}): ${decision.reason}`,
+        data: {
+          actor: req.authUser?.username,
+          code: decision.code,
+          programIds: decision.programIds,
+        },
+      });
+    }
+    res.status(decision.allowed ? 200 : 403).json({
+      ok: decision.allowed,
+      decision,
+      signer: getSignerStatus(state.config, state.capital, targetNet, state.dailyTxCount ?? 0),
+    });
+  });
+
   app.post('/api/risk/reset-cooldown', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
     store.mutate((s) => {
       s.capital.consecutiveLosses = 0;
@@ -1335,32 +1429,36 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, position: result.position, state: buildDashboardPayload(req) });
   });
 
-  // Mainnet lock test — always refuses with HTTP 403 and records audit event
+  // Mainnet order pre-flight boundary check — enforces MAINNET_EXECUTION_LOCK when locked, or validates ceilings when enabled
   app.post('/api/mainnet/attempt-order', rateLimit, (req: AuthedRequest, res) => {
     const parsed = mainnetAttemptSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid mainnet order check payload' });
       return;
     }
-    const blocked = jupiter.attemptMainnetOrder(parsed.data);
+    const lockActive = resolveMainnetExecutionLock();
+    const result = jupiter.attemptMainnetOrder(parsed.data);
+    const blocked = result.status === 'BLOCKED';
     store.appendAudit({
-      category: 'MAINNET_BLOCKED',
-      severity: 'BLOCKED',
+      category: blocked ? 'MAINNET_BLOCKED' : 'SECURITY',
+      severity: blocked ? 'BLOCKED' : 'INFO',
       asset: parsed.data.asset,
-      message: blocked.reason,
-      data: { ...parsed.data, actor: req.authUser?.username ?? 'unauthenticated-lock-test' },
+      message: result.reason,
+      data: { ...parsed.data, actor: req.authUser?.username ?? 'mainnet-preflight' },
     });
-    void alerts.dispatch({
-      eventKey: 'mainnetBlocked',
-      severity: 'BLOCKED',
-      title: `Mainnet Order Blocked · ${parsed.data.side} ${parsed.data.asset}`,
-      body: blocked.reason,
-    });
-    res.status(403).json({
-      ok: false,
-      status: 'BLOCKED',
-      mainnetLock: true,
-      reason: blocked.reason,
+    if (blocked) {
+      void alerts.dispatch({
+        eventKey: 'mainnetBlocked',
+        severity: 'BLOCKED',
+        title: `Mainnet Order Blocked · ${parsed.data.side} ${parsed.data.asset}`,
+        body: result.reason,
+      });
+    }
+    res.status(blocked ? 403 : 200).json({
+      ok: !blocked,
+      status: result.status,
+      mainnetLock: lockActive,
+      reason: result.reason,
       state: buildDashboardPayload(req),
     });
   });
@@ -1393,7 +1491,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, health, onChain, state: buildDashboardPayload(req) });
   });
 
-  // Read-only preflight Solana transaction simulation (never signs, broadcasts, or unlocks Mainnet)
+  // Read-only preflight Solana transaction simulation
   app.post('/api/jupiter/simulate', rateLimit, auth.requireRole('OPERATOR'), async (req: AuthedRequest, res) => {
     const parsed = z
       .object({
@@ -1414,6 +1512,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       targetNet
     );
     const rpcSource = targetNet === 'PAPER' ? 'PAPER' : resolveNetworkRpcUrl(targetNet).source;
+    const lockActive = resolveMainnetExecutionLock();
     store.appendAudit({
       category: 'SECURITY',
       severity: simulation.ok ? 'INFO' : 'WARN',
@@ -1429,7 +1528,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     if (!simulation.simulated && targetNet === 'PAPER') {
       res.status(400).json({
         ok: false,
-        mainnetLock: true,
+        mainnetLock: lockActive,
         rpcSource,
         error: simulation.error,
         simulation,
@@ -1438,7 +1537,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     }
     res.status(simulation.ok ? 200 : 422).json({
       ok: simulation.ok,
-      mainnetLock: true,
+      mainnetLock: lockActive,
       rpcSource,
       simulation,
     });
@@ -2236,7 +2335,7 @@ async function bootstrap() {
     logStructured('info', 'server_listening', {
       port: runtime.envReport.port,
       activeNetwork: runtime.networkCtrl.getActiveNetwork(),
-      mainnetLock: true,
+      mainnetLock: runtime.envReport.mainnetExecutionLock,
     });
   });
 

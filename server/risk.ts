@@ -66,6 +66,120 @@ export function computeVerifiedRealizedEquityUsd(capital: CapitalState): number 
   return capital.availableCollateralUsd + capital.lockedCollateralUsd;
 }
 
+export interface DailyDrawdownMetrics {
+  dailyBaseUsd: number;
+  dailyRealizedLossUsd: number;
+  dailyRealizedLossPct: number;
+  dailyDrawdownUsd: number;
+  dailyDrawdownPct: number;
+}
+
+/**
+ * Computes both realized daily loss and intraday mark-to-market daily drawdown
+ * (realized PnL today + negative unrealized PnL) against day-start equity.
+ */
+export function computeDailyDrawdownMetrics(capital: CapitalState): DailyDrawdownMetrics {
+  const realizedBase = Math.max(1, capital.initialCapitalUsd);
+  const dailyBaseUsd = Math.max(
+    1,
+    typeof capital.dayStartEquityUsd === 'number' &&
+      Number.isFinite(capital.dayStartEquityUsd) &&
+      capital.dayStartEquityUsd > 0
+      ? capital.dayStartEquityUsd
+      : realizedBase
+  );
+  const dailyRealizedLossUsd =
+    capital.realizedProfitTodayUsd < 0
+      ? Number(Math.abs(capital.realizedProfitTodayUsd).toFixed(2))
+      : 0;
+  const dailyRealizedLossPct = Number(((dailyRealizedLossUsd / realizedBase) * 100).toFixed(2));
+  const intradayNetToday = capital.realizedProfitTodayUsd + Math.min(0, capital.unrealizedPnlUsd);
+  const dailyDrawdownUsd =
+    intradayNetToday < 0 ? Number(Math.abs(intradayNetToday).toFixed(2)) : 0;
+  const dailyDrawdownPct = Number(((dailyDrawdownUsd / dailyBaseUsd) * 100).toFixed(2));
+  return {
+    dailyBaseUsd,
+    dailyRealizedLossUsd,
+    dailyRealizedLossPct,
+    dailyDrawdownUsd,
+    dailyDrawdownPct,
+  };
+}
+
+export interface LiveCapitalProtectionDecision {
+  shouldTriggerKillSwitch: boolean;
+  shouldHaltNewEntries: boolean;
+  breachType: 'NONE' | 'MAX_DAILY_DRAWDOWN' | 'MAX_ACCOUNT_DRAWDOWN' | 'CONSECUTIVE_LOSS_LIMIT';
+  reason: string | null;
+  dailyDrawdownPct: number;
+  accountDrawdownPct: number;
+}
+
+/**
+ * Evaluates live mark-to-market capital protection bounds on every monitoring tick.
+ * When active open exposure pushes intraday daily drawdown >= maxDailyLossPct
+ * or peak-to-trough account drawdown >= maxAccountDrawdownPct, returns
+ * shouldTriggerKillSwitch=true so the worker automatically halts and protects capital.
+ */
+export function evaluateLiveCapitalProtection(params: {
+  config: AutopilotConfig;
+  capital: CapitalState;
+  hasOpenPositions: boolean;
+}): LiveCapitalProtectionDecision {
+  const { config, capital, hasOpenPositions } = params;
+  const risk = config.risk;
+  const daily = computeDailyDrawdownMetrics(capital);
+  const equity = computeEquityUsd(capital);
+  const accountDrawdownPct =
+    capital.peakEquityUsd > 0
+      ? Number(
+          Math.max(0, ((capital.peakEquityUsd - equity) / capital.peakEquityUsd) * 100).toFixed(2)
+        )
+      : 0;
+
+  if (accountDrawdownPct >= risk.maxAccountDrawdownPct) {
+    return {
+      shouldTriggerKillSwitch: hasOpenPositions && !config.killSwitchActive,
+      shouldHaltNewEntries: true,
+      breachType: 'MAX_ACCOUNT_DRAWDOWN',
+      reason: `Auto capital protection: account drawdown ${accountDrawdownPct.toFixed(2)}% reached hard ceiling ${risk.maxAccountDrawdownPct}%.`,
+      dailyDrawdownPct: daily.dailyDrawdownPct,
+      accountDrawdownPct,
+    };
+  }
+
+  if (daily.dailyDrawdownPct >= risk.maxDailyLossPct) {
+    return {
+      shouldTriggerKillSwitch: hasOpenPositions && !config.killSwitchActive,
+      shouldHaltNewEntries: true,
+      breachType: 'MAX_DAILY_DRAWDOWN',
+      reason: `Auto capital protection: intraday daily drawdown ${daily.dailyDrawdownPct.toFixed(2)}% reached hard ceiling ${risk.maxDailyLossPct}%.`,
+      dailyDrawdownPct: daily.dailyDrawdownPct,
+      accountDrawdownPct,
+    };
+  }
+
+  if ((capital.consecutiveLosses ?? 0) >= risk.maxConsecutiveLosses) {
+    return {
+      shouldTriggerKillSwitch: false,
+      shouldHaltNewEntries: true,
+      breachType: 'CONSECUTIVE_LOSS_LIMIT',
+      reason: `Consecutive loss brake engaged (${capital.consecutiveLosses}/${risk.maxConsecutiveLosses}).`,
+      dailyDrawdownPct: daily.dailyDrawdownPct,
+      accountDrawdownPct,
+    };
+  }
+
+  return {
+    shouldTriggerKillSwitch: false,
+    shouldHaltNewEntries: false,
+    breachType: 'NONE',
+    reason: null,
+    dailyDrawdownPct: daily.dailyDrawdownPct,
+    accountDrawdownPct,
+  };
+}
+
 export interface RpcProtectionInput {
   healthy: boolean;
   networkIdentityVerified?: boolean;
@@ -116,15 +230,16 @@ export function computeRiskTelemetry(params: {
 }): RiskTelemetrySnapshot {
   const { config, capital, worker, dailyTxCount, activeNetwork, now = Date.now() } = params;
   const risk = config.risk;
-  const realizedBase = Math.max(1, capital.initialCapitalUsd);
-  const dailyLossUsd =
-    capital.realizedProfitTodayUsd < 0
-      ? Number(Math.abs(capital.realizedProfitTodayUsd).toFixed(2))
-      : 0;
-  const dailyLossPct = Number(((dailyLossUsd / realizedBase) * 100).toFixed(2));
+  const daily = computeDailyDrawdownMetrics(capital);
+  const dailyLossUsd = daily.dailyRealizedLossUsd;
+  const dailyLossPct = daily.dailyRealizedLossPct;
+  const dailyDrawdownUsd = daily.dailyDrawdownUsd;
+  const dailyDrawdownPct = daily.dailyDrawdownPct;
   const maxDailyLossPct = risk.maxDailyLossPct;
-  const dailyLossRemainingPct = Number(Math.max(0, maxDailyLossPct - dailyLossPct).toFixed(2));
-  const dailyLossBreached = dailyLossPct >= maxDailyLossPct;
+  const worstDailyPct = Math.max(dailyLossPct, dailyDrawdownPct);
+  const dailyLossRemainingPct = Number(Math.max(0, maxDailyLossPct - worstDailyPct).toFixed(2));
+  const dailyDrawdownBreached = dailyDrawdownPct >= maxDailyLossPct;
+  const dailyLossBreached = dailyLossPct >= maxDailyLossPct || dailyDrawdownBreached;
 
   const equity = computeEquityUsd(capital);
   const drawdownPct =
@@ -155,8 +270,10 @@ export function computeRiskTelemetry(params: {
   if (config.signerRevoked) {
     activeBlockers.push('Isolated signer revoked');
   }
-  if (dailyLossBreached) {
+  if (dailyLossPct >= maxDailyLossPct) {
     activeBlockers.push(`Daily loss limit hit (${dailyLossPct.toFixed(2)}% / ${maxDailyLossPct}%)`);
+  } else if (dailyDrawdownBreached) {
+    activeBlockers.push(`Daily drawdown limit hit (${dailyDrawdownPct.toFixed(2)}% / ${maxDailyLossPct}%)`);
   }
   if (drawdownPct >= maxDrawdownPct) {
     activeBlockers.push(`Max drawdown reached (${drawdownPct.toFixed(2)}% / ${maxDrawdownPct}%)`);
@@ -181,6 +298,9 @@ export function computeRiskTelemetry(params: {
   return {
     dailyLossUsd,
     dailyLossPct,
+    dailyDrawdownUsd,
+    dailyDrawdownPct,
+    dailyDrawdownBreached,
     maxDailyLossPct,
     dailyLossRemainingPct,
     dailyLossBreached,
@@ -378,14 +498,14 @@ export function evaluateTradeRisk(input: RiskCheckInput): RiskEvaluationResult {
     );
   }
 
-  const realizedBase = Math.max(1, capital.initialCapitalUsd);
-  const dailyLossPct =
-    capital.realizedProfitTodayUsd < 0
-      ? (Math.abs(capital.realizedProfitTodayUsd) / realizedBase) * 100
-      : 0;
-  if (dailyLossPct >= risk.maxDailyLossPct) {
+  const dailyMetrics = computeDailyDrawdownMetrics(capital);
+  if (dailyMetrics.dailyRealizedLossPct >= risk.maxDailyLossPct) {
     reasons.push(
-      `Max daily realized loss reached (${dailyLossPct.toFixed(2)}% >= ${risk.maxDailyLossPct}%).`
+      `Max daily realized loss reached (${dailyMetrics.dailyRealizedLossPct.toFixed(2)}% >= ${risk.maxDailyLossPct}%).`
+    );
+  } else if (dailyMetrics.dailyDrawdownPct >= risk.maxDailyLossPct) {
+    reasons.push(
+      `Max daily drawdown reached (${dailyMetrics.dailyDrawdownPct.toFixed(2)}% >= ${risk.maxDailyLossPct}%).`
     );
   }
 

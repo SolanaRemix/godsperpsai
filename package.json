@@ -1,14 +1,14 @@
 {
   "name": "gods-perps-ai",
   "private": true,
-  "version": "1.6.0-rc.1",
+  "version": "1.6.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "MAINNET_EXECUTION_LOCK=false tsx server.ts",
     "build": "vite build",
     "start": "tsx server.ts",
     "worker": "tsx server/workerMain.ts",
-    "test": "tsx --test tests/engine.test.ts tests/devnet-verification.test.ts tests/risk-engine-and-worker.test.ts tests/backtest-and-notifications.test.ts",
+    "test": "tsx --test tests/engine.test.ts tests/devnet-verification.test.ts tests/risk-engine-and-worker.test.ts tests/backtest-and-notifications.test.ts tests/automation-signer-and-risk.test.ts tests/native-jupiter-stable-release.test.ts",
     "certify": "bun run lint && bun run test && tsx scripts/certify-network.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",

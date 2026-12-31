@@ -3,6 +3,10 @@ import crypto from 'node:crypto';
 import { JUPITER_OPEN_CLOSE_FEE_BPS } from './jupiter.ts';
 import { computeMultiTimeframeConfirmations } from './market.ts';
 import {
+  detectMarketRegime,
+  evaluateExpectedValueGate,
+} from './profitability.ts';
+import {
   calculateLiquidationPrice,
   evaluateTradeRisk,
 } from './risk.ts';
@@ -17,6 +21,8 @@ import {
   Position,
   TradeSide,
 } from './types.ts';
+
+export const NATIVE_SMART_AI_MODEL = 'gods-native-jupiter-quant-v1';
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = (process.env.GEMINI_API_KEY ?? '').trim();
@@ -171,21 +177,51 @@ export function evaluateIndependentSideScores(
     }
   }
 
-  // Family 5: MICROSTRUCTURE (Liquidity + Spread + Funding favorable) — max 8 pts
+  // Family 5: MICROSTRUCTURE (Jupiter Perps JLP liquidity + utilization skew + borrow/funding carry) — max 12 pts
   const spreadOk =
     market.liquidityTier !== 'THIN' &&
     market.estimatedSlippageBps <= 20 &&
     (ind.spreadBps === null || ind.spreadBps === undefined || ind.spreadBps <= 25);
   if (spreadOk) {
+    let microLongPts = 0;
+    let microShortPts = 0;
+
     // Low/normal funding supports directional carry without crowding
     const longCarryOk = market.fundingRateHourlyBps <= 1.2;
     const shortCarryOk = market.fundingRateHourlyBps >= -1.2;
-    if (longCarryOk && longScore >= shortScore) {
-      longScore += 8;
+    if (longCarryOk && longScore >= shortScore) microLongPts += 8;
+    if (shortCarryOk && shortScore >= longScore) microShortPts += 8;
+
+    // Live Jupiter Perps pool telemetry: reward deep JLP liquidity & cheaper uncrowded side
+    const pool = market.poolInfo;
+    if (pool) {
+      if (pool.longAvailableLiquidityUsd >= 1_000_000 && pool.longUtilizationPercent < 75) {
+        if (pool.longBorrowRatePercentPerHour <= pool.shortBorrowRatePercentPerHour) {
+          microLongPts = Math.min(12, microLongPts + 4);
+          factors.push(`JLP Long Carry (${pool.longUtilizationPercent.toFixed(0)}% util)`);
+        }
+      } else if (pool.longUtilizationPercent >= 85) {
+        microLongPts = Math.max(0, microLongPts - 4);
+        factors.push(`JLP Long Crowded (${pool.longUtilizationPercent.toFixed(0)}%)`);
+      }
+
+      if (pool.shortAvailableLiquidityUsd >= 1_000_000 && pool.shortUtilizationPercent < 75) {
+        if (pool.shortBorrowRatePercentPerHour <= pool.longBorrowRatePercentPerHour) {
+          microShortPts = Math.min(12, microShortPts + 4);
+          factors.push(`JLP Short Carry (${pool.shortUtilizationPercent.toFixed(0)}% util)`);
+        }
+      } else if (pool.shortUtilizationPercent >= 85) {
+        microShortPts = Math.max(0, microShortPts - 4);
+        factors.push(`JLP Short Crowded (${pool.shortUtilizationPercent.toFixed(0)}%)`);
+      }
+    }
+
+    if (microLongPts >= 8) {
+      longScore += microLongPts;
       longFamilies.push('MICROSTRUCTURE');
     }
-    if (shortCarryOk && shortScore >= longScore) {
-      shortScore += 8;
+    if (microShortPts >= 8) {
+      shortScore += microShortPts;
       shortFamilies.push('MICROSTRUCTURE');
     }
   }
@@ -316,8 +352,12 @@ export function computeDeterministicSignal(
   }
 
   // Independent LONG vs SHORT qualification: require multiple independent evidence families (>=3) and clear directional edge
+  const regimeInfo = detectMarketRegime(market, config.risk.minConfidenceScore);
   const minRequiredFamilies = 3;
-  const minConfThreshold = config.risk.minConfidenceScore;
+  const minConfThreshold =
+    regimeInfo.regime === 'HIGH_VOLATILITY_STRESS'
+      ? Math.min(90, config.risk.minConfidenceScore + 10)
+      : config.risk.minConfidenceScore;
   const longLeads =
     evalSides.longScore >= minConfThreshold &&
     evalSides.longScore - evalSides.shortScore >= 12 &&
@@ -349,21 +389,30 @@ export function computeDeterministicSignal(
       ? evalSides.shortScore
       : Math.max(evalSides.longScore, evalSides.shortScore);
 
-  // Dynamic conservative leverage scaled by volatility and confidence (universal max 5x; X250 disabled)
+  // Regime- & confidence-scaled dynamic leverage for max risk-adjusted Jupiter Perps profit (strictly capped <= 5x)
+  const trendAligned =
+    (action === 'LONG' && regimeInfo.regime === 'TRENDING_BULL') ||
+    (action === 'SHORT' && regimeInfo.regime === 'TRENDING_BEAR');
   let lev = Math.min(config.risk.defaultLeverage, MAX_LEVERAGE);
-  if (ind.volatilityRegime === 'LOW' && normalizedConfidence >= 82 && activeFamilies.length >= 4) {
+  if (trendAligned && normalizedConfidence >= 84 && activeFamilies.length >= 4 && ind.volatilityRegime !== 'EXTREME') {
+    lev = Math.min(config.risk.maxLeverageCap, 4, MAX_LEVERAGE);
+  } else if (
+    (ind.volatilityRegime === 'LOW' || ind.volatilityRegime === 'NORMAL') &&
+    normalizedConfidence >= 78 &&
+    activeFamilies.length >= 4
+  ) {
     lev = Math.min(config.risk.maxLeverageCap, 3, MAX_LEVERAGE);
   } else if (ind.volatilityRegime === 'ELEVATED' || ind.volatilityRegime === 'EXTREME') {
     lev = Math.max(1.2, Math.min(lev, 1.5));
   }
-  lev = Math.min(lev, Math.min(config.risk.maxLeverageCap, MAX_LEVERAGE));
+  lev = Math.max(1.1, Math.min(lev, Math.min(config.risk.maxLeverageCap, MAX_LEVERAGE)));
 
   const entryConditions =
     action === 'LONG'
-      ? `Confirmed LONG (${evalSides.longScore}/100) across ${evalSides.longFamilies.length} independent families: ${evalSides.longFamilies.join(', ')}.`
+      ? `Native Jupiter AI [${regimeInfo.regime}] LONG (${evalSides.longScore}/100) across ${evalSides.longFamilies.length} families: ${evalSides.longFamilies.join(', ')}.`
       : action === 'SHORT'
-      ? `Confirmed SHORT (${evalSides.shortScore}/100) across ${evalSides.shortFamilies.length} independent families: ${evalSides.shortFamilies.join(', ')}.`
-      : `Waiting for >=${minConfThreshold}/100 confidence and >=${minRequiredFamilies} independent families (LONG ${evalSides.longScore} [${evalSides.longFamilies.length}f] vs SHORT ${evalSides.shortScore} [${evalSides.shortFamilies.length}f]).`;
+      ? `Native Jupiter AI [${regimeInfo.regime}] SHORT (${evalSides.shortScore}/100) across ${evalSides.shortFamilies.length} families: ${evalSides.shortFamilies.join(', ')}.`
+      : `Native Jupiter AI [${regimeInfo.regime}]: waiting for >=${minConfThreshold}/100 & >=${minRequiredFamilies} families (LONG ${evalSides.longScore} [${evalSides.longFamilies.length}f] vs SHORT ${evalSides.shortScore} [${evalSides.shortFamilies.length}f]).`;
 
   return {
     action,
@@ -395,6 +444,7 @@ export async function generateHybridDecision(params: {
     (p) => p.asset === market.asset && p.status !== 'CLOSED'
   );
   const det = computeDeterministicSignal(market, config, openPos, smartMoney);
+  const regimeInfo = detectMarketRegime(market, config.risk.minConfidenceScore);
 
   let action: DecisionAction = det.action;
   let confidence = det.confidence;
@@ -402,7 +452,7 @@ export async function generateHybridDecision(params: {
   let reason = det.reason;
   let entryConditions = det.entryConditions;
   let engineSource: AIDecision['engineSource'] = 'DETERMINISTIC_ONLY';
-  let aiModel: string | null = null;
+  let aiModel: string | null = NATIVE_SMART_AI_MODEL;
   let aiError: string | null = null;
 
   const shouldCallGemini =
@@ -517,13 +567,18 @@ export async function generateHybridDecision(params: {
     }
   }
 
-  // Deterministic ATR-based stop-loss and take-profit
+  // Regime-optimized ATR stop-loss & take-profit targets for max net profit on Jupiter Perps
   const atrPct =
     market.indicators.atrPct !== null && market.indicators.atrPct > 0
       ? market.indicators.atrPct
       : config.risk.defaultStopLossPct / 1.5;
   const slPct = Math.max(0.8, Math.min(config.risk.defaultStopLossPct, atrPct * 1.5));
-  const tpPct = Math.max(slPct * 1.9, config.risk.defaultTakeProfitPct);
+  const trendTargetMult =
+    (action === 'LONG' && regimeInfo.regime === 'TRENDING_BULL') ||
+    (action === 'SHORT' && regimeInfo.regime === 'TRENDING_BEAR')
+      ? 2.4
+      : 1.9;
+  const tpPct = Math.max(slPct * trendTargetMult, config.risk.defaultTakeProfitPct);
 
   const rawStopLoss =
     market.price > 0 && (action === 'LONG' || action === 'SHORT')
@@ -538,7 +593,7 @@ export async function generateHybridDecision(params: {
         : market.price * (1 - tpPct / 100)
       : null;
 
-  // Run every AI proposal through deterministic risk controls
+  // Run every proposal through deterministic capital protection risk controls
   const riskEval = evaluateTradeRisk({
     decision: {
       asset: market.asset,
@@ -567,6 +622,32 @@ export async function generateHybridDecision(params: {
       ? calculateLiquidationPrice(market.price, recommendedLeverage, action)
       : null);
 
+  // Native Jupiter Smart AI Expected Value (EV) Gate: ensure net EV after Jupiter fees, borrow, funding & slippage > 0
+  const evReasons: string[] = [];
+  if (
+    (action === 'LONG' || action === 'SHORT') &&
+    estSize > 0 &&
+    rawStopLoss !== null &&
+    rawTakeProfit !== null &&
+    market.price > 0
+  ) {
+    const ev = evaluateExpectedValueGate({
+      notionalUsd: estSize,
+      entryPrice: market.price,
+      stopLossPrice: riskEval.stopLossPrice ?? rawStopLoss,
+      takeProfitPrice: riskEval.takeProfitPrice ?? rawTakeProfit,
+      side: action,
+      confidenceScore: confidence,
+      market,
+      openFeeBps,
+      expectedHoldHours: 4,
+      minRewardToRisk: 1.4,
+    });
+    if (!ev.approved) {
+      evReasons.push(...ev.reasons);
+    }
+  }
+
   // Optional Smart Money confirmation gate (advisory when off; mandatory block when requireSmartMoneyConfirmation=true)
   let smartMoneyConfirmed: boolean | null = null;
   let smartMoneyNote: string | null = null;
@@ -584,7 +665,7 @@ export async function generateHybridDecision(params: {
     smReasons.push('Smart Money confirmation required, but provider is NOT_CONFIGURED.');
   }
 
-  const allRejectionReasons = [...riskEval.reasons, ...smReasons];
+  const allRejectionReasons = [...riskEval.reasons, ...evReasons, ...smReasons];
 
   return {
     id: `dec-${crypto.randomBytes(4).toString('hex')}`,

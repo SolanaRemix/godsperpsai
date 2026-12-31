@@ -358,6 +358,9 @@ export interface WorkerHealth {
 export interface RiskTelemetrySnapshot {
   dailyLossUsd: number;
   dailyLossPct: number;
+  dailyDrawdownUsd?: number;
+  dailyDrawdownPct?: number;
+  dailyDrawdownBreached?: boolean;
   maxDailyLossPct: number;
   dailyLossRemainingPct: number;
   dailyLossBreached: boolean;
@@ -422,7 +425,7 @@ export interface SignerStatus {
   dailyTxCount: number;
   dailyTxLimit: number;
   allowedPrograms: string[];
-  mainnetSigningAllowed: false;
+  mainnetSigningAllowed: boolean;
   reason: string;
 }
 
@@ -462,8 +465,8 @@ export interface NetworkPresetSpec {
 
 export interface NetworkStatusPublic {
   activeNetwork: NetworkMode;
-  mainnetLock: true;
-  lockReason?: string;
+  mainnetLock: boolean;
+  lockReason?: string | null;
   devnetProgramExecutable: boolean | null;
   devnetRpcConfigured: boolean;
   devnetRpcSource: 'ENV' | 'PUBLIC_DEFAULT';
@@ -515,7 +518,7 @@ export interface EnvPublicSummary {
   paperReady: boolean;
   activeNetworkRequested: NetworkMode;
   activeNetworkEffective: NetworkMode;
-  mainnetExecutionLock: true;
+  mainnetExecutionLock: boolean;
   mainnetUnlockAttempted: boolean;
   jupiterPerpsApiOrigin: string;
   sqlPort: number;
@@ -830,8 +833,8 @@ export interface WalkForwardValidationResult {
 }
 
 export interface DashboardState {
-  mainnetLock: true;
-  ownerApprovedMainnet: false;
+  mainnetLock: boolean;
+  ownerApprovedMainnet: boolean;
   activeNetwork: NetworkMode;
   network: NetworkStatusPublic;
   auth: AuthStatusPublic;
@@ -913,7 +916,7 @@ export interface WalletProviderHealth {
   masterKeyConfigured: boolean;
   masterKeyFingerprint: string | null;
   externalProviderDependencies: readonly [];
-  mainnetExecutionLock: true;
+  mainnetExecutionLock: boolean;
   reason: string;
   requiredEnvVars: string[];
   configuredEnvVars: string[];

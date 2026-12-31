@@ -196,6 +196,11 @@ export function getEnvOwnerPasscode(): string {
   return (process.env.GODS_OWNER_PASSCODE ?? '').trim();
 }
 
+export function getPrimaryAdminEmail(): string {
+  const configured = (process.env.GODS_OWNER_EMAIL ?? '').trim().toLowerCase();
+  return configured && isValidEmail(configured) ? configured : DEFAULT_OWNER_EMAIL;
+}
+
 function toPublicUser(
   u: AuthUserRecord,
   sourceOverride?: 'ENV' | 'DB_CLAIMED' | 'FIREBASE'
@@ -222,6 +227,41 @@ export class AuthService {
 
   constructor(store: DurableStore) {
     this.store = store;
+    this.ensureDesignatedOwnerRole();
+  }
+
+  /**
+   * Ensures any already-verified Firebase account matching the designated admin email
+   * (gxqstudio@gmail.com by default) holds full OWNER/ADMIN privileges on startup.
+   */
+  ensureDesignatedOwnerRole(): void {
+    const primaryAdmin = getPrimaryAdminEmail();
+    const candidates = this.getUsers().filter(
+      (u) =>
+        u.active &&
+        !u.suspended &&
+        Boolean(u.firebaseUid) &&
+        Boolean(u.emailVerified) &&
+        u.role !== 'OWNER' &&
+        ((u.email && u.email.toLowerCase() === primaryAdmin) ||
+          u.username.toLowerCase() === primaryAdmin)
+    );
+    if (candidates.length === 0) return;
+
+    this.store.mutate((s) => {
+      for (const rec of s.authUsers ?? []) {
+        if (candidates.some((c) => c.id === rec.id)) {
+          rec.role = 'OWNER';
+          rec.email = primaryAdmin;
+          rec.emailVerified = true;
+        }
+      }
+    });
+    this.store.appendAudit({
+      category: 'AUTH',
+      severity: 'INFO',
+      message: `Designated primary admin (${primaryAdmin}) synchronized to OWNER role.`,
+    });
   }
 
   private getUsers(): AuthUserRecord[] {
@@ -251,7 +291,7 @@ export class AuthService {
       setupRequired: this.isSetupRequired(),
       envOwnerConfigured: Boolean(getEnvOwnerPasscode()),
       enforcementActive: true,
-      defaultOwnerEmail: DEFAULT_OWNER_EMAIL,
+      defaultOwnerEmail: getPrimaryAdminEmail(),
       firebaseConfigured: fb.configured,
       firebaseAppCheckEnforced: fb.appCheckEnforced,
     };
@@ -279,7 +319,8 @@ export class AuthService {
         error: 'Owner account has already been claimed. Sign in with existing credentials.',
       };
     }
-    const cleanInput = (usernameOrEmail || DEFAULT_OWNER_EMAIL).trim().toLowerCase();
+    const primaryAdmin = getPrimaryAdminEmail();
+    const cleanInput = (usernameOrEmail || primaryAdmin).trim().toLowerCase();
     if (!/^[a-z0-9._@-]{3,80}$/.test(cleanInput)) {
       return {
         ok: false,
@@ -292,7 +333,7 @@ export class AuthService {
       return { ok: false, status: 400, error: pwCheck.error };
     }
 
-    const email = isValidEmail(cleanInput) ? cleanInput : DEFAULT_OWNER_EMAIL;
+    const email = isValidEmail(cleanInput) ? cleanInput : primaryAdmin;
     const { hash, salt } = hashPassword(password);
     const now = Date.now();
     const record: AuthUserRecord = {
@@ -341,18 +382,19 @@ export class AuthService {
     const now = Date.now();
 
     // Env passcode always overrides any claimed fallback hash for OWNER sign-in
+    const primaryAdmin = getPrimaryAdminEmail();
     const envOwnerUsername = (process.env.GODS_OWNER_USERNAME ?? 'owner').trim().toLowerCase();
     if (
       envPass &&
       (cleanUser === 'owner' ||
         cleanUser === envOwnerUsername ||
-        cleanUser === DEFAULT_OWNER_EMAIL)
+        cleanUser === primaryAdmin)
     ) {
       if (timingSafeStringEqual(password, envPass)) {
         const pub: AuthUserPublic = {
           id: 'env-owner',
           username: cleanUser,
-          email: DEFAULT_OWNER_EMAIL,
+          email: primaryAdmin,
           emailVerified: true,
           passwordChangedAt: null,
           role: 'OWNER',
@@ -436,12 +478,13 @@ export class AuthService {
       return { ok: false, status: 400, error: 'Provide a valid email address.' };
     }
 
+    const primaryAdmin = getPrimaryAdminEmail();
     const reservedOwner = (process.env.GODS_OWNER_USERNAME ?? 'owner').trim().toLowerCase();
     if (
       cleanUser === 'owner' ||
       cleanUser === reservedOwner ||
-      cleanUser === DEFAULT_OWNER_EMAIL ||
-      cleanEmail === DEFAULT_OWNER_EMAIL
+      cleanUser === primaryAdmin ||
+      cleanEmail === primaryAdmin
     ) {
       return {
         ok: false,
@@ -893,6 +936,13 @@ export class AuthService {
       );
     }
 
+    const primaryAdmin = getPrimaryAdminEmail();
+    const isDesignatedAdmin = Boolean(
+      verified.emailVerified &&
+        verified.email &&
+        verified.email.toLowerCase() === primaryAdmin
+    );
+
     if (existing) {
       if (!existing.active || existing.suspended) {
         return {
@@ -909,7 +959,9 @@ export class AuthService {
         target.email = verified.email ?? target.email ?? null;
         target.emailVerified = Boolean(verified.emailVerified || target.emailVerified);
         target.lastLoginAt = now;
-        if (verified.roleClaim && verified.roleClaim !== 'OWNER') {
+        if (isDesignatedAdmin) {
+          target.role = 'OWNER';
+        } else if (verified.roleClaim && verified.roleClaim !== 'OWNER') {
           target.role = verified.roleClaim;
         }
         updated = { ...target };
@@ -917,12 +969,8 @@ export class AuthService {
       return { ok: true, status: 200, user: toPublicUser(updated, 'FIREBASE') };
     }
 
-    // New user from Firebase Auth: strictly non-privileged USER unless custom claim or first-run owner email
-    const canBootstrapOwner =
-      this.isSetupRequired() &&
-      verified.emailVerified &&
-      verified.email === DEFAULT_OWNER_EMAIL;
-    const assignedRole: UserRole = canBootstrapOwner
+    // New user from Firebase Auth: strictly non-privileged USER unless custom claim or verified designated admin email
+    const assignedRole: UserRole = isDesignatedAdmin
       ? 'OWNER'
       : verified.roleClaim && verified.roleClaim !== 'OWNER'
       ? verified.roleClaim

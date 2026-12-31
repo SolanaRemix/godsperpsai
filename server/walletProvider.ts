@@ -7,7 +7,7 @@ import {
 } from './env.ts';
 import {
   decodeSerializedTransactionPrograms,
-  validateTransactionProgramAllowlist,
+  validateAutomationTransactionInstructions,
 } from './signer.ts';
 import {
   MAX_LEVERAGE,
@@ -278,23 +278,14 @@ export function validateDelegatedSigningRequest(params: {
     };
   }
 
-  // Decode and inspect actual Solana instructions + Jupiter Perps program allowlist
-  const decoded = decodeSerializedTransactionPrograms(params.serializedTxBase64);
-  if (!decoded.ok) {
+  // Decode and inspect actual Solana instructions (ALT block, Jupiter Perps program allowlist, drain-opcode guard)
+  const ixAudit = validateAutomationTransactionInstructions(params.serializedTxBase64);
+  if (!ixAudit.valid) {
     return {
       allowed: false,
-      code: 'INVALID_TRANSACTION_INSTRUCTIONS',
-      reason: `Invalid serialized Solana transaction: ${decoded.error ?? 'Unable to decode instructions.'}`,
-    };
-  }
-
-  const allowlistCheck = validateTransactionProgramAllowlist(decoded.programIds);
-  if (!allowlistCheck.valid) {
-    return {
-      allowed: false,
-      code: 'UNAUTHORIZED_PROGRAM_ID',
-      reason: allowlistCheck.error ?? 'Transaction invokes an unauthorized Solana program.',
-      programIds: decoded.programIds,
+      code: ixAudit.code,
+      reason: ixAudit.blockedReason ?? 'Transaction failed automated instruction security audit.',
+      programIds: ixAudit.programIds,
     };
   }
 
@@ -302,8 +293,8 @@ export function validateDelegatedSigningRequest(params: {
     allowed: true,
     code: 'APPROVED',
     reason:
-      'Delegated signing request passed policy, session, allocation, risk, and Solana program allowlist verification.',
-    programIds: decoded.programIds,
+      'Delegated signing request passed policy, session, allocation, risk, drain-guard, and Solana program allowlist verification.',
+    programIds: ixAudit.programIds,
   };
 }
 

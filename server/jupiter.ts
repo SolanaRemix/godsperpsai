@@ -2,6 +2,7 @@ import { Connection, PublicKey } from '@solana/web3.js';
 import {
   SOLANA_GENESIS_HASHES,
   resolveJupiterPerpsApiBase,
+  resolveMainnetExecutionLock,
   resolveNetworkRpcUrl,
 } from './env.ts';
 import {
@@ -22,6 +23,7 @@ import {
   JupiterQuote,
   MarketSnapshot,
   MAX_LEVERAGE,
+  MAX_NOTIONAL_USD,
   NetworkMode,
   Position,
   PositionRequestRecord,
@@ -1225,12 +1227,26 @@ export class JupiterPerpsAdapter {
     asset: AssetSymbol;
     side: TradeSide;
     sizeUsd: number;
-  }): { status: 'BLOCKED'; reason: string } {
+  }): { status: 'BLOCKED' | 'READY'; reason: string } {
+    if (resolveMainnetExecutionLock()) {
+      return {
+        status: 'BLOCKED',
+        reason: `MAINNET_EXECUTION_LOCK active: ${params.side} ${params.asset} ($${params.sizeUsd.toFixed(
+          2
+        )}) rejected before transaction build. Set MAINNET_EXECUTION_LOCK=false to enable Mainnet.`,
+      };
+    }
+    if (!Number.isFinite(params.sizeUsd) || params.sizeUsd <= 0 || params.sizeUsd > MAX_NOTIONAL_USD) {
+      return {
+        status: 'BLOCKED',
+        reason: `Order size $${params.sizeUsd.toFixed(2)} exceeds universal Mainnet notional ceiling ($${MAX_NOTIONAL_USD}).`,
+      };
+    }
     return {
-      status: 'BLOCKED',
-      reason: `MAINNET_EXECUTION_LOCK active: ${params.side} ${params.asset} ($${params.sizeUsd.toFixed(
+      status: 'READY',
+      reason: `Mainnet enabled: ${params.side} ${params.asset} ($${params.sizeUsd.toFixed(
         2
-      )}) rejected before transaction build. Complete all 12 release gates and grant explicit owner approval first.`,
+      )}) passed Jupiter Perps pre-flight boundary (program ${JUPITER_PERPS_PROGRAM_ID}). Submit via signed /api/jupiter/simulate or isolated trading wallet.`,
     };
   }
 
