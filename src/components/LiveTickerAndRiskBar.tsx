@@ -391,6 +391,8 @@ export function RiskProtectionGauges({
   }, []);
 
   const { capital, config, worker, riskTelemetry, activeNetwork, decisions } = state;
+  const canManageBot = Boolean(state.auth.capabilities?.canManageBot);
+  const canOperateTrading = Boolean(state.auth.capabilities?.canOperateTrading);
 
   // 1. AI Signal Strength (average confidence of latest decisions across SOL/BTC/ETH)
   const latestPerAsset = (['SOL', 'BTC', 'ETH'] as AssetSymbol[])
@@ -516,26 +518,28 @@ export function RiskProtectionGauges({
             Live Native AI strength and deterministic capital shields · Synced {fmtTime(worker.lastHeartbeatAt)}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={handleRpcProbe}
-            className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 rounded-xl bg-white/[0.04] hover:bg-[#9945FF]/15 border border-white/10 hover:border-[#9945FF]/40 text-xs font-medium text-[#e9e6ff] cursor-pointer whitespace-nowrap transition-colors"
-          >
-            <Radio className="w-3.5 h-3.5 text-[#14F195]" />
-            {busyAction === 'rpc' ? 'Checking RPC…' : 'Verify Solana RPC'}
-          </button>
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={handleReconcile}
-            className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 rounded-xl bg-white/[0.04] hover:bg-[#F43F9E]/15 border border-white/10 hover:border-[#F43F9E]/40 text-xs font-medium text-[#e9e6ff] cursor-pointer whitespace-nowrap transition-colors"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 text-[#C084FC] ${busyAction === 'reconcile' ? 'animate-spin' : ''}`} />
-            {busyAction === 'reconcile' ? 'Syncing…' : 'Sync Positions'}
-          </button>
-        </div>
+        {canOperateTrading && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={handleRpcProbe}
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 rounded-xl bg-white/[0.04] hover:bg-[#9945FF]/15 border border-white/10 hover:border-[#9945FF]/40 text-xs font-medium text-[#e9e6ff] cursor-pointer whitespace-nowrap transition-colors"
+            >
+              <Radio className="w-3.5 h-3.5 text-[#14F195]" />
+              {busyAction === 'rpc' ? 'Checking RPC…' : 'Verify Solana RPC'}
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={handleReconcile}
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 rounded-xl bg-white/[0.04] hover:bg-[#F43F9E]/15 border border-white/10 hover:border-[#F43F9E]/40 text-xs font-medium text-[#e9e6ff] cursor-pointer whitespace-nowrap transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-[#C084FC] ${busyAction === 'reconcile' ? 'animate-spin' : ''}`} />
+              {busyAction === 'reconcile' ? 'Syncing…' : 'Sync Positions'}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* 5 Precision Radial Arc Gauges (Single-elevation layout, no nested boxes) */}
@@ -593,7 +597,7 @@ export function RiskProtectionGauges({
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {(cooldownMs > 0 || consecLosses >= maxConsecLosses) && (
+            {canManageBot && (cooldownMs > 0 || consecLosses >= maxConsecLosses) && (
               <button
                 type="button"
                 disabled={busyAction !== null}

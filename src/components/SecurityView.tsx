@@ -94,6 +94,9 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
   const [docContent, setDocContent] = useState<string>('');
 
   const { releaseGates, signer, protocol, worker, config, network, env } = state;
+  const canManageBot = Boolean(state.auth.capabilities?.canManageBot);
+  const canManageInfra = Boolean(state.auth.capabilities?.canManageInfra);
+  const canOperateTrading = Boolean(state.auth.capabilities?.canOperateTrading);
   const blockedCount = releaseGates.filter((g) => g.status === 'BLOCKED').length;
 
   useEffect(() => {
@@ -269,18 +272,20 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
                 : 'Solana Mainnet-Beta is unlocked and verified with genesis-hash checks, universal 5x leverage cap, $10,000 notional ceiling, daily drawdown protection, and emergency kill switch.'}
             </p>
           </div>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={handleTestMainnetLock}
-            className={`min-h-[44px] px-4 rounded-xl border text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-              state.mainnetLock
-                ? 'bg-red-500/20 hover:bg-red-500/30 border-red-400/40 text-red-100'
-                : 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-100'
-            }`}
-          >
-            {state.mainnetLock ? 'Test Mainnet Lock' : 'Run Mainnet Pre-Flight Check'}
-          </button>
+          {canManageBot && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleTestMainnetLock}
+              className={`min-h-[44px] px-4 rounded-xl border text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                state.mainnetLock
+                  ? 'bg-red-500/20 hover:bg-red-500/30 border-red-400/40 text-red-100'
+                  : 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-100'
+              }`}
+            >
+              {state.mainnetLock ? 'Test Mainnet Lock' : 'Run Mainnet Pre-Flight Check'}
+            </button>
+          )}
         </div>
 
         {mainnetTestMsg && (
@@ -366,18 +371,20 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
               <KeyRound className="w-4 h-4 text-amber-400" />
               <h3 className="text-base font-semibold text-white">Isolated Automation Signer</h3>
             </div>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleToggleRevoke}
-              className={`min-h-[36px] px-3 rounded-lg text-xs font-medium border cursor-pointer transition-colors ${
-                config.signerRevoked
-                  ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-200'
-                  : 'bg-red-500/15 border-red-400/30 text-red-200'
-              }`}
-            >
-              {config.signerRevoked ? 'Lift Revocation' : 'Emergency Revoke'}
-            </button>
+            {canManageBot && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleToggleRevoke}
+                className={`min-h-[36px] px-3 rounded-lg text-xs font-medium border cursor-pointer transition-colors ${
+                  config.signerRevoked
+                    ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-200'
+                    : 'bg-red-500/15 border-red-400/30 text-red-200'
+                }`}
+              >
+                {config.signerRevoked ? 'Lift Revocation' : 'Emergency Revoke'}
+              </button>
+            )}
           </div>
           <dl className="space-y-2.5 text-xs">
             <Row k="KMS / HSM Provider" v={signer.kmsProvider} mono />
@@ -408,32 +415,34 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
               <Radio className="w-4 h-4 text-emerald-400" />
               <h3 className="text-base font-semibold text-white">Jupiter Protocol &amp; Worker</h3>
             </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => handleCheckRpc('DEVNET')}
-                className="min-h-[34px] px-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-medium text-sky-200 cursor-pointer whitespace-nowrap"
-              >
-                Check Devnet
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => handleCheckRpc('MAINNET')}
-                className="min-h-[34px] px-2.5 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-medium text-white cursor-pointer whitespace-nowrap"
-              >
-                Check Mainnet
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleReconcileWorker}
-                className="min-h-[34px] px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/30 text-[11px] font-medium text-amber-200 cursor-pointer whitespace-nowrap"
-              >
-                Reconcile
-              </button>
-            </div>
+            {canOperateTrading && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleCheckRpc('DEVNET')}
+                  className="min-h-[34px] px-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-medium text-sky-200 cursor-pointer whitespace-nowrap"
+                >
+                  Check Devnet
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleCheckRpc('MAINNET')}
+                  className="min-h-[34px] px-2.5 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-medium text-white cursor-pointer whitespace-nowrap"
+                >
+                  Check Mainnet
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleReconcileWorker}
+                  className="min-h-[34px] px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/30 text-[11px] font-medium text-amber-200 cursor-pointer whitespace-nowrap"
+                >
+                  Reconcile
+                </button>
+              </div>
+            )}
           </div>
           <dl className="space-y-2.5 text-xs">
             <Row k="Program ID" v={`${protocol.programId.slice(0, 12)}…${protocol.programId.slice(-8)}`} mono />
@@ -562,15 +571,17 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
                 server-side in Secret Manager / Cloud KMS.
               </p>
             </div>
-            <button
-              type="button"
-              disabled={gcpBusy}
-              onClick={handleSetupGoogleCloud}
-              className="min-h-[44px] w-full sm:w-auto px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors shrink-0"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${gcpBusy ? 'animate-spin' : ''}`} />
-              {gcpBusy ? 'Detecting Google Cloud…' : 'Setup Google Cloud'}
-            </button>
+            {canManageInfra && (
+              <button
+                type="button"
+                disabled={gcpBusy}
+                onClick={handleSetupGoogleCloud}
+                className="min-h-[44px] w-full sm:w-auto px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${gcpBusy ? 'animate-spin' : ''}`} />
+                {gcpBusy ? 'Detecting Google Cloud…' : 'Setup Google Cloud'}
+              </button>
+            )}
           </div>
 
           {gcpNotice && (

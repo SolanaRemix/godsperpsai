@@ -275,6 +275,7 @@ export default function App() {
                 activeNetwork={state.activeNetwork}
                 networkStatus={state.network}
                 busy={netBusy}
+                canSwitchNetwork={Boolean(state.auth.capabilities?.canSwitchNetwork)}
                 onSelectNetwork={handleSwitchNetwork}
               />
             )}
@@ -297,25 +298,29 @@ export default function App() {
                 <KeyRound className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden sm:inline">
                   {state.auth.authenticated
-                    ? state.auth.user?.role
+                    ? state.auth.isSetAdmin
+                      ? 'Set-Admin'
+                      : state.auth.user?.role
                     : state.auth.setupRequired
-                    ? 'Setup Owner'
+                    ? 'Setup Admin'
                     : 'Sign In'}
                 </span>
               </button>
             )}
 
-            <button
-              type="button"
-              disabled={killBusy || !state || state.config.killSwitchActive}
-              onClick={handleKillSwitch}
-              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 sm:px-4 rounded-xl bg-[#F43F9E]/15 hover:bg-[#F43F9E]/28 disabled:opacity-45 border border-[#F43F9E]/40 text-xs font-semibold text-pink-100 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-            >
-              <Power className="w-3.5 h-3.5 text-[#F43F9E]" />
-              <span className="hidden sm:inline">
-                {state?.config.killSwitchActive ? 'Halted' : 'Kill Switch'}
-              </span>
-            </button>
+            {state?.auth.capabilities?.canTriggerKillSwitch && (
+              <button
+                type="button"
+                disabled={killBusy || !state || state.config.killSwitchActive}
+                onClick={handleKillSwitch}
+                className="min-h-[38px] inline-flex items-center gap-1.5 px-3 sm:px-4 rounded-xl bg-[#F43F9E]/15 hover:bg-[#F43F9E]/28 disabled:opacity-45 border border-[#F43F9E]/40 text-xs font-semibold text-pink-100 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                <Power className="w-3.5 h-3.5 text-[#F43F9E]" />
+                <span className="hidden sm:inline">
+                  {state?.config.killSwitchActive ? 'Halted' : 'Kill Switch'}
+                </span>
+              </button>
+            )}
           </div>
         </header>
 

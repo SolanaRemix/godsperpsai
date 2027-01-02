@@ -48,6 +48,7 @@ export function MarketsView({
 
   const snap = state.markets.find((m) => m.asset === selectedAsset);
   const latestDecision = state.decisions.find((d) => d.asset === selectedAsset);
+  const canOperateTrading = Boolean(state.auth.capabilities?.canOperateTrading);
 
   const chartData = useMemo(() => {
     if (!snap || snap.candles.length === 0) return [];
@@ -139,15 +140,17 @@ export function MarketsView({
           ))}
         </div>
 
-        <button
-          type="button"
-          disabled={busy}
-          onClick={handleAnalyze}
-          className="min-h-[42px] inline-flex items-center justify-center gap-2 px-4 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-xs font-semibold text-amber-200 cursor-pointer transition-colors whitespace-nowrap"
-        >
-          {busy ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Cpu className="w-4 h-4" />}
-          Analyze {selectedAsset} Now
-        </button>
+        {canOperateTrading && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleAnalyze}
+            className="min-h-[42px] inline-flex items-center justify-center gap-2 px-4 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-xs font-semibold text-amber-200 cursor-pointer transition-colors whitespace-nowrap"
+          >
+            {busy ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Cpu className="w-4 h-4" />}
+            Analyze {selectedAsset} Now
+          </button>
+        )}
       </div>
 
       {/* Main 2-column chart + order ticket */}
@@ -404,19 +407,25 @@ export function MarketsView({
             )}
           </div>
 
-          <button
-            type="submit"
-            disabled={busy || !snap || snap.price <= 0 || Boolean(state.riskTelemetry?.anyRiskBrakeActive)}
-            className={`w-full min-h-[46px] rounded-xl font-semibold text-sm cursor-pointer disabled:opacity-40 transition-colors ${
-              side === 'LONG'
-                ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
-                : 'bg-red-500 hover:bg-red-400 text-white'
-            }`}
-          >
-            {state.riskTelemetry?.anyRiskBrakeActive
-              ? 'Entry Blocked by Risk Engine'
-              : `Submit Paper ${side} ${selectedAsset}`}
-          </button>
+          {canOperateTrading ? (
+            <button
+              type="submit"
+              disabled={busy || !snap || snap.price <= 0 || Boolean(state.riskTelemetry?.anyRiskBrakeActive)}
+              className={`w-full min-h-[46px] rounded-xl font-semibold text-sm cursor-pointer disabled:opacity-40 transition-colors ${
+                side === 'LONG'
+                  ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                  : 'bg-red-500 hover:bg-red-400 text-white'
+              }`}
+            >
+              {state.riskTelemetry?.anyRiskBrakeActive
+                ? 'Entry Blocked by Risk Engine'
+                : `Submit Paper ${side} ${selectedAsset}`}
+            </button>
+          ) : (
+            <div className="rounded-xl bg-white/[0.04] border border-white/10 p-3 text-center text-xs text-slate-400">
+              Sign in with OPERATOR or Set-Admin authority to place orders.
+            </div>
+          )}
         </form>
       </div>
 

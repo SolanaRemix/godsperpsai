@@ -18,6 +18,8 @@ export function PositionsView({ state, onState, onNotify }: PositionsViewProps) 
   const [resetCapital, setResetCapital] = useState('10000');
 
   const { capital, positions, compoundingHistory } = state;
+  const canManageBot = Boolean(state.auth.capabilities?.canManageBot);
+  const canOperateTrading = Boolean(state.auth.capabilities?.canOperateTrading);
   const openPositions = positions.filter((p) => p.status !== 'CLOSED');
   const closedPositions = positions.filter((p) => p.status === 'CLOSED');
   const totalEquity =
@@ -107,17 +109,19 @@ export function PositionsView({ state, onState, onNotify }: PositionsViewProps) 
               Compounding uses strictly verified realized profits — never unrealized equity.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setResetConfirmOpen((v) => !v)}
-            className="min-h-[40px] inline-flex items-center justify-center gap-2 px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Reset Paper Account
-          </button>
+          {canManageBot && (
+            <button
+              type="button"
+              onClick={() => setResetConfirmOpen((v) => !v)}
+              className="min-h-[40px] inline-flex items-center justify-center gap-2 px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset Paper Account
+            </button>
+          )}
         </div>
 
-        {resetConfirmOpen && (
+        {canManageBot && resetConfirmOpen && (
           <div className="mt-4 p-4 rounded-xl bg-amber-500/10 border border-amber-400/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-center gap-3 text-xs text-amber-100">
               <span>Reset paper collateral (USD):</span>
@@ -192,15 +196,17 @@ export function PositionsView({ state, onState, onNotify }: PositionsViewProps) 
               {state.worker.reconciliationSummary ? ` (${state.worker.reconciliationSummary})` : ''}
             </p>
           </div>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={handleReconcileWorker}
-            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap self-start sm:self-auto"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 text-amber-400 ${busy ? 'animate-spin' : ''}`} />
-            Reconcile On-Chain
-          </button>
+          {canOperateTrading && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleReconcileWorker}
+              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap self-start sm:self-auto"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-amber-400 ${busy ? 'animate-spin' : ''}`} />
+              Reconcile On-Chain
+            </button>
+          )}
         </div>
 
         {openPositions.length === 0 ? (
@@ -220,7 +226,7 @@ export function PositionsView({ state, onState, onNotify }: PositionsViewProps) 
                   <th className="py-2.5 px-3 font-medium text-right">Liq Price</th>
                   <th className="py-2.5 px-3 font-medium text-right">SL / TP</th>
                   <th className="py-2.5 px-3 font-medium text-right">Unrealized</th>
-                  <th className="py-2.5 pl-3 font-medium text-right">Actions</th>
+                  {canOperateTrading && <th className="py-2.5 pl-3 font-medium text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/10 font-mono-tabular">
@@ -291,56 +297,58 @@ export function PositionsView({ state, onState, onNotify }: PositionsViewProps) 
                         {pos.unrealizedPnlUsd >= 0 ? '+' : ''}
                         {fmtUsd(pos.unrealizedPnlUsd)}
                       </td>
-                      <td className="py-3 pl-3 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          {isEditing ? (
-                            <>
+                      {canOperateTrading && (
+                        <td className="py-3 pl-3 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            {isEditing ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => saveTpSl(pos)}
+                                  className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-300 cursor-pointer"
+                                  aria-label="Save TP and SL"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingId(null)}
+                                  className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-lg bg-white/10 text-slate-300 cursor-pointer"
+                                  aria-label="Cancel TP/SL edit"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            ) : (
                               <button
                                 type="button"
-                                disabled={busy}
-                                onClick={() => saveTpSl(pos)}
-                                className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-300 cursor-pointer"
-                                aria-label="Save TP and SL"
+                                onClick={() => startEdit(pos)}
+                                className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 cursor-pointer"
+                                aria-label="Edit TP and SL"
                               >
-                                <Check className="w-3.5 h-3.5" />
+                                <Pencil className="w-3.5 h-3.5" />
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => setEditingId(null)}
-                                className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-lg bg-white/10 text-slate-300 cursor-pointer"
-                                aria-label="Cancel TP/SL edit"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            </>
-                          ) : (
+                            )}
                             <button
                               type="button"
-                              onClick={() => startEdit(pos)}
-                              className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 cursor-pointer"
-                              aria-label="Edit TP and SL"
+                              disabled={busy}
+                              onClick={() => handlePartialClose(pos.id, 0.5)}
+                              className="min-h-[32px] px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/25 text-xs font-sans font-medium text-amber-200 cursor-pointer whitespace-nowrap"
                             >
-                              <Pencil className="w-3.5 h-3.5" />
+                              50%
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handlePartialClose(pos.id, 0.5)}
-                            className="min-h-[32px] px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/25 text-xs font-sans font-medium text-amber-200 cursor-pointer whitespace-nowrap"
-                          >
-                            50%
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleClose(pos.id)}
-                            className="min-h-[32px] px-2.5 rounded-lg bg-white/10 hover:bg-red-500/25 text-xs font-sans font-medium text-white cursor-pointer"
-                          >
-                            Close
-                          </button>
-                        </div>
-                      </td>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleClose(pos.id)}
+                              className="min-h-[32px] px-2.5 rounded-lg bg-white/10 hover:bg-red-500/25 text-xs font-sans font-medium text-white cursor-pointer"
+                            >
+                              Close
+                            </button>
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   );
                 })}

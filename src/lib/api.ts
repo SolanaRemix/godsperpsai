@@ -186,6 +186,48 @@ export const api = {
       body: JSON.stringify({ username, password, role }),
     }),
 
+  updateUserRole: (userId: string, role: 'ADMIN' | 'OPERATOR' | 'USER' | 'READ_ONLY') =>
+    requestJson<{ ok: boolean; user: AuthUserPublic }>(
+      `/api/auth/users/${encodeURIComponent(userId)}/role`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ role }),
+      }
+    ),
+
+  suspendUser: (userId: string, reason?: string) =>
+    requestJson<{ ok: boolean; user: AuthUserPublic }>(
+      `/api/auth/users/${encodeURIComponent(userId)}/suspend`,
+      {
+        method: 'POST',
+        body: JSON.stringify(reason ? { reason } : {}),
+      }
+    ),
+
+  unsuspendUser: (userId: string) =>
+    requestJson<{ ok: boolean; user: AuthUserPublic }>(
+      `/api/auth/users/${encodeURIComponent(userId)}/unsuspend`,
+      {
+        method: 'POST',
+      }
+    ),
+
+  revokeUserSessions: (userId: string) =>
+    requestJson<{ ok: boolean; user: AuthUserPublic }>(
+      `/api/auth/users/${encodeURIComponent(userId)}/revoke-sessions`,
+      {
+        method: 'POST',
+      }
+    ),
+
+  deleteUser: (userId: string) =>
+    requestJson<{ ok: boolean; deletedUserId: string }>(
+      `/api/auth/users/${encodeURIComponent(userId)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+
   startAutomationSession: (body: {
     durationHours: AutomationDurationHours;
     directionMode: DirectionMode;

@@ -31,6 +31,7 @@ export function ActivityView({ state, onNotify }: ActivityViewProps) {
     brokenAtSeq: number | null;
     reason: string | null;
   } | null>(null);
+  const canExportAudit = Boolean(state.auth.capabilities?.canExportAudit);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -71,7 +72,7 @@ export function ActivityView({ state, onNotify }: ActivityViewProps) {
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        onNotify(data.error || `Export denied (HTTP ${res.status}). Sign in as ADMIN or OWNER.`, 'warn');
+        onNotify(data.error || `Export denied (HTTP ${res.status}). Sign in as Set-Admin.`, 'warn');
         return;
       }
       const blob = await res.blob();
@@ -108,14 +109,16 @@ export function ActivityView({ state, onNotify }: ActivityViewProps) {
               <ShieldCheck className="w-4 h-4" />
               {verifying ? 'Verifying…' : 'Verify Hash Chain'}
             </button>
-            <button
-              type="button"
-              onClick={handleExportAudit}
-              className="min-h-[40px] inline-flex items-center gap-2 px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 whitespace-nowrap cursor-pointer"
-            >
-              <Download className="w-4 h-4" />
-              Export JSON
-            </button>
+            {canExportAudit && (
+              <button
+                type="button"
+                onClick={handleExportAudit}
+                className="min-h-[40px] inline-flex items-center gap-2 px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                Export JSON
+              </button>
+            )}
           </div>
         </div>
 

@@ -402,7 +402,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json(getGcpInfrastructureStatus(db.isConfigured()));
   });
 
-  app.post('/api/gcp/autoconfig', rateLimit, async (req: AuthedRequest, res) => {
+  app.post('/api/gcp/autoconfig', rateLimit, auth.requireSetAdmin(), async (req: AuthedRequest, res) => {
     await detectGcpRuntimeMetadata(true);
     const dbHealth = await db.checkHealth();
     const gcp = getGcpInfrastructureStatus(db.isConfigured());
@@ -419,7 +419,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json(health);
   });
 
-  app.post('/api/db/reconcile', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+  app.post('/api/db/reconcile', rateLimit, auth.requireSetAdmin(), async (req: AuthedRequest, res) => {
     const net = networkCtrl.getActiveNetwork();
     const s = store.getState();
     const expectedBalance = Number(
@@ -438,7 +438,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: result.ok, reconciliation: result });
   });
 
-  app.post('/api/db/backup-snapshot', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+  app.post('/api/db/backup-snapshot', rateLimit, auth.requireSetAdmin(), async (req: AuthedRequest, res) => {
     const artifact = buildVerifiedBackupSnapshot(store.getState());
     const bucket = (process.env.GCS_BACKUP_BUCKET ?? '').trim();
     const storageUri = bucket ? `gs://${bucket}/snapshots/${artifact.id}.json` : null;
@@ -504,7 +504,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.status(synced.status).json({ ok: true, user: synced.user });
   });
 
-  app.post('/api/auth/users/:userId/suspend', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+  app.post('/api/auth/users/:userId/suspend', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const parsed = z.object({ reason: z.string().min(3).max(200).optional() }).safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid suspension payload.' });
@@ -513,7 +513,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     const result = auth.suspendUser(
       req.authUser!,
       String(req.params.userId ?? '').trim(),
-      parsed.data.reason ?? 'Suspended by administrator'
+      parsed.data.reason ?? 'Suspended by Set-Admin'
     );
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
@@ -522,7 +522,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, user: result.user });
   });
 
-  app.post('/api/auth/users/:userId/unsuspend', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+  app.post('/api/auth/users/:userId/unsuspend', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const result = auth.unsuspendUser(req.authUser!, String(req.params.userId ?? '').trim());
     if (!result.ok) {
       res.status(result.status).json({ error: result.error });
@@ -622,7 +622,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     method: 'RBAC' | 'SECRET' | 'OIDC' | 'NONE';
     actor: string | null;
   }> {
-    if (req.authUser && ['OWNER', 'ADMIN'].includes(req.authUser.role)) {
+    if (req.authUser && auth.isSetAdminUser(req.authUser)) {
       return { authorized: true, method: 'RBAC', actor: req.authUser.username };
     }
     const expectedSecret = (process.env.WORKER_DISPATCH_SECRET ?? '').trim();
@@ -769,7 +769,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json(smartMoney.getStatus());
   });
 
-  app.post('/api/smart-money/refresh', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+  app.post('/api/smart-money/refresh', rateLimit, auth.requireSetAdmin(), async (req: AuthedRequest, res) => {
     const status = await smartMoney.refresh();
     store.appendAudit({
       category: 'SYSTEM',
@@ -985,11 +985,11 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, user: result.user });
   });
 
-  app.get('/api/auth/users', auth.requireRole('OWNER'), (_req, res) => {
+  app.get('/api/auth/users', auth.requireSetAdmin(), (_req, res) => {
     res.json({ users: auth.listUsersPublic() });
   });
 
-  app.post('/api/auth/users', rateLimit, auth.requireRole('OWNER'), (req: AuthedRequest, res) => {
+  app.post('/api/auth/users', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const parsed = z
       .object({
         username: z.string().min(3).max(80),
@@ -1009,8 +1009,48 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.status(201).json({ ok: true, user: result.user });
   });
 
-  // ===== V1.4 User-Selected Automation Duration Sessions (1h / 4h / 8h / 24h) =====
-  app.post('/api/automation/session/start', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+  app.patch('/api/auth/users/:userId/role', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
+    const parsed = z
+      .object({
+        role: z.enum(['ADMIN', 'OPERATOR', 'USER', 'READ_ONLY']),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide role: ADMIN, OPERATOR, USER, or READ_ONLY.' });
+      return;
+    }
+    const result = auth.updateUserRole(
+      req.authUser!,
+      String(req.params.userId ?? '').trim(),
+      parsed.data.role
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, user: result.user });
+  });
+
+  app.post('/api/auth/users/:userId/revoke-sessions', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
+    const result = auth.revokeUserSessions(req.authUser!, String(req.params.userId ?? '').trim());
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, user: result.user });
+  });
+
+  app.delete('/api/auth/users/:userId', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
+    const result = auth.deleteUser(req.authUser!, String(req.params.userId ?? '').trim());
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, deletedUserId: result.deletedUserId });
+  });
+
+  // ===== Automation Duration Sessions (Protected: Single Set-Admin) =====
+  app.post('/api/automation/session/start', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const parsed = z
       .object({
         durationHours: z.union([z.literal(1), z.literal(4), z.literal(8), z.literal(24)]),
@@ -1050,12 +1090,12 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     });
   });
 
-  app.post('/api/automation/session/stop', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+  app.post('/api/automation/session/stop', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const result = worker.stopAutomationSession({ username: req.authUser!.username });
     res.json({ ok: true, session: result.session, state: buildDashboardPayload(req) });
   });
 
-  app.patch('/api/automation/session/policy', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
+  app.patch('/api/automation/session/policy', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const parsed = z
       .object({
         expirationPolicy: z.enum(['CLOSE_AT_EXPIRATION', 'STOP_NEW_ENTRIES_MANAGE_OPEN']),
@@ -1076,8 +1116,8 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, session: result.session, state: buildDashboardPayload(req) });
   });
 
-  // ===== Network Control (Protected: ADMIN) =====
-  app.post('/api/network/switch', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+  // ===== Network Control (Protected: Single Set-Admin) =====
+  app.post('/api/network/switch', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const parsed = z.object({ network: z.enum(['PAPER', 'DEVNET', 'MAINNET']) }).safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid network mode. Expected PAPER, DEVNET, or MAINNET.' });
@@ -1104,8 +1144,8 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     });
   });
 
-  // ===== Config & Risk Controls (Protected: ADMIN) =====
-  app.patch('/api/config', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+  // ===== Config & Risk Controls (Protected: Single Set-Admin) =====
+  app.patch('/api/config', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const parsed = configPatchSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid configuration payload', details: parsed.error.flatten() });
@@ -1174,7 +1214,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json(buildDashboardPayload(req));
   });
 
-  // Kill switch: OPERATOR may activate emergency halt; ADMIN required to reset/clear
+  // Kill switch: OPERATOR may activate emergency halt; Single Set-Admin required to reset/clear
   app.post('/api/kill-switch', rateLimit, auth.requireRole('OPERATOR'), (req: AuthedRequest, res) => {
     const schema = z.object({
       active: z.boolean(),
@@ -1192,8 +1232,11 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       res.json({ ok: true, ...result, state: buildDashboardPayload(req) });
       return;
     }
-    if (req.authUser?.role !== 'ADMIN' && req.authUser?.role !== 'OWNER') {
-      res.status(403).json({ error: 'Only ADMIN or OWNER may reset the global kill switch.' });
+    if (!auth.isSetAdminUser(req.authUser)) {
+      res.status(403).json({
+        code: 'SET_ADMIN_REQUIRED',
+        error: 'Only the server-verified Set-Admin may reset or clear the global kill switch.',
+      });
       return;
     }
     store.mutate((s) => {
@@ -1204,20 +1247,16 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     store.appendAudit({
       category: 'RISK_INTERVENTION',
       severity: 'WARN',
-      message: `Global kill switch cleared by ${req.authUser?.username}. Autopilot left PAUSED.`,
+      message: `Global kill switch cleared by Set-Admin ${req.authUser?.username}. Autopilot left PAUSED.`,
     });
     res.json({ ok: true, state: buildDashboardPayload(req) });
   });
 
-  // Emergency signer revocation: ADMIN can revoke, OWNER required to lift revocation
-  app.post('/api/signer/revoke', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+  // Emergency signer revocation & lift: bound strictly to Single Set-Admin
+  app.post('/api/signer/revoke', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const parsed = z.object({ revoked: z.boolean() }).safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid request' });
-      return;
-    }
-    if (!parsed.data.revoked && req.authUser?.role !== 'OWNER') {
-      res.status(403).json({ error: 'Only OWNER may lift emergency signer revocation.' });
       return;
     }
     store.mutate((s) => {
@@ -1228,8 +1267,8 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       category: 'SECURITY',
       severity: parsed.data.revoked ? 'CRITICAL' : 'WARN',
       message: parsed.data.revoked
-        ? `Isolated signer authority REVOKED by ${req.authUser?.username}. Autopilot halted.`
-        : `Isolated signer revocation lifted by OWNER ${req.authUser?.username} (mainnet lock remains active).`,
+        ? `Isolated signer authority REVOKED by Set-Admin ${req.authUser?.username}. Autopilot halted.`
+        : `Isolated signer revocation lifted by Set-Admin ${req.authUser?.username}.`,
     });
     if (parsed.data.revoked) {
       void alerts.dispatch({
@@ -1306,7 +1345,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     });
   });
 
-  app.post('/api/risk/reset-cooldown', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+  app.post('/api/risk/reset-cooldown', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     store.mutate((s) => {
       s.capital.consecutiveLosses = 0;
       s.capital.cooldownUntil = null;
@@ -1314,13 +1353,13 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     store.appendAudit({
       category: 'RISK_INTERVENTION',
       severity: 'WARN',
-      message: `Consecutive loss brake and cooldown reset by ${req.authUser?.username} after manual review.`,
+      message: `Consecutive loss brake and cooldown reset by Set-Admin ${req.authUser?.username} after manual review.`,
     });
     res.json(buildDashboardPayload(req));
   });
 
   // ===== Market Refresh & AI Analysis =====
-  app.post('/api/market/refresh', rateLimit, async (req: AuthedRequest, res) => {
+  app.post('/api/market/refresh', rateLimit, auth.requireRole('OPERATOR'), async (req: AuthedRequest, res) => {
     await worker.runTick({ analyzeAi: false });
     res.json(buildDashboardPayload(req));
   });
@@ -1438,8 +1477,8 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, position: result.position, state: buildDashboardPayload(req) });
   });
 
-  // Mainnet order pre-flight boundary check — enforces MAINNET_EXECUTION_LOCK when locked, or validates ceilings when enabled
-  app.post('/api/mainnet/attempt-order', rateLimit, (req: AuthedRequest, res) => {
+  // Mainnet order pre-flight boundary check — protected by Single Set-Admin
+  app.post('/api/mainnet/attempt-order', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const parsed = mainnetAttemptSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid mainnet order check payload' });
@@ -1477,7 +1516,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, report, state: buildDashboardPayload(req) });
   });
 
-  app.post('/api/jupiter/rpc-check', rateLimit, async (req: AuthedRequest, res) => {
+  app.post('/api/jupiter/rpc-check', rateLimit, auth.requireRole('OPERATOR'), async (req: AuthedRequest, res) => {
     const parsedNet = z.enum(['DEVNET', 'MAINNET']).safeParse(req.body?.network ?? 'MAINNET');
     if (!parsedNet.success) {
       res.status(400).json({ error: 'Specify network: "DEVNET" or "MAINNET". PAPER mode does not require RPC execution.' });
@@ -1557,13 +1596,13 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json(store.verifyChain());
   });
 
-  app.get('/api/audit/export', auth.requireRole('ADMIN'), (_req, res) => {
+  app.get('/api/audit/export', auth.requireSetAdmin(), (_req, res) => {
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Content-Disposition', 'attachment; filename="gods-perps-audit-log.json"');
     res.send(JSON.stringify(store.getState().auditLog, null, 2));
   });
 
-  app.post('/api/paper/reset', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+  app.post('/api/paper/reset', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const parsed = z
       .object({ initialCapitalUsd: z.number().min(100).max(1_000_000).optional() })
       .safeParse(req.body ?? {});
@@ -1680,12 +1719,12 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     }
   });
 
-  // ===== Notification Worker & Webhooks (Preferences/Credentials protected: ADMIN) =====
+  // ===== Notification Worker & Webhooks (Preferences/Credentials protected: Single Set-Admin) =====
   app.get('/api/alerts/status', (_req, res) => {
     res.json(alerts.getPublicStatus());
   });
 
-  app.put('/api/alerts/preferences', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+  app.put('/api/alerts/preferences', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const schema = z.object({
       discordEnabled: z.boolean().optional(),
       telegramEnabled: z.boolean().optional(),
@@ -1712,7 +1751,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
   });
 
-  app.post('/api/alerts/discord', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+  app.post('/api/alerts/discord', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const parsed = z.object({ webhookUrl: z.string().max(400).nullable() }).safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid Discord webhook request' });
@@ -1726,7 +1765,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
   });
 
-  app.post('/api/alerts/telegram', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+  app.post('/api/alerts/telegram', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const parsed = z
       .object({ botToken: z.string().max(200).nullable(), chatId: z.string().max(100).nullable() })
       .safeParse(req.body);
@@ -1742,7 +1781,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
   });
 
-  app.post('/api/alerts/webhook', rateLimit, auth.requireRole('ADMIN'), (req: AuthedRequest, res) => {
+  app.post('/api/alerts/webhook', rateLimit, auth.requireSetAdmin(), (req: AuthedRequest, res) => {
     const parsed = z
       .object({
         webhookUrl: z.string().max(500).nullable(),
@@ -1761,7 +1800,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
   });
 
-  app.post('/api/alerts/daily-summary', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+  app.post('/api/alerts/daily-summary', rateLimit, auth.requireSetAdmin(), async (req: AuthedRequest, res) => {
     const parsed = z
       .object({ channel: z.enum(['DISCORD', 'TELEGRAM', 'WEBHOOK']).optional() })
       .safeParse(req.body ?? {});
@@ -1777,12 +1816,12 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, summary, records, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
   });
 
-  app.post('/api/alerts/queue/flush', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+  app.post('/api/alerts/queue/flush', rateLimit, auth.requireSetAdmin(), async (req: AuthedRequest, res) => {
     const flush = await alerts.flushQueue({ ignoreBackoff: true });
     res.json({ ok: true, flush, alerts: alerts.getPublicStatus(), state: buildDashboardPayload(req) });
   });
 
-  app.post('/api/alerts/test', rateLimit, auth.requireRole('ADMIN'), async (req: AuthedRequest, res) => {
+  app.post('/api/alerts/test', rateLimit, auth.requireSetAdmin(), async (req: AuthedRequest, res) => {
     const parsed = z.object({ channel: z.enum(['DISCORD', 'TELEGRAM', 'WEBHOOK']).optional() }).safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid test channel' });
@@ -2245,9 +2284,9 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       targetNet,
       parsed.data.reason ?? 'User triggered Smart Wallet Emergency STOP ALL.'
     );
-    // In PAPER mode, also trigger worker emergency close when actor has OPERATOR+ role
-    if (targetNet === 'PAPER' && req.authUser && ['OWNER', 'ADMIN', 'OPERATOR'].includes(req.authUser.role)) {
-      worker.emergencyCloseAll(`Smart Wallet STOP ALL (${req.authUser.username})`);
+    // Global worker emergency close is restricted strictly to the server-verified Set-Admin (no PAPER bypass)
+    if (req.authUser && auth.isSetAdminUser(req.authUser)) {
+      worker.emergencyCloseAll(`Smart Wallet STOP ALL (Set-Admin ${req.authUser.username})`);
     }
     res.json({
       ok: true,

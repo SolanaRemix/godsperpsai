@@ -5,6 +5,7 @@ interface NetworkBadgeProps {
   activeNetwork: NetworkMode;
   networkStatus: NetworkStatusPublic;
   busy?: boolean;
+  canSwitchNetwork?: boolean;
   onSelectNetwork: (network: NetworkMode) => void;
 }
 
@@ -12,9 +13,32 @@ export function NetworkBadge({
   activeNetwork,
   networkStatus,
   busy = false,
+  canSwitchNetwork = false,
   onSelectNetwork,
 }: NetworkBadgeProps) {
   const lockTooltip = networkStatus.lockReason ?? 'Locked — set MAINNET_EXECUTION_LOCK=false to enable';
+
+  if (!canSwitchNetwork) {
+    const label = activeNetwork === 'PAPER' ? 'Paper' : activeNetwork === 'DEVNET' ? 'Devnet' : 'Mainnet';
+    return (
+      <div
+        className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-xl bg-[#0b0a18]/85 border border-[#b9abff]/18 text-[11px] font-mono-tabular font-semibold text-white shrink-0 backdrop-blur-md"
+        title="Network routing is managed by Set-Admin"
+        aria-label={`Active network: ${label}`}
+      >
+        <span
+          className={`w-1.5 h-1.5 rounded-full ${
+            activeNetwork === 'MAINNET'
+              ? 'bg-[#14F195]'
+              : activeNetwork === 'DEVNET'
+              ? 'bg-[#9945FF]'
+              : 'bg-[#F43F9E]'
+          }`}
+        />
+        <span>{label}</span>
+      </div>
+    );
+  }
 
   return (
     <div

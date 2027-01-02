@@ -7,6 +7,7 @@ import {
   Mail,
   RotateCcw,
   ShieldCheck,
+  Trash2,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -59,6 +60,8 @@ export function AuthModal({
   const [newUserPass, setNewUserPass] = useState('');
   const [newUserRole, setNewUserRole] = useState<'ADMIN' | 'OPERATOR' | 'USER' | 'READ_ONLY'>('USER');
 
+  const canManageUsers = Boolean(authStatus.isSetAdmin && authStatus.capabilities?.canManageUsers);
+
   useEffect(() => {
     if (!open) {
       setError(null);
@@ -70,14 +73,17 @@ export function AuthModal({
     }
     if (authStatus.authenticated && authStatus.user) {
       setVerifyEmailInput(authStatus.user.email ?? '');
-      if (authStatus.user.role === 'OWNER') {
+      if (canManageUsers) {
         void api
           .listUsers()
           .then((res) => setUsers(res.users))
           .catch(() => {});
+      } else {
+        setUsers([]);
+        if (secTab === 'users') setSecTab('account');
       }
     }
-  }, [open, authStatus.setupRequired, authStatus.defaultOwnerEmail, authStatus.authenticated, authStatus.user, username]);
+  }, [open, authStatus.setupRequired, authStatus.defaultOwnerEmail, authStatus.authenticated, authStatus.user, canManageUsers, secTab, username]);
 
   if (!open) return null;
 
@@ -331,6 +337,72 @@ export function AuthModal({
     }
   }
 
+  async function handleUpdateUserRole(
+    userId: string,
+    role: 'ADMIN' | 'OPERATOR' | 'USER' | 'READ_ONLY'
+  ) {
+    setError(null);
+    setBusy(true);
+    try {
+      const res = await api.updateUserRole(userId, role);
+      setUsers((prev) => prev.map((u) => (u.id === userId ? res.user : u)));
+      onNotify(`Updated role for "${res.user.username}" to ${res.user.role} and rotated sessions.`, 'info');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update user role.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleSuspend(user: AuthUserPublic) {
+    setError(null);
+    setBusy(true);
+    try {
+      const res = user.suspended
+        ? await api.unsuspendUser(user.id)
+        : await api.suspendUser(user.id, 'Suspended via Set-Admin console');
+      setUsers((prev) => prev.map((u) => (u.id === user.id ? res.user : u)));
+      onNotify(
+        res.user.suspended
+          ? `Suspended "${res.user.username}" and revoked sessions.`
+          : `Restored "${res.user.username}".`,
+        res.user.suspended ? 'warn' : 'info'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update suspension status.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRevokeTargetSessions(user: AuthUserPublic) {
+    setError(null);
+    setBusy(true);
+    try {
+      const res = await api.revokeUserSessions(user.id);
+      setUsers((prev) => prev.map((u) => (u.id === user.id ? res.user : u)));
+      onNotify(`Revoked all active sessions for "${user.username}".`, 'warn');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to revoke user sessions.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteUser(user: AuthUserPublic) {
+    setError(null);
+    setBusy(true);
+    try {
+      await api.deleteUser(user.id);
+      setUsers((prev) => prev.filter((u) => u.id !== user.id));
+      onNotify(`Deleted account "${user.username}".`, 'warn');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete user.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
@@ -351,9 +423,9 @@ export function AuthModal({
             </div>
             <h2 className="text-lg font-semibold text-white">
               {authStatus.authenticated
-                ? `Active Session · ${authStatus.user?.role === 'OWNER' ? 'Admin (Owner)' : authStatus.user?.role}`
+                ? `Active Session · ${authStatus.isSetAdmin ? 'Set-Admin' : authStatus.user?.role}`
                 : authStatus.setupRequired
-                ? 'Admin Account Setup'
+                ? 'Set-Admin Account Setup'
                 : authMode === 'reset'
                 ? 'Reset Account Password'
                 : authMode === 'register'
@@ -391,7 +463,9 @@ export function AuthModal({
 
         {authStatus.authenticated && authStatus.user ? (
           <div className="space-y-4">
-            <div className="grid grid-cols-3 gap-1 rounded-xl bg-black/35 border border-white/10 p-1">
+            <div
+              className={`grid ${canManageUsers ? 'grid-cols-3' : 'grid-cols-2'} gap-1 rounded-xl bg-black/35 border border-white/10 p-1`}
+            >
               <button
                 type="button"
                 onClick={() => setSecTab('account')}
@@ -410,16 +484,17 @@ export function AuthModal({
               >
                 Security
               </button>
-              <button
-                type="button"
-                disabled={authStatus.user.role !== 'OWNER'}
-                onClick={() => setSecTab('users')}
-                className={`min-h-[34px] rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-35 ${
-                  secTab === 'users' ? 'bg-[#9945FF]/30 text-white' : 'text-[#a8a3c4] hover:text-white'
-                }`}
-              >
-                Admin Users
-              </button>
+              {canManageUsers && (
+                <button
+                  type="button"
+                  onClick={() => setSecTab('users')}
+                  className={`min-h-[34px] rounded-lg text-xs font-semibold cursor-pointer ${
+                    secTab === 'users' ? 'bg-[#9945FF]/30 text-white' : 'text-[#a8a3c4] hover:text-white'
+                  }`}
+                >
+                  Admin Users
+                </button>
+              )}
             </div>
 
             {secTab === 'account' && (
@@ -443,9 +518,9 @@ export function AuthModal({
                     </span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-slate-400">Role</span>
+                    <span className="text-slate-400">Authority</span>
                     <span className="font-mono-tabular text-emerald-400 font-semibold">
-                      {authStatus.user.role}
+                      {authStatus.isSetAdmin ? 'SET-ADMIN (PRIMARY)' : authStatus.user.role}
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -579,11 +654,16 @@ export function AuthModal({
               </div>
             )}
 
-            {secTab === 'users' && authStatus.user.role === 'OWNER' && (
+            {secTab === 'users' && canManageUsers && (
               <div className="space-y-3">
-                <div className="flex items-center gap-2 text-xs font-semibold text-white">
-                  <UserPlus className="w-3.5 h-3.5 text-amber-400" />
-                  Provision Operator Account
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-white">
+                  <span className="inline-flex items-center gap-2">
+                    <UserPlus className="w-3.5 h-3.5 text-amber-400" />
+                    Set-Admin User &amp; Role Control
+                  </span>
+                  <span className="text-[10px] font-mono-tabular text-[#14F195]">
+                    {users.length} account{users.length === 1 ? '' : 's'}
+                  </span>
                 </div>
                 <form onSubmit={handleCreateUser} className="space-y-2.5">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -605,7 +685,7 @@ export function AuthModal({
                     >
                       <option value="USER">USER (Smart Wallet)</option>
                       <option value="OPERATOR">OPERATOR</option>
-                      <option value="ADMIN">ADMIN</option>
+                      <option value="ADMIN">ADMIN (Delegated)</option>
                       <option value="READ_ONLY">READ_ONLY</option>
                     </select>
                   </div>
@@ -628,13 +708,76 @@ export function AuthModal({
                 </form>
 
                 {users.length > 0 && (
-                  <div className="divide-y divide-white/10 max-h-40 overflow-y-auto text-xs pt-1">
+                  <div className="divide-y divide-white/10 max-h-60 overflow-y-auto text-xs pt-1">
                     {users.map((u) => (
-                      <div key={u.id} className="py-2 flex items-center justify-between gap-2">
-                        <span className="font-mono-tabular text-slate-200 truncate">{u.username}</span>
-                        <span className="font-mono-tabular text-slate-400 shrink-0">
-                          {u.role} · {u.source === 'ENV' ? 'ENV' : 'CLAIMED'}
-                        </span>
+                      <div key={u.id} className="py-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <span className="font-mono-tabular text-slate-200 truncate block">
+                              {u.username}
+                            </span>
+                            <span className="text-[10px] text-slate-400">
+                              {u.isSetAdmin ? 'PRIMARY SET-ADMIN' : u.role} · {u.source}
+                              {u.suspended ? ' · SUSPENDED' : ''}
+                            </span>
+                          </div>
+                          {u.isSetAdmin ? (
+                            <span className="px-2 py-0.5 rounded-md bg-[#14F195]/15 border border-[#14F195]/35 text-[10px] font-semibold text-[#14F195] shrink-0">
+                              Protected
+                            </span>
+                          ) : (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <select
+                                aria-label={`Role for ${u.username}`}
+                                disabled={busy}
+                                value={u.role === 'OWNER' ? 'ADMIN' : u.role}
+                                onChange={(e) =>
+                                  void handleUpdateUserRole(
+                                    u.id,
+                                    e.target.value as 'ADMIN' | 'OPERATOR' | 'USER' | 'READ_ONLY'
+                                  )
+                                }
+                                className="min-h-[28px] px-1.5 rounded-lg bg-black/50 border border-white/15 text-[11px] text-white"
+                              >
+                                <option value="USER">USER</option>
+                                <option value="OPERATOR">OPERATOR</option>
+                                <option value="ADMIN">ADMIN</option>
+                                <option value="READ_ONLY">READ_ONLY</option>
+                              </select>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleToggleSuspend(u)}
+                                className={`min-h-[28px] px-2 rounded-lg border text-[10px] font-semibold cursor-pointer ${
+                                  u.suspended
+                                    ? 'bg-[#14F195]/15 border-[#14F195]/35 text-[#14F195]'
+                                    : 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                                }`}
+                              >
+                                {u.suspended ? 'Restore' : 'Suspend'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleRevokeTargetSessions(u)}
+                                title="Revoke active sessions"
+                                className="min-h-[28px] px-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] text-slate-200 cursor-pointer"
+                              >
+                                Revoke
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleDeleteUser(u)}
+                                title={`Delete ${u.username}`}
+                                aria-label={`Delete ${u.username}`}
+                                className="min-h-[28px] w-7 inline-flex items-center justify-center rounded-lg bg-red-500/15 hover:bg-red-500/25 border border-red-400/35 text-red-200 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>

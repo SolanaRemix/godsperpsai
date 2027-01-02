@@ -48,6 +48,7 @@ export function BacktestView({ state, onState, onNotify }: BacktestViewProps) {
   const [walkForward, setWalkForward] = useState<WalkForwardValidationResult | null>(null);
 
   const runs = state.backtestRuns ?? [];
+  const canOperateTrading = Boolean(state.auth.capabilities?.canOperateTrading);
   const activeRun: BacktestRunResult | null =
     runs.find((r) => r.id === selectedRunId) ?? runs[0] ?? null;
 
@@ -231,46 +232,52 @@ export function BacktestView({ state, onState, onNotify }: BacktestViewProps) {
               price, perpetual funding, and realized volatility series with zero look-ahead bias.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleCompare}
-              className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-50 border border-white/10 text-slate-200 font-medium text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-            >
-              {busyAction === 'compare' ? (
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <GitCompareArrows className="w-3.5 h-3.5" />
-              )}
-              Compare Modes
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleWalkForward}
-              className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-50 border border-white/10 text-slate-200 font-medium text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-            >
-              {busyAction === 'wf' ? (
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Layers className="w-3.5 h-3.5" />
-              )}
-              Walk-Forward
-            </button>
-            <button
-              type="submit"
-              disabled={busy}
-              className="min-h-[42px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-sm whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-            >
-              {busyAction === 'run' ? (
-                <RefreshCw className="w-4 h-4 animate-spin" />
-              ) : (
-                <Play className="w-4 h-4 fill-current" />
-              )}
-              {busyAction === 'run' ? 'Simulating…' : 'Run Backtest'}
-            </button>
-          </div>
+          {canOperateTrading ? (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleCompare}
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-50 border border-white/10 text-slate-200 font-medium text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                {busyAction === 'compare' ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <GitCompareArrows className="w-3.5 h-3.5" />
+                )}
+                Compare Modes
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleWalkForward}
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-50 border border-white/10 text-slate-200 font-medium text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                {busyAction === 'wf' ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Layers className="w-3.5 h-3.5" />
+                )}
+                Walk-Forward
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="min-h-[42px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-sm whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                {busyAction === 'run' ? (
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Play className="w-4 h-4 fill-current" />
+                )}
+                {busyAction === 'run' ? 'Simulating…' : 'Run Backtest'}
+              </button>
+            </div>
+          ) : (
+            <div className="min-h-[38px] inline-flex items-center px-3.5 rounded-xl bg-white/[0.04] border border-white/10 text-xs text-slate-400 shrink-0">
+              Read-only · Sign in as OPERATOR or Set-Admin to run backtests
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">

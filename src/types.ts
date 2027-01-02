@@ -432,23 +432,44 @@ export interface SignerStatus {
 export interface AuthUserPublic {
   id: string;
   username: string;
+  firebaseUid?: string | null;
   email?: string | null;
   emailVerified?: boolean;
   passwordChangedAt?: number | null;
   role: UserRole;
+  isSetAdmin?: boolean;
   createdAt: number;
   lastLoginAt: number | null;
   active: boolean;
+  suspended?: boolean;
+  suspensionReason?: string | null;
   source: 'ENV' | 'DB_CLAIMED' | 'FIREBASE';
+}
+
+export interface AuthCapabilities {
+  canManageBot: boolean;
+  canManageUsers: boolean;
+  canSwitchNetwork: boolean;
+  canConfigureAlerts: boolean;
+  canManageInfra: boolean;
+  canOperateTrading: boolean;
+  canTriggerKillSwitch: boolean;
+  canClearKillSwitch: boolean;
+  canExportAudit: boolean;
 }
 
 export interface AuthStatusPublic {
   authenticated: boolean;
   user: AuthUserPublic | null;
+  isSetAdmin: boolean;
+  setAdminEmail: string;
+  capabilities: AuthCapabilities;
   setupRequired: boolean;
   envOwnerConfigured: boolean;
   enforcementActive: boolean;
   defaultOwnerEmail?: string;
+  firebaseConfigured?: boolean;
+  firebaseAppCheckEnforced?: boolean;
 }
 
 export interface NetworkPresetSpec {

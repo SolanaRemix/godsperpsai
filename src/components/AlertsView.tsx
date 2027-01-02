@@ -31,6 +31,7 @@ export function AlertsView({ state, onState, onNotify }: AlertsViewProps) {
 
   const alerts = state.alerts;
   const worker = alerts.worker;
+  const canConfigureAlerts = Boolean(state.auth.capabilities?.canConfigureAlerts);
   const anyConfigured = Boolean(
     alerts.discordConfigured || alerts.telegramConfigured || alerts.webhookConfigured
   );
@@ -193,35 +194,41 @@ export function AlertsView({ state, onState, onNotify }: AlertsViewProps) {
               credentials remain in server memory only and are never exposed unmasked.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={busy || !anyConfigured}
-              onClick={handleDailySummary}
-              className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 text-slate-200 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-            >
-              <CalendarClock className="w-3.5 h-3.5" />
-              Send Daily Summary
-            </button>
-            <button
-              type="button"
-              disabled={busy || (worker?.queueDepth ?? 0) === 0}
-              onClick={handleFlushQueue}
-              className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 text-slate-200 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Flush Queue
-            </button>
-            <button
-              type="button"
-              disabled={busy || !anyConfigured}
-              onClick={() => handleTest()}
-              className="min-h-[42px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-semibold text-sm whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-            >
-              <Send className="w-4 h-4" />
-              Test All
-            </button>
-          </div>
+          {canConfigureAlerts ? (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={busy || !anyConfigured}
+                onClick={handleDailySummary}
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 text-slate-200 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                <CalendarClock className="w-3.5 h-3.5" />
+                Send Daily Summary
+              </button>
+              <button
+                type="button"
+                disabled={busy || (worker?.queueDepth ?? 0) === 0}
+                onClick={handleFlushQueue}
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 text-slate-200 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Flush Queue
+              </button>
+              <button
+                type="button"
+                disabled={busy || !anyConfigured}
+                onClick={() => handleTest()}
+                className="min-h-[42px] inline-flex items-center justify-center gap-2 px-5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-semibold text-sm whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                <Send className="w-4 h-4" />
+                Test All
+              </button>
+            </div>
+          ) : (
+            <div className="min-h-[38px] inline-flex items-center px-3.5 rounded-xl bg-white/[0.04] border border-white/10 text-xs text-slate-400 shrink-0">
+              Read-only · Alert channels managed by Set-Admin
+            </div>
+          )}
         </div>
 
         {/* Worker delivery counters */}
@@ -254,17 +261,24 @@ export function AlertsView({ state, onState, onNotify }: AlertsViewProps) {
                   : 'Not configured'}
               </p>
             </div>
-            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
-              <input
-                type="checkbox"
-                checked={alerts.preferences.telegramEnabled}
-                onChange={(e) => toggleChannel('telegramEnabled', e.target.checked)}
-                className="accent-amber-500 w-4 h-4"
-              />
-              On
-            </label>
+            {canConfigureAlerts ? (
+              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={alerts.preferences.telegramEnabled}
+                  onChange={(e) => toggleChannel('telegramEnabled', e.target.checked)}
+                  className="accent-amber-500 w-4 h-4"
+                />
+                On
+              </label>
+            ) : (
+              <span className="text-[11px] font-mono-tabular text-slate-400 shrink-0">
+                {alerts.preferences.telegramEnabled ? 'ENABLED' : 'OFF'}
+              </span>
+            )}
           </div>
 
+          {canConfigureAlerts && (
           <form onSubmit={saveTelegram} className="space-y-3">
             <label className="block space-y-1.5">
               <span className="text-xs text-slate-400">Bot Token</span>
@@ -326,6 +340,7 @@ export function AlertsView({ state, onState, onNotify }: AlertsViewProps) {
               )}
             </div>
           </form>
+          )}
         </section>
 
         {/* Custom Signed Webhook */}
@@ -339,17 +354,24 @@ export function AlertsView({ state, onState, onNotify }: AlertsViewProps) {
                   : 'Not configured'}
               </p>
             </div>
-            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
-              <input
-                type="checkbox"
-                checked={alerts.preferences.webhookEnabled ?? true}
-                onChange={(e) => toggleChannel('webhookEnabled', e.target.checked)}
-                className="accent-amber-500 w-4 h-4"
-              />
-              On
-            </label>
+            {canConfigureAlerts ? (
+              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={alerts.preferences.webhookEnabled ?? true}
+                  onChange={(e) => toggleChannel('webhookEnabled', e.target.checked)}
+                  className="accent-amber-500 w-4 h-4"
+                />
+                On
+              </label>
+            ) : (
+              <span className="text-[11px] font-mono-tabular text-slate-400 shrink-0">
+                {alerts.preferences.webhookEnabled ?? true ? 'ENABLED' : 'OFF'}
+              </span>
+            )}
           </div>
 
+          {canConfigureAlerts && (
           <form onSubmit={saveWebhook} className="space-y-3">
             <label className="block space-y-1.5">
               <span className="text-xs text-slate-400">HTTPS Endpoint URL</span>
@@ -411,6 +433,7 @@ export function AlertsView({ state, onState, onNotify }: AlertsViewProps) {
               )}
             </div>
           </form>
+          )}
         </section>
 
         {/* Discord */}
@@ -424,17 +447,24 @@ export function AlertsView({ state, onState, onNotify }: AlertsViewProps) {
                   : 'Not configured'}
               </p>
             </div>
-            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
-              <input
-                type="checkbox"
-                checked={alerts.preferences.discordEnabled}
-                onChange={(e) => toggleChannel('discordEnabled', e.target.checked)}
-                className="accent-amber-500 w-4 h-4"
-              />
-              On
-            </label>
+            {canConfigureAlerts ? (
+              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={alerts.preferences.discordEnabled}
+                  onChange={(e) => toggleChannel('discordEnabled', e.target.checked)}
+                  className="accent-amber-500 w-4 h-4"
+                />
+                On
+              </label>
+            ) : (
+              <span className="text-[11px] font-mono-tabular text-slate-400 shrink-0">
+                {alerts.preferences.discordEnabled ? 'ENABLED' : 'OFF'}
+              </span>
+            )}
           </div>
 
+          {canConfigureAlerts && (
           <form onSubmit={saveDiscord} className="space-y-3">
             <label className="block space-y-1.5">
               <span className="text-xs text-slate-400">Discord Webhook URL</span>
@@ -493,6 +523,7 @@ export function AlertsView({ state, onState, onNotify }: AlertsViewProps) {
               )}
             </div>
           </form>
+          )}
         </section>
       </div>
 
@@ -506,19 +537,25 @@ export function AlertsView({ state, onState, onNotify }: AlertsViewProps) {
           {EVENT_ROWS.map((row) => (
             <label
               key={row.key}
-              className="py-3.5 flex items-center justify-between gap-4 cursor-pointer"
+              className={`py-3.5 flex items-center justify-between gap-4 ${canConfigureAlerts ? 'cursor-pointer' : ''}`}
             >
               <div>
                 <div className="text-sm font-medium text-white">{row.label}</div>
                 <div className="text-xs text-slate-400 mt-0.5">{row.desc}</div>
               </div>
-              <input
-                type="checkbox"
-                checked={alerts.preferences.events[row.key] ?? false}
-                disabled={busy}
-                onChange={(e) => toggleEvent(row.key, e.target.checked)}
-                className="accent-amber-500 w-5 h-5 shrink-0"
-              />
+              {canConfigureAlerts ? (
+                <input
+                  type="checkbox"
+                  checked={alerts.preferences.events[row.key] ?? false}
+                  disabled={busy}
+                  onChange={(e) => toggleEvent(row.key, e.target.checked)}
+                  className="accent-amber-500 w-5 h-5 shrink-0"
+                />
+              ) : (
+                <span className="text-[11px] font-mono-tabular text-slate-400 shrink-0">
+                  {alerts.preferences.events[row.key] ? 'ON' : 'OFF'}
+                </span>
+              )}
             </label>
           ))}
         </div>
