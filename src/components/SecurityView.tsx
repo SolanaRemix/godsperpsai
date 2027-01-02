@@ -788,9 +788,15 @@ export function SecurityView({ state, onState, onNotify }: SecurityViewProps) {
             </span>
           )}
         </div>
-        <div className="mt-3 p-3 rounded-xl bg-red-500/10 border border-red-400/25 text-xs text-red-100/90 leading-relaxed">
-          <strong className="text-white">Gates 2–5 Governance Lock:</strong> Gate 2 requires owner Cloud KMS provisioning + independent signer audit; Gate 3 requires dedicated RPC + genesis-verified preflight simulation (<code className="font-mono-tabular">/api/jupiter/simulate</code>); Gates 4–5 remain hard-locked until canary execution and finalized confirmation pass under <code className="font-mono-tabular">MAINNET_EXECUTION_LOCK=true</code>.
-        </div>
+        {state.mainnetLock ? (
+          <div className="mt-3 p-3 rounded-xl bg-red-500/10 border border-red-400/25 text-xs text-red-100/90 leading-relaxed">
+            <strong className="text-white">Gates 2–5 Governance Lock:</strong> Gate 2 requires owner Cloud KMS provisioning + independent signer audit; Gate 3 requires dedicated RPC + genesis-verified preflight simulation (<code className="font-mono-tabular">/api/jupiter/simulate</code>); Gates 4–5 remain hard-locked until canary execution and finalized confirmation pass under <code className="font-mono-tabular">MAINNET_EXECUTION_LOCK=true</code>.
+          </div>
+        ) : (
+          <div className="mt-3 p-3 rounded-xl bg-[#14F195]/10 border border-[#14F195]/30 text-xs text-emerald-100/90 leading-relaxed">
+            <strong className="text-[#14F195]">Mainnet Runtime Guardrails Active:</strong> Solana Mainnet is enabled with live genesis-hash verification, universal 5x leverage cap, $10,000 notional ceiling, daily drawdown shield, cross-network wallet isolation, and emergency kill switch. Set <code className="font-mono-tabular">MAINNET_EXECUTION_LOCK=true</code> to re-lock execution at any time.
+          </div>
+        )}
         <div className="divide-y divide-white/10 mt-1">
           {releaseGates.map((gate) => (
             <div

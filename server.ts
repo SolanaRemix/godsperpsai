@@ -220,6 +220,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     workerRole,
     headlessMode: false,
     walletPubkeyResolver: (net) => networkCtrl.getWalletPubkeyForNetwork(net) || null,
+    walletSyncHandler: (net) => smartWallets.syncAllActiveWalletsForNetwork(net),
   });
   if (!opts.skipLoops) {
     if (workerRole === 'ALL' || workerRole === 'MARKET_WORKER') {
@@ -1092,6 +1093,10 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       });
       return;
     }
+    if (result.activeNetwork !== 'PAPER') {
+      void smartWallets.syncAllActiveWalletsForNetwork(result.activeNetwork).catch(() => {});
+      void worker.reconcileWithJupiterOnChain('MANUAL').catch(() => {});
+    }
     res.json({
       ok: true,
       activeNetwork: result.activeNetwork,
@@ -1116,8 +1121,12 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
           if (patch.status === 'RUNNING' && s.config.signerRevoked) {
             throw new Error('Cannot start Autopilot while isolated signer is revoked.');
           }
-          if (patch.status === 'RUNNING' && networkCtrl.getActiveNetwork() !== 'PAPER') {
-            throw new Error(`Autopilot automated execution is only permitted in PAPER mode while ${networkCtrl.getActiveNetwork()} execution is blocked.`);
+          const curNet = networkCtrl.getActiveNetwork();
+          if (patch.status === 'RUNNING' && curNet === 'DEVNET') {
+            throw new Error('Automated trading loop is unavailable on DEVNET while Jupiter Perps program is non-executable on Devnet.');
+          }
+          if (patch.status === 'RUNNING' && curNet === 'MAINNET' && resolveMainnetExecutionLock()) {
+            throw new Error('MAINNET_EXECUTION_LOCK=true is active. Set MAINNET_EXECUTION_LOCK=false to enable Mainnet automation.');
           }
           s.config.status = patch.status;
         }
@@ -2025,20 +2034,21 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
     res.json({ ok: true, preview: result.preview });
   });
 
-  app.post('/api/wallets/withdrawals/execute', rateLimit, auth.requireRole('READ_ONLY'), async (req: AuthedRequest, res) => {
+  const handleWalletSendOrWithdraw = async (req: AuthedRequest, res: express.Response) => {
     const parsed = z
       .object({
         network: z.enum(['PAPER', 'DEVNET', 'MAINNET']).optional(),
         recipientAddress: z.string().min(32).max(64),
         asset: z.enum(['SOL', 'USDC', 'USDT', 'WBTC', 'WETH']),
         amount: z.number().positive().max(10_000_000),
-        password: z.string().min(1).max(128),
+        password: z.string().max(128).optional(),
+        confirmPhrase: z.string().max(32).optional(),
         confirmWithdrawal: z.boolean(),
         idempotencyKey: z.string().min(8).max(128),
       })
       .safeParse(req.body ?? {});
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid withdrawal execution request', details: parsed.error.flatten() });
+      res.status(400).json({ error: 'Invalid send/withdrawal execution request', details: parsed.error.flatten() });
       return;
     }
     const targetNet = parsed.data.network ?? networkCtrl.getActiveNetwork();
@@ -2048,6 +2058,7 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       asset: parsed.data.asset,
       amount: parsed.data.amount,
       password: parsed.data.password,
+      confirmPhrase: parsed.data.confirmPhrase,
       confirmWithdrawal: parsed.data.confirmWithdrawal,
       idempotencyKey: parsed.data.idempotencyKey,
     });
@@ -2060,7 +2071,10 @@ export async function createServerRuntime(opts: ServerRuntimeOptions = {}) {
       withdrawal: result.withdrawal,
       dashboard: smartWallets.getUserWalletDashboard(req.authUser!, targetNet),
     });
-  });
+  };
+
+  app.post('/api/wallets/withdrawals/execute', rateLimit, auth.requireRole('READ_ONLY'), handleWalletSendOrWithdraw);
+  app.post('/api/wallets/send', rateLimit, auth.requireRole('READ_ONLY'), handleWalletSendOrWithdraw);
 
   app.post('/api/wallets/allocation', rateLimit, auth.requireRole('READ_ONLY'), (req: AuthedRequest, res) => {
     const parsed = z

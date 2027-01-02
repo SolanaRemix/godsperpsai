@@ -141,9 +141,19 @@ export class NetworkController {
   }
 
   getWalletPubkeyForNetwork(mode: NetworkMode): string {
-    if (mode === 'DEVNET') return (process.env.DEVNET_SIGNER_PUBKEY ?? '').trim();
-    if (mode === 'MAINNET') return (process.env.TRADING_SIGNER_PUBKEY ?? '').trim();
-    return '';
+    if (mode === 'PAPER') return '';
+    const envPub =
+      mode === 'DEVNET'
+        ? (process.env.DEVNET_SIGNER_PUBKEY ?? '').trim()
+        : (process.env.TRADING_SIGNER_PUBKEY ?? '').trim();
+    if (envPub) return envPub;
+
+    // Fallback to active non-simulated Smart Wallet provisioned for this exact network
+    const wallets = this.store.getState().userWalletsState?.wallets ?? [];
+    const matching = wallets.find(
+      (w) => w.network === mode && w.status === 'ACTIVE' && !w.simulated && (w.publicKey || w.tradingAuthorityPublicKey)
+    );
+    return (matching?.publicKey || matching?.tradingAuthorityPublicKey || '').trim();
   }
 
   assertWalletMatchesNetwork(walletPubkey: string, targetNetwork: NetworkMode): { ok: boolean; error?: string } {
@@ -184,12 +194,6 @@ export class NetworkController {
       return {
         allowed: false,
         reason: `Cannot switch networks with ${pendingReqs.length} unresolved position request(s). Reconcile or cancel them first.`,
-      };
-    }
-    if (s.config.status === 'RUNNING') {
-      return {
-        allowed: false,
-        reason: 'Pause Autopilot before switching networks.',
       };
     }
     return { allowed: true, reason: null };
@@ -276,8 +280,8 @@ export class NetworkController {
     const devnetRpc = resolveNetworkRpcUrl('DEVNET');
     const mainnetRpc = resolveNetworkRpcUrl('MAINNET');
     const jupApi = resolveJupiterPerpsApiBase();
-    const devnetWallet = (process.env.DEVNET_SIGNER_PUBKEY ?? '').trim();
-    const mainnetWallet = (process.env.TRADING_SIGNER_PUBKEY ?? '').trim();
+    const devnetWallet = this.getWalletPubkeyForNetwork('DEVNET');
+    const mainnetWallet = this.getWalletPubkeyForNetwork('MAINNET');
 
     const mainnetLock = resolveMainnetExecutionLock();
     const devnetExecutable = this.devnetProgramExecutable === true;

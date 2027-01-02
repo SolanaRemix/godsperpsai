@@ -545,7 +545,10 @@ export interface WithdrawalPreviewResult {
     estimatedNetworkFeeSol: number;
     solGasReserveRemaining: number;
     mainnetLocked: boolean;
-    requiresPasswordConfirmation: true;
+    requiresPasswordConfirmation: boolean;
+    authMethod?: 'PASSWORD' | 'FIREBASE_REAUTH';
+    requiresRecipientAtaCreation?: boolean;
+    ataRentSol?: number;
     unsignedTxBase64: string | null;
   };
 }

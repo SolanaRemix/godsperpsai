@@ -84,6 +84,7 @@ export interface AutopilotWorkerOptions {
   checkpointIntervalMs?: number;
   heartbeatIntervalMs?: number;
   walletPubkeyResolver?: (network: NetworkMode) => string | null;
+  walletSyncHandler?: (network: NetworkMode) => Promise<{ synced: number; updated: number; errors: number }>;
 }
 
 export class AutopilotWorker {
@@ -99,6 +100,7 @@ export class AutopilotWorker {
   private checkpointIntervalMs: number;
   private heartbeatIntervalMs: number;
   private walletPubkeyResolver?: (network: NetworkMode) => string | null;
+  private walletSyncHandler?: (network: NetworkMode) => Promise<{ synced: number; updated: number; errors: number }>;
   private signalTimer: NodeJS.Timeout | null = null;
   private monitorTimer: NodeJS.Timeout | null = null;
   private reconcileTimer: NodeJS.Timeout | null = null;
@@ -142,6 +144,7 @@ export class AutopilotWorker {
     this.checkpointIntervalMs = Math.max(5_000, opts?.checkpointIntervalMs ?? 20_000);
     this.heartbeatIntervalMs = Math.max(5_000, opts?.heartbeatIntervalMs ?? 15_000);
     this.walletPubkeyResolver = opts?.walletPubkeyResolver;
+    this.walletSyncHandler = opts?.walletSyncHandler;
     this.leaderLockMode = this.db?.isConfigured() ? 'POSTGRES' : 'IN_MEMORY';
     this.leaderLockHeld = !this.db?.isConfigured();
   }
@@ -340,6 +343,11 @@ export class AutopilotWorker {
         pendingRequests: snapshotState.positionRequests ?? [],
       });
 
+      // Automatically synchronize live on-chain Smart Wallet SOL + SPL token balances
+      if (activeNet !== 'PAPER' && this.walletSyncHandler) {
+        await this.walletSyncHandler(activeNet).catch(() => {});
+      }
+
       const resolvedSigMap = new Map(report.resolvedSignatures.map((r) => [r.signature, r]));
       const phantomIds = new Set(report.phantomLocalPositionIds);
       const checkedPdaVerified = new Set(
@@ -351,21 +359,26 @@ export class AutopilotWorker {
           .map((d) => d.positionPda)
       );
 
-      let reconciliationStatus: 'MATCHED' | 'DISCREPANCY' | 'ERROR' = 'MATCHED';
+      let reconciliationStatus: 'IDLE' | 'MATCHED' | 'DISCREPANCY' | 'ERROR' = 'MATCHED';
       if (report.error && activeNet !== 'PAPER' && !report.onChainVerified) {
         reconciliationStatus = 'ERROR';
       } else if (report.discrepancies.length > 0) {
         reconciliationStatus = 'DISCREPANCY';
+      } else if (activeNet !== 'PAPER' && !walletPubkey && !report.onChainVerified) {
+        reconciliationStatus = 'IDLE';
       }
 
-      const reconciliationSummary = [
-        `net=${activeNet}`,
-        `matched=${report.matchedCount}`,
-        `paper=${report.paperPositionsCount}`,
-        `pda=${report.pdaPositionsFound}`,
-        `api=${report.apiPositionsFound}`,
-        `discrepancies=${report.discrepancies.length}`,
-      ].join(' · ');
+      const reconciliationSummary =
+        reconciliationStatus === 'IDLE'
+          ? `net=${activeNet} · watch-only (no wallet attached)`
+          : [
+              `net=${activeNet}`,
+              `matched=${report.matchedCount}`,
+              `paper=${report.paperPositionsCount}`,
+              `pda=${report.pdaPositionsFound}`,
+              `api=${report.apiPositionsFound}`,
+              `discrepancies=${report.discrepancies.length}`,
+            ].join(' · ');
 
       const closedPhantoms: string[] = [];
       this.store.mutate((s) => {
@@ -468,7 +481,12 @@ export class AutopilotWorker {
       }
 
       const shouldEmitReconcileLog =
-        trigger !== 'INTERVAL' || reconciliationStatus !== 'MATCHED' || activeNet !== 'PAPER';
+        trigger !== 'INTERVAL' ||
+        reconciliationStatus === 'ERROR' ||
+        reconciliationStatus === 'DISCREPANCY' ||
+        (activeNet !== 'PAPER' &&
+          reconciliationStatus === 'MATCHED' &&
+          (report.matchedCount > 0 || report.pdaPositionsFound > 0 || report.apiPositionsFound > 0));
       if (shouldEmitReconcileLog) {
         logStructured(
           reconciliationStatus === 'ERROR' || reconciliationStatus === 'DISCREPANCY' ? 'warn' : 'info',
@@ -1917,7 +1935,7 @@ export class AutopilotWorker {
 
     this.store.appendAudit({
       category: 'POSITION_CLOSED',
-      severity: netRealizedPnl >= 0 ? 'INFO' : 'WARN',
+      severity: 'INFO',
       asset: pos.asset,
       message: `PAPER position closed (${reason}): ${pos.side} ${pos.asset} @ $${exitPrice.toFixed(
         2
@@ -2051,7 +2069,7 @@ export class AutopilotWorker {
 
     this.store.appendAudit({
       category: 'POSITION_CLOSED',
-      severity: netRealized >= 0 ? 'INFO' : 'WARN',
+      severity: 'INFO',
       asset: pos.asset,
       message: `PAPER partial close (${Math.round(closeFraction * 100)}%, ${reason}): ${pos.side} ${pos.asset} $${closedSize.toFixed(2)} @ $${exitPrice.toFixed(2)}. Net realized: ${netRealized >= 0 ? '+' : ''}$${netRealized.toFixed(2)}.`,
       data: { positionId: pos.id, closeFraction, closedSize, exitPrice, netRealized },
@@ -2193,7 +2211,7 @@ export class AutopilotWorker {
     });
     this.store.appendAudit({
       category: 'AI_DECISION',
-      severity: decision.action === 'HOLD' || decision.riskApproved ? 'INFO' : 'WARN',
+      severity: decision.aiError ? 'WARN' : 'INFO',
       asset: decision.asset,
       message: `${decision.engineSource} → ${decision.action} ${decision.asset} (${decision.confidence}% conf, score ${decision.deterministicScore}). ${decision.reason}`,
       data: {

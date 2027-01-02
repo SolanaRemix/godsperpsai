@@ -570,11 +570,12 @@ export const api = {
     recipientAddress: string;
     asset: SupportedCollateralSymbol;
     amount: number;
-    password: string;
+    password?: string;
+    confirmPhrase?: string;
     confirmWithdrawal: boolean;
     idempotencyKey: string;
   }) =>
-    requestJson<{ ok: boolean; dashboard: UserWalletDashboard }>('/api/wallets/withdrawals/execute', {
+    requestJson<{ ok: boolean; withdrawal?: { txSignature?: string | null }; dashboard: UserWalletDashboard }>('/api/wallets/withdrawals/execute', {
       method: 'POST',
       body: JSON.stringify(body),
     }),

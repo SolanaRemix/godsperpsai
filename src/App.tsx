@@ -126,11 +126,17 @@ export default function App() {
 
   async function handleSwitchNetwork(network: NetworkMode) {
     if (!state || network === state.activeNetwork) return;
+    const wasRunning = state.config.status === 'RUNNING';
     setNetBusy(true);
     try {
       const res = await api.switchNetwork(network);
       applyDashboardState(res.state);
-      notify(`Switched active network to ${res.activeNetwork}.`, 'info');
+      notify(
+        wasRunning
+          ? `Switched to ${res.activeNetwork}. Autopilot paused safely for the new network.`
+          : `Switched active network to ${res.activeNetwork}.`,
+        'info'
+      );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Network switch blocked.', 'warn');
     } finally {

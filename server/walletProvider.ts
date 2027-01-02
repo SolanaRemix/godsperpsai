@@ -3,8 +3,16 @@ import { Connection, PublicKey, Transaction, VersionedTransaction } from '@solan
 import {
   DEFAULT_SOLANA_DEVNET_RPC_URL,
   DEFAULT_SOLANA_MAINNET_RPC_URL,
+  resolveMainnetExecutionLock,
   resolveNetworkRpcUrl,
 } from './env.ts';
+
+const ALLOWED_WITHDRAWAL_PROGRAM_IDS = new Set([
+  '11111111111111111111111111111111', // System Program (SOL transfer)
+  'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', // SPL Token Program
+  'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL', // Associated Token Program
+  'ComputeBudget111111111111111111111111111111', // Compute Budget Program
+]);
 import {
   decodeSerializedTransactionPrograms,
   validateAutomationTransactionInstructions,
@@ -219,7 +227,7 @@ export function validateDelegatedSigningRequest(params: {
     };
   }
 
-  if (params.network === 'MAINNET') {
+  if (params.network === 'MAINNET' && resolveMainnetExecutionLock()) {
     return {
       allowed: false,
       code: 'MAINNET_EXECUTION_LOCKED',
@@ -444,11 +452,11 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
       masterKeyConfigured: mk.ok,
       masterKeyFingerprint: fp,
       externalProviderDependencies: [] as const,
-      mainnetExecutionLock: true,
+      mainnetExecutionLock: resolveMainnetExecutionLock(),
       reason: configured
         ? kmsConfigured
-          ? `Native Cloud KMS envelope AES-256-GCM vault is active (v${encVersion}). Dual-keypair isolation (Primary Custody + Restricted Trading Authority) enabled with Workload Identity. MAINNET_EXECUTION_LOCK=true.`
-          : `Native self-hosted AES-256-GCM wallet vault is active (v${encVersion}, key fp ${fp}). Dual-keypair isolation (Primary Custody + Restricted Trading Authority) enabled with zero external wallet providers. MAINNET_EXECUTION_LOCK=true.`
+          ? `Native Cloud KMS envelope AES-256-GCM vault is active (v${encVersion}). Dual-keypair isolation (Primary Custody + Restricted Trading Authority) enabled with Workload Identity. ${resolveMainnetExecutionLock() ? 'MAINNET_EXECUTION_LOCK=true.' : 'Mainnet enabled with capital guardrails.'}`
+          : `Native self-hosted AES-256-GCM wallet vault is active (v${encVersion}, key fp ${fp}). Dual-keypair isolation (Primary Custody + Restricted Trading Authority) enabled with zero external wallet providers. ${resolveMainnetExecutionLock() ? 'MAINNET_EXECUTION_LOCK=true.' : 'Mainnet enabled with capital guardrails.'}`
         : mk.error ??
           'WALLET_MASTER_KEY or GCP_KMS_KEY_RESOURCE is not configured. PAPER wallets work without it; DEVNET/MAINNET wallet creation and signing fail closed with zero silent key generation and zero plaintext fallback.',
       requiredEnvVars: ['GCP_KMS_KEY_RESOURCE or WALLET_MASTER_KEY'],
@@ -731,7 +739,7 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
     amount: number;
     serializedTxBase64: string;
   }): Promise<ProviderSignResult> {
-    if (params.network === 'MAINNET') {
+    if (params.network === 'MAINNET' && resolveMainnetExecutionLock()) {
       return {
         ok: false,
         status: 'BLOCKED',
@@ -748,6 +756,15 @@ export class NativeSolanaWalletProvider implements EmbeddedWalletProvider {
         status: 'BLOCKED',
         code: 'INVALID_WITHDRAWAL_TX',
         error: decoded.error ?? 'Invalid withdrawal transaction payload.',
+      };
+    }
+    const disallowedPrograms = decoded.programIds.filter((pid) => !ALLOWED_WITHDRAWAL_PROGRAM_IDS.has(pid));
+    if (decoded.programIds.length === 0 || disallowedPrograms.length > 0) {
+      return {
+        ok: false,
+        status: 'BLOCKED',
+        code: 'WITHDRAWAL_PROGRAM_NOT_ALLOWLISTED',
+        error: `Withdrawal transaction contains disallowed program ID(s): ${disallowedPrograms.join(', ') || 'none'}. Only SOL/SPL transfer programs are permitted.`,
       };
     }
 

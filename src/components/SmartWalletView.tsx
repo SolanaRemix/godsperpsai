@@ -96,12 +96,13 @@ export function SmartWalletView({
   const [depTxSig, setDepTxSig] = useState('');
   const [depPaperAmount, setDepPaperAmount] = useState('500');
 
-  // Withdrawal 2-step preview -> password confirmation
-  const [wdAsset, setWdAsset] = useState<SupportedCollateralSymbol>('USDC');
+  // Send / Withdrawal 2-step preview -> re-authenticated confirmation
+  const [wdAsset, setWdAsset] = useState<SupportedCollateralSymbol>('SOL');
   const [wdRecipient, setWdRecipient] = useState('');
   const [wdAmount, setWdAmount] = useState('');
   const [wdPreview, setWdPreview] = useState<WithdrawalPreview | null>(null);
   const [wdPassword, setWdPassword] = useState('');
+  const [wdConfirmPhrase, setWdConfirmPhrase] = useState('');
   const [wdConfirmChecked, setWdConfirmChecked] = useState(false);
 
   // Delegated session & security controls
@@ -155,6 +156,17 @@ export function SmartWalletView({
   useEffect(() => {
     void loadWallet();
   }, [loadWallet]);
+
+  // Automated on-chain balance & history refresh every 30s when viewing live DEVNET/MAINNET wallets
+  useEffect(() => {
+    if (!state.auth.authenticated || selectedNet === 'PAPER') return;
+    const timer = window.setInterval(() => {
+      void api.getMyWallet(selectedNet).then((res) => {
+        setDashboard(res);
+      }).catch(() => {});
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [selectedNet, state.auth.authenticated]);
 
   async function handleCreateWallet() {
     setBusy(true);
@@ -233,11 +245,17 @@ export function SmartWalletView({
       });
       setWdPreview(res.preview);
       setWdPassword('');
+      setWdConfirmPhrase('');
       setWdConfirmChecked(false);
-      onNotify('Withdrawal preview generated. Review and confirm with your password.', 'info');
+      onNotify(
+        res.preview.authMethod === 'FIREBASE_REAUTH'
+          ? 'Transfer preview ready. Type SEND to authorize from your verified session.'
+          : 'Transfer preview ready. Review and confirm with your password.',
+        'info'
+      );
     } catch (err) {
       setWdPreview(null);
-      onNotify(err instanceof Error ? err.message : 'Withdrawal preview rejected.', 'error');
+      onNotify(err instanceof Error ? err.message : 'Transfer preview rejected.', 'error');
     } finally {
       setBusy(false);
     }
@@ -247,23 +265,32 @@ export function SmartWalletView({
     if (!wdPreview) return;
     setBusy(true);
     try {
-      const idemKey = `wd-${selectedNet.toLowerCase()}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+      const idemKey = `send-${selectedNet.toLowerCase()}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+      const isSso = wdPreview.authMethod === 'FIREBASE_REAUTH';
       const res = await api.executeWalletWithdrawal({
         network: selectedNet,
         recipientAddress: wdPreview.recipientAddress,
         asset: wdPreview.asset,
         amount: wdPreview.amount,
-        password: wdPassword,
+        password: isSso ? undefined : wdPassword,
+        confirmPhrase: isSso ? wdConfirmPhrase.trim().toUpperCase() : undefined,
         confirmWithdrawal: wdConfirmChecked,
         idempotencyKey: idemKey,
       });
       setDashboard(res.dashboard);
+      const sentSig = res.withdrawal?.txSignature;
       setWdPreview(null);
       setWdPassword('');
+      setWdConfirmPhrase('');
       setWdAmount('');
-      onNotify(`Withdrawal of ${wdPreview.amount} ${wdPreview.asset} completed.`, 'info');
+      onNotify(
+        sentSig && !sentSig.startsWith('paper-')
+          ? `Sent ${wdPreview.amount} ${wdPreview.asset} on ${selectedNet} (${sentSig.slice(0, 8)}…).`
+          : `Sent ${wdPreview.amount} ${wdPreview.asset} on ${selectedNet}.`,
+        'info'
+      );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Withdrawal execution blocked.', 'error');
+      onNotify(err instanceof Error ? err.message : 'Transfer execution blocked.', 'error');
     } finally {
       setBusy(false);
     }
@@ -464,8 +491,13 @@ export function SmartWalletView({
             )}
           </div>
           <p className="text-xs text-slate-300 max-w-3xl">
-            Every registered user owns an isolated native Solana Smart Wallet per network with separate Primary Custody and Restricted Trading Authority keypairs encrypted via <code className="text-amber-300">AES-256-GCM</code>.{' '}
-            <strong className="text-amber-200">Custodial Disclosure:</strong> server-decrypted hot-wallet signing for autonomous trading is custodial (never trustless self-custody). Delegated keys can only sign allowlisted Jupiter Perps instructions and cannot withdraw funds. Mainnet remains locked under <code className="text-amber-300">MAINNET_EXECUTION_LOCK=true</code>.
+            Every registered user owns an isolated native Solana Smart Wallet per network with separate Primary Custody and Restricted Trading Authority keypairs encrypted via <code className="text-[#14F195]">AES-256-GCM</code>.{' '}
+            <strong className="text-[#f472b6]">Custodial Disclosure:</strong> server-decrypted hot-wallet signing for autonomous trading is custodial (never trustless self-custody). Delegated keys can only sign allowlisted Jupiter Perps instructions and cannot withdraw funds.{' '}
+            {state.mainnetLock ? (
+              <>Mainnet remains locked under <code className="text-[#f472b6]">MAINNET_EXECUTION_LOCK=true</code>.</>
+            ) : (
+              <>Mainnet is enabled with hard <span className="text-[#14F195] font-medium">5x leverage</span>, <span className="text-[#14F195] font-medium">$10,000 notional cap</span>, daily drawdown shield, and kill switch.</>
+            )}
           </p>
         </div>
 
@@ -478,11 +510,11 @@ export function SmartWalletView({
                 onClick={() => setSelectedNet(net)}
                 className={`min-h-[34px] px-3 rounded-lg text-[11px] font-semibold cursor-pointer transition-colors ${
                   selectedNet === net
-                    ? net === 'PAPER'
-                      ? 'bg-amber-500/25 text-amber-200 border border-amber-400/35'
+                    ? net === 'MAINNET'
+                      ? 'bg-[#14F195] text-[#06060d] shadow-[0_0_12px_rgba(20,241,149,0.35)]'
                       : net === 'DEVNET'
-                      ? 'bg-sky-500/25 text-sky-200 border border-sky-400/35'
-                      : 'bg-red-500/20 text-red-200 border border-red-400/35'
+                      ? 'bg-[#9945FF] text-white shadow-[0_0_12px_rgba(153,69,255,0.4)]'
+                      : 'bg-gradient-to-r from-[#9945FF]/35 via-[#F43F9E]/30 to-[#14F195]/25 text-white border border-[#c084fc]/35'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
@@ -490,6 +522,15 @@ export function SmartWalletView({
               </button>
             ))}
           </div>
+          {selectedNet !== 'PAPER' && (
+            <span
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#14F195]/10 border border-[#14F195]/30 text-[10px] font-semibold text-[#14F195]"
+              title="On-chain balances auto-sync via backend worker and refresh every 30s"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-[#14F195] animate-pulse" />
+              Auto-Sync Live
+            </span>
+          )}
           <button
             type="button"
             onClick={() => void loadWallet()}
@@ -813,19 +854,19 @@ export function SmartWalletView({
                       </button>
                     </form>
 
-                    {/* Withdraw Funds (2-Step Re-Authenticated Flow) */}
+                    {/* Send SOL & Tokens (2-Step Re-Authenticated On-Chain Transfer) */}
                     <div className="glass-panel rounded-2xl p-5 space-y-4">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <ArrowUpRight className="w-4 h-4 text-amber-300" />
-                          <h3 className="text-sm font-semibold text-white">Withdraw Funds</h3>
+                          <ArrowUpRight className="w-4 h-4 text-[#14F195]" />
+                          <h3 className="text-sm font-semibold text-white">Send SOL &amp; Tokens</h3>
                         </div>
-                        <span className="text-[10px] font-semibold uppercase text-amber-300">
-                          Password Re-Auth Required
+                        <span className="text-[10px] font-semibold uppercase text-[#c084fc]">
+                          {state.auth.user?.source === 'FIREBASE' ? 'Verified SSO + SEND' : 'Password Re-Auth'}
                         </span>
                       </div>
                       <p className="text-xs text-slate-400">
-                        Delegated AI Autopilot sessions can never withdraw funds. Preview validates recipient address, network identity, locked collateral, and SOL gas reserve.
+                        Send SOL, USDC, USDT, WBTC, or WETH directly from your {wallet.network} Smart Wallet. Preview checks recipient address, genesis hash, SPL token account rent, locked collateral, and SOL gas reserve.
                       </p>
 
                       <form onSubmit={handlePreviewWithdrawal} className="space-y-3">
@@ -838,21 +879,34 @@ export function SmartWalletView({
                                 setWdAsset(e.target.value as SupportedCollateralSymbol);
                                 setWdPreview(null);
                               }}
-                              className="w-full min-h-[38px] rounded-xl bg-white/[0.05] border border-white/15 px-3 text-xs text-white"
+                              className="w-full min-h-[38px] rounded-xl bg-[#0d0c1d] border border-white/15 px-3 text-xs text-white"
                             >
-                              <option value="USDC">USDC (Max {summary.withdrawableByAsset.USDC})</option>
                               <option value="SOL">SOL (Max {summary.withdrawableByAsset.SOL})</option>
+                              <option value="USDC">USDC (Max {summary.withdrawableByAsset.USDC})</option>
                               <option value="USDT">USDT (Max {summary.withdrawableByAsset.USDT})</option>
                               <option value="WBTC">WBTC (Max {summary.withdrawableByAsset.WBTC})</option>
                               <option value="WETH">WETH (Max {summary.withdrawableByAsset.WETH})</option>
                             </select>
                           </label>
                           <label className="space-y-1 text-xs">
-                            <span className="text-slate-400">Amount</span>
+                            <div className="flex items-center justify-between">
+                              <span className="text-slate-400">Amount</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const max = summary.withdrawableByAsset[wdAsset] ?? 0;
+                                  setWdAmount(max > 0 ? String(max) : '');
+                                  setWdPreview(null);
+                                }}
+                                className="text-[10px] font-semibold text-[#14F195] hover:underline cursor-pointer"
+                              >
+                                MAX
+                              </button>
+                            </div>
                             <input
                               type="number"
                               step="any"
-                              min="0.0001"
+                              min="0.000001"
                               required
                               value={wdAmount}
                               onChange={(e) => {
@@ -881,35 +935,50 @@ export function SmartWalletView({
                         <button
                           type="submit"
                           disabled={busy}
-                          className="w-full min-h-[40px] rounded-xl bg-white/[0.08] hover:bg-white/[0.12] border border-white/15 text-xs font-semibold text-white cursor-pointer"
+                          className="w-full min-h-[40px] rounded-xl bg-gradient-to-r from-[#9945FF]/30 via-[#F43F9E]/25 to-[#14F195]/25 hover:from-[#9945FF]/40 hover:to-[#14F195]/35 border border-[#c084fc]/35 text-xs font-semibold text-white cursor-pointer"
                         >
-                          Step 1: Preview Withdrawal Transaction
+                          Step 1: Preview {wdAsset} Transfer
                         </button>
                       </form>
 
                       {wdPreview && (
-                        <div className="rounded-xl bg-amber-500/[0.07] border border-amber-400/30 p-3.5 space-y-3">
+                        <div className="rounded-xl bg-[#9945FF]/[0.09] border border-[#9945FF]/35 p-3.5 space-y-3">
                           <div className="text-xs space-y-1">
-                            <p className="font-semibold text-amber-200">Transaction Review Preview</p>
+                            <p className="font-semibold text-[#14F195]">Transfer Review Preview</p>
                             <p className="text-slate-300 font-mono text-[11px] break-all">
                               To: {wdPreview.recipientAddress}
                             </p>
                             <p className="text-slate-300">
-                              Amount: <strong className="text-white">{wdPreview.amount} {wdPreview.asset}</strong> · Network Fee: {wdPreview.estimatedNetworkFeeSol} SOL · Remaining SOL Reserve: {wdPreview.solGasReserveRemaining.toFixed(4)} SOL
+                              Amount: <strong className="text-white">{wdPreview.amount} {wdPreview.asset}</strong> · Est. Fee: {wdPreview.estimatedNetworkFeeSol} SOL · Reserve Left: {wdPreview.solGasReserveRemaining.toFixed(4)} SOL
                             </p>
+                            {wdPreview.requiresRecipientAtaCreation && (wdPreview.ataRentSol ?? 0) > 0 && (
+                              <p className="text-[#c084fc] text-[11px]">
+                                Includes up to {wdPreview.ataRentSol} SOL rent buffer if recipient needs a new {wdPreview.asset} token account (refunded automatically if it already exists).
+                              </p>
+                            )}
                             {wdPreview.mainnetLocked && (
                               <p className="text-red-300 font-medium">
                                 Blocked by MAINNET_EXECUTION_LOCK=true.
                               </p>
                             )}
                           </div>
-                          <input
-                            type="password"
-                            value={wdPassword}
-                            onChange={(e) => setWdPassword(e.target.value)}
-                            placeholder="Re-enter your account password to authorize"
-                            className="w-full min-h-[38px] rounded-xl bg-black/40 border border-white/15 px-3 text-xs text-white"
-                          />
+                          {wdPreview.authMethod === 'FIREBASE_REAUTH' ? (
+                            <input
+                              type="text"
+                              value={wdConfirmPhrase}
+                              onChange={(e) => setWdConfirmPhrase(e.target.value)}
+                              placeholder="Type SEND to confirm transfer"
+                              className="w-full min-h-[38px] rounded-xl bg-black/40 border border-white/15 px-3 text-xs text-white font-mono uppercase"
+                            />
+                          ) : (
+                            <input
+                              type="password"
+                              value={wdPassword}
+                              onChange={(e) => setWdPassword(e.target.value)}
+                              placeholder="Re-enter your account password to authorize"
+                              className="w-full min-h-[38px] rounded-xl bg-black/40 border border-white/15 px-3 text-xs text-white"
+                            />
+                          )}
                           <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                             <input
                               type="checkbox"
@@ -920,11 +989,18 @@ export function SmartWalletView({
                           </label>
                           <button
                             type="button"
-                            disabled={busy || !wdConfirmChecked || !wdPassword}
+                            disabled={
+                              busy ||
+                              !wdConfirmChecked ||
+                              wdPreview.mainnetLocked ||
+                              (wdPreview.authMethod === 'FIREBASE_REAUTH'
+                                ? wdConfirmPhrase.trim().toUpperCase() !== 'SEND'
+                                : !wdPassword)
+                            }
                             onClick={() => void handleExecuteWithdrawal()}
-                            className="w-full min-h-[40px] rounded-xl bg-amber-500/25 hover:bg-amber-500/35 disabled:opacity-40 border border-amber-400/40 text-xs font-semibold text-amber-100 cursor-pointer"
+                            className="w-full min-h-[40px] rounded-xl bg-[#14F195] hover:bg-[#10d986] disabled:opacity-40 text-xs font-semibold text-[#06060d] cursor-pointer"
                           >
-                            Step 2: Authorize & Execute Withdrawal
+                            Step 2: Sign &amp; Send {wdPreview.amount} {wdPreview.asset}
                           </button>
                         </div>
                       )}
@@ -1225,7 +1301,20 @@ export function SmartWalletView({
                                 <td className="py-2.5 pr-3 font-mono text-emerald-300">+{d.amount}</td>
                                 <td className="py-2.5 pr-3 font-mono text-slate-200">{fmtUsd(d.usdValueAtCredit)}</td>
                                 <td className="py-2.5 pr-3 text-slate-300">{d.confirmationStatus}</td>
-                                <td className="py-2.5 font-mono text-[11px] text-slate-400">{d.txSignature.slice(0, 22)}...</td>
+                                <td className="py-2.5 font-mono text-[11px] text-slate-400">
+                                  {d.txSignature && !d.txSignature.startsWith('paper-') && /^[1-9A-HJ-NP-Za-km-z]{32,100}$/.test(d.txSignature) ? (
+                                    <a
+                                      href={`https://solscan.io/tx/${encodeURIComponent(d.txSignature)}${wallet.network === 'DEVNET' ? '?cluster=devnet' : ''}`}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="text-[#14F195] hover:underline"
+                                    >
+                                      {d.txSignature.slice(0, 14)}… ↗
+                                    </a>
+                                  ) : (
+                                    `${d.txSignature.slice(0, 22)}...`
+                                  )}
+                                </td>
                               </tr>
                             ))
                           )}
@@ -1242,14 +1331,14 @@ export function SmartWalletView({
                             <th className="py-2 pr-3">Amount</th>
                             <th className="py-2 pr-3">Gas Fee (SOL)</th>
                             <th className="py-2 pr-3">Status</th>
-                            <th className="py-2">Recipient</th>
+                            <th className="py-2">Recipient / Tx</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-white/5">
                           {dashboard.history.withdrawals.length === 0 ? (
                             <tr>
                               <td colSpan={6} className="py-6 text-center text-slate-400">
-                                No withdrawals recorded yet.
+                                No sends or withdrawals recorded yet.
                               </td>
                             </tr>
                           ) : (
@@ -1257,10 +1346,24 @@ export function SmartWalletView({
                               <tr key={w.id}>
                                 <td className="py-2.5 pr-3 font-mono text-slate-300">{fmtDateTime(w.createdAt)}</td>
                                 <td className="py-2.5 pr-3 font-semibold text-white">{w.asset}</td>
-                                <td className="py-2.5 pr-3 font-mono text-amber-200">-{w.amount}</td>
+                                <td className="py-2.5 pr-3 font-mono text-[#f472b6]">-{w.amount}</td>
                                 <td className="py-2.5 pr-3 font-mono text-slate-300">{w.estimatedNetworkFeeSol}</td>
                                 <td className="py-2.5 pr-3 text-slate-200">{w.status}</td>
-                                <td className="py-2.5 font-mono text-[11px] text-slate-400">{w.recipientAddress.slice(0, 20)}...</td>
+                                <td className="py-2.5 font-mono text-[11px] text-slate-400">
+                                  <div>{w.recipientAddress.slice(0, 14)}…</div>
+                                  {w.txSignature && !w.txSignature.startsWith('paper-') && /^[1-9A-HJ-NP-Za-km-z]{32,100}$/.test(w.txSignature) ? (
+                                    <a
+                                      href={`https://solscan.io/tx/${encodeURIComponent(w.txSignature)}${wallet.network === 'DEVNET' ? '?cluster=devnet' : ''}`}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="text-[#14F195] hover:underline"
+                                    >
+                                      {w.txSignature.slice(0, 12)}… ↗
+                                    </a>
+                                  ) : w.txSignature ? (
+                                    <span className="text-slate-500">{w.txSignature.slice(0, 18)}…</span>
+                                  ) : null}
+                                </td>
                               </tr>
                             ))
                           )}

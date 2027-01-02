@@ -5,11 +5,13 @@ import {
   PublicKey,
   SystemProgram,
   Transaction,
+  TransactionInstruction,
 } from '@solana/web3.js';
 import { AuthService } from './auth.ts';
 import {
   DEFAULT_SOLANA_DEVNET_RPC_URL,
   DEFAULT_SOLANA_MAINNET_RPC_URL,
+  resolveMainnetExecutionLock,
   resolveNetworkRpcUrl,
   SOLANA_GENESIS_HASHES,
 } from './env.ts';
@@ -77,9 +79,115 @@ import {
 
 const JUPITER_SWAP_QUOTE_ORIGIN = 'https://lite-api.jup.ag';
 const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111';
+const SPL_TOKEN_PROGRAM_ID = new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
+const ASSOCIATED_TOKEN_PROGRAM_ID = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
 const BASE_SOL_TX_FEE = 0.000005; // 5,000 lamports
 const DEFAULT_PRIORITY_FEE_SOL = 0.00002; // 20,000 lamports
 const ATA_RENT_ESTIMATE_SOL = 0.00203928; // Standard SPL Token account rent exemption
+
+export async function deriveAssociatedTokenAddress(owner: PublicKey, mint: PublicKey): Promise<PublicKey> {
+  const [ata] = await PublicKey.findProgramAddress(
+    [Buffer.from(owner.toBytes()), Buffer.from(SPL_TOKEN_PROGRAM_ID.toBytes()), Buffer.from(mint.toBytes())],
+    ASSOCIATED_TOKEN_PROGRAM_ID
+  );
+  return ata;
+}
+
+export function createAssociatedTokenIdempotentInstruction(params: {
+  payer: PublicKey;
+  associatedToken: PublicKey;
+  owner: PublicKey;
+  mint: PublicKey;
+}): TransactionInstruction {
+  return new TransactionInstruction({
+    programId: ASSOCIATED_TOKEN_PROGRAM_ID,
+    keys: [
+      { pubkey: params.payer, isSigner: true, isWritable: true },
+      { pubkey: params.associatedToken, isSigner: false, isWritable: true },
+      { pubkey: params.owner, isSigner: false, isWritable: false },
+      { pubkey: params.mint, isSigner: false, isWritable: false },
+      { pubkey: new PublicKey(SYSTEM_PROGRAM_ID), isSigner: false, isWritable: false },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: Buffer.from([1]), // CreateIdempotent instruction
+  });
+}
+
+export function createSplTransferCheckedInstruction(params: {
+  source: PublicKey;
+  mint: PublicKey;
+  destination: PublicKey;
+  owner: PublicKey;
+  amountRaw: bigint;
+  decimals: number;
+}): TransactionInstruction {
+  const data = Buffer.alloc(10);
+  data.writeUInt8(12, 0); // TransferChecked instruction opcode
+  data.writeBigUInt64LE(params.amountRaw, 1);
+  data.writeUInt8(params.decimals, 9);
+  return new TransactionInstruction({
+    programId: SPL_TOKEN_PROGRAM_ID,
+    keys: [
+      { pubkey: params.source, isSigner: false, isWritable: true },
+      { pubkey: params.mint, isSigner: false, isWritable: false },
+      { pubkey: params.destination, isSigner: false, isWritable: true },
+      { pubkey: params.owner, isSigner: true, isWritable: false },
+    ],
+    data,
+  });
+}
+
+export async function buildSolOrSplTransferTransaction(params: {
+  sender: PublicKey;
+  recipient: PublicKey;
+  asset: SupportedCollateralSymbol;
+  mint: string;
+  decimals: number;
+  amount: number;
+  recentBlockhash: string;
+  createRecipientAta?: boolean;
+}): Promise<Transaction> {
+  const tx = new Transaction({
+    recentBlockhash: params.recentBlockhash as never,
+    feePayer: params.sender,
+  });
+  if (params.asset === 'SOL') {
+    tx.add(
+      SystemProgram.transfer({
+        fromPubkey: params.sender,
+        toPubkey: params.recipient,
+        lamports: Math.round(params.amount * LAMPORTS_PER_SOL),
+      })
+    );
+  } else {
+    const mintPk = new PublicKey(params.mint);
+    const sourceAta = await deriveAssociatedTokenAddress(params.sender, mintPk);
+    const destAta = await deriveAssociatedTokenAddress(params.recipient, mintPk);
+    if (params.createRecipientAta) {
+      tx.add(
+        createAssociatedTokenIdempotentInstruction({
+          payer: params.sender,
+          associatedToken: destAta,
+          owner: params.recipient,
+          mint: mintPk,
+        })
+      );
+    }
+    const scale = 10 ** params.decimals;
+    const rawAmount = BigInt(Math.round(params.amount * scale));
+    tx.add(
+      createSplTransferCheckedInstruction({
+        source: sourceAta,
+        mint: mintPk,
+        destination: destAta,
+        owner: params.sender,
+        amountRaw: rawAmount,
+        decimals: params.decimals,
+      })
+    );
+  }
+  return tx;
+}
 
 export interface OnChainTxLookupResult {
   found: boolean;
@@ -101,6 +209,21 @@ export interface OnChainBalanceLookupResult {
   error?: string;
 }
 
+export interface TransferPrepResult {
+  ok: boolean;
+  blockhash?: string;
+  lastValidBlockHeight?: number;
+  recipientAtaExists?: boolean;
+  genesisHash?: string | null;
+  error?: string;
+}
+
+export interface BroadcastTxResult {
+  ok: boolean;
+  txSignature?: string;
+  error?: string;
+}
+
 export interface SolanaWalletRpcClient {
   verifyAndFetchTransaction(params: {
     network: 'DEVNET' | 'MAINNET';
@@ -111,6 +234,18 @@ export interface SolanaWalletRpcClient {
     network: 'DEVNET' | 'MAINNET';
     walletAddress: string;
   }): Promise<OnChainBalanceLookupResult>;
+  prepareTransferContext?(params: {
+    network: 'DEVNET' | 'MAINNET';
+    mint: string;
+    isNativeSol: boolean;
+    recipientAddress: string;
+  }): Promise<TransferPrepResult>;
+  broadcastAndConfirmTransaction?(params: {
+    network: 'DEVNET' | 'MAINNET';
+    signedTxBase64: string;
+    blockhash: string;
+    lastValidBlockHeight: number;
+  }): Promise<BroadcastTxResult>;
 }
 
 function getRpcEndpointForCluster(network: 'DEVNET' | 'MAINNET'): string {
@@ -348,6 +483,86 @@ export class LiveSolanaWalletRpcClient implements SolanaWalletRpcClient {
       return {
         ok: false,
         error: err instanceof Error ? err.message : 'Unable to fetch on-chain wallet balances.',
+      };
+    }
+  }
+
+  async prepareTransferContext(params: {
+    network: 'DEVNET' | 'MAINNET';
+    mint: string;
+    isNativeSol: boolean;
+    recipientAddress: string;
+  }): Promise<TransferPrepResult> {
+    const rpcUrl = getRpcEndpointForCluster(params.network);
+    const conn = new Connection(rpcUrl, 'confirmed');
+    const idCheck = await this.verifyClusterIdentity(conn, params.network);
+    if (!idCheck.valid) {
+      return {
+        ok: false,
+        error: idCheck.error ?? `Cluster genesis hash mismatch for ${params.network}.`,
+      };
+    }
+    try {
+      const latest = await conn.getLatestBlockhash('confirmed');
+      let recipientAtaExists = true;
+      if (!params.isNativeSol) {
+        const destAta = await deriveAssociatedTokenAddress(
+          new PublicKey(params.recipientAddress),
+          new PublicKey(params.mint)
+        );
+        const info = await conn.getAccountInfo(destAta, 'confirmed');
+        recipientAtaExists = Boolean(info);
+      }
+      return {
+        ok: true,
+        blockhash: latest.blockhash,
+        lastValidBlockHeight: Number(latest.lastValidBlockHeight),
+        recipientAtaExists,
+        genesisHash: idCheck.actualGenesisHash,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to prepare on-chain transfer context.',
+      };
+    }
+  }
+
+  async broadcastAndConfirmTransaction(params: {
+    network: 'DEVNET' | 'MAINNET';
+    signedTxBase64: string;
+    blockhash: string;
+    lastValidBlockHeight: number;
+  }): Promise<BroadcastTxResult> {
+    const rpcUrl = getRpcEndpointForCluster(params.network);
+    const conn = new Connection(rpcUrl, 'confirmed');
+    const idCheck = await this.verifyClusterIdentity(conn, params.network);
+    if (!idCheck.valid) {
+      return {
+        ok: false,
+        error: idCheck.error ?? `Cluster genesis hash mismatch for ${params.network}.`,
+      };
+    }
+    try {
+      const raw = Buffer.from(params.signedTxBase64, 'base64');
+      const sig = await conn.sendRawTransaction(raw, {
+        skipPreflight: false,
+        preflightCommitment: 'confirmed',
+        maxRetries: 3n,
+      });
+      const confirmation = await conn.confirmTransaction(sig, 'confirmed');
+      if (confirmation.value?.err) {
+        return {
+          ok: false,
+          txSignature: sig,
+          error: `On-chain transaction failed: ${JSON.stringify(confirmation.value.err)}`,
+        };
+      }
+      return { ok: true, txSignature: sig };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to broadcast Solana transaction.',
       };
     }
   }
@@ -1071,6 +1286,89 @@ export class SmartWalletService {
     });
 
     return { ok: true, status: 200, balances: res.balances };
+  }
+
+  /**
+   * Automatically synchronizes live on-chain balances for all active non-simulated
+   * Smart Wallets on the specified live network (DEVNET or MAINNET).
+   * Writes an audit log only when a wallet balance changes or an RPC error occurs.
+   */
+  async syncAllActiveWalletsForNetwork(
+    network: NetworkMode
+  ): Promise<{ synced: number; updated: number; errors: number }> {
+    if (network === 'PAPER') {
+      return { synced: 0, updated: 0, errors: 0 };
+    }
+    const ws = this.getWalletState();
+    const targets = ws.wallets.filter(
+      (w) => w.network === network && w.status === 'ACTIVE' && !w.simulated
+    );
+    let synced = 0;
+    let updated = 0;
+    let errors = 0;
+
+    for (const wallet of targets) {
+      try {
+        const prev = wallet.balances;
+        const res = await this.rpcClient.fetchWalletBalances({
+          network,
+          walletAddress: wallet.publicKey,
+        });
+        const now = Date.now();
+        if (!res.ok || !res.balances) {
+          errors += 1;
+          this.store.mutate((s) => {
+            const state = s.userWalletsState ?? createEmptyMultiUserWalletState();
+            s.userWalletsState = state;
+            const target = state.wallets.find((w) => w.id === wallet.id);
+            if (target) {
+              target.lastSyncError = res.error ?? 'Auto-sync RPC failure.';
+              target.updatedAt = now;
+            }
+          });
+          continue;
+        }
+        const next = res.balances;
+        const changed =
+          Math.abs(prev.SOL - next.SOL) > 1e-8 ||
+          Math.abs(prev.USDC - next.USDC) > 1e-6 ||
+          Math.abs(prev.USDT - next.USDT) > 1e-6 ||
+          Math.abs(prev.WBTC - next.WBTC) > 1e-8 ||
+          Math.abs(prev.WETH - next.WETH) > 1e-8;
+        synced += 1;
+        if (changed) updated += 1;
+
+        this.store.mutate((s) => {
+          const state = s.userWalletsState ?? createEmptyMultiUserWalletState();
+          s.userWalletsState = state;
+          const target = state.wallets.find((w) => w.id === wallet.id);
+          if (target) {
+            target.balances = { ...next };
+            target.lastSyncedAt = now;
+            target.lastSyncError = null;
+            target.updatedAt = now;
+          }
+          const wnet = state.walletNetworks.find((n) => n.walletId === wallet.id);
+          if (wnet && res.genesisHash) {
+            wnet.genesisHashVerified = res.genesisHash;
+            wnet.lastVerifiedAt = now;
+          }
+          if (changed) {
+            this.appendWalletAudit(state, {
+              walletId: wallet.id,
+              userId: wallet.userId,
+              network,
+              category: 'BALANCE_SYNC',
+              severity: 'INFO',
+              message: `Auto-synced ${network} balances: ${next.SOL} SOL, ${next.USDC} USDC.`,
+            });
+          }
+        });
+      } catch {
+        errors += 1;
+      }
+    }
+    return { synced, updated, errors };
   }
 
   /**
@@ -1948,7 +2246,7 @@ export class SmartWalletService {
       };
     }
 
-    // Build deterministic unsigned SOL transfer transaction preview for SOL withdrawals
+    // Build deterministic unsigned SOL or SPL Token transfer transaction preview
     let unsignedTxBase64: string | null = null;
     try {
       if (params.asset === 'SOL') {
@@ -1971,6 +2269,10 @@ export class SmartWalletService {
       unsignedTxBase64 = null;
     }
 
+    const ataRentSol = params.asset !== 'SOL' && params.network !== 'PAPER' ? ATA_RENT_ESTIMATE_SOL : 0;
+    const mainnetLocked = params.network === 'MAINNET' && resolveMainnetExecutionLock();
+    const authMethod = actor.source === 'FIREBASE' ? 'FIREBASE_REAUTH' : 'PASSWORD';
+
     this.store.mutate((s) => {
       const ws = s.userWalletsState ?? createEmptyMultiUserWalletState();
       s.userWalletsState = ws;
@@ -1980,7 +2282,7 @@ export class SmartWalletService {
         network: params.network,
         category: 'WITHDRAWAL_PREVIEW',
         severity: 'INFO',
-        message: `Previewed withdrawal of ${amount} ${params.asset} to ${recipientPk.toBase58().slice(0, 8)}... on ${params.network}.`,
+        message: `Previewed send of ${amount} ${params.asset} to ${recipientPk.toBase58().slice(0, 8)}... on ${params.network}.`,
       });
     });
 
@@ -1997,10 +2299,13 @@ export class SmartWalletService {
         amount,
         availableBalance: wallet.balances[params.asset],
         withdrawableMax: maxAllowed,
-        estimatedNetworkFeeSol: gas.totalRequiredGasSol,
-        solGasReserveRemaining: gas.remainingSolAfterTx,
-        mainnetLocked: params.network === 'MAINNET',
-        requiresPasswordConfirmation: true,
+        estimatedNetworkFeeSol: Number((gas.totalRequiredGasSol + ataRentSol).toFixed(8)),
+        solGasReserveRemaining: Number(Math.max(0, gas.remainingSolAfterTx - ataRentSol).toFixed(8)),
+        mainnetLocked,
+        requiresPasswordConfirmation: authMethod === 'PASSWORD',
+        authMethod,
+        requiresRecipientAtaCreation: params.asset !== 'SOL' && params.network !== 'PAPER',
+        ataRentSol,
         unsignedTxBase64,
       },
     };
@@ -2021,7 +2326,8 @@ export class SmartWalletService {
       recipientAddress: string;
       asset: SupportedCollateralSymbol;
       amount: number;
-      password: string;
+      password?: string;
+      confirmPhrase?: string;
       confirmWithdrawal: boolean;
       idempotencyKey: string;
       fromDelegatedSession?: boolean;
@@ -2068,8 +2374,15 @@ export class SmartWalletService {
       };
     }
 
-    // Separate user password re-authentication check
-    if (!this.auth.verifyUserPassword(actor, params.password)) {
+    // Separate user authorization check:
+    // - Password accounts strictly verify password hash.
+    // - Verified Google/Firebase SSO accounts require explicit typed SEND confirmation phrase.
+    const isFirebaseSso = actor.source === 'FIREBASE';
+    const authOk = isFirebaseSso
+      ? actor.emailVerified !== false && (params.confirmPhrase ?? '').trim().toUpperCase() === 'SEND'
+      : this.auth.verifyUserPassword(actor, params.password ?? '');
+
+    if (!authOk) {
       const wallet = this.getUserWalletForNetwork(actor.id, params.network);
       this.store.mutate((s) => {
         const ws = s.userWalletsState ?? createEmptyMultiUserWalletState();
@@ -2080,14 +2393,18 @@ export class SmartWalletService {
           network: params.network,
           category: 'WITHDRAWAL_BLOCKED',
           severity: 'WARN',
-          message: `Withdrawal authorization rejected: invalid password re-verification for user ${actor.username}.`,
+          message: isFirebaseSso
+            ? `Send authorization rejected: missing SEND confirmation phrase or unverified SSO email for ${actor.username}.`
+            : `Withdrawal authorization rejected: invalid password re-verification for user ${actor.username}.`,
         });
       });
       return {
         ok: false,
         status: 401,
         code: 'WITHDRAWAL_AUTH_FAILED',
-        error: 'Invalid password confirmation. Separate authenticated user authorization is required to withdraw funds.',
+        error: isFirebaseSso
+          ? 'Please type SEND to confirm this transfer from your verified Google/Firebase session.'
+          : 'Invalid password confirmation. Separate authenticated user authorization is required to send funds.',
       };
     }
 
@@ -2110,8 +2427,8 @@ export class SmartWalletService {
     const now = Date.now();
     const wallet = this.getUserWalletForNetwork(actor.id, params.network)!;
 
-    // Enforce MAINNET_EXECUTION_LOCK=true
-    if (params.network === 'MAINNET') {
+    // Enforce MAINNET_EXECUTION_LOCK=true when enabled by configuration
+    if (params.network === 'MAINNET' && resolveMainnetExecutionLock()) {
       const blockedRec: WalletWithdrawalRecord = {
         id: `wd-${crypto.randomBytes(5).toString('hex')}`,
         idempotencyKey: idemKey,
@@ -2125,7 +2442,7 @@ export class SmartWalletService {
         estimatedNetworkFeeSol: preview.estimatedNetworkFeeSol,
         status: 'BLOCKED',
         txSignature: null,
-        error: 'MAINNET_EXECUTION_LOCK=true blocks Mainnet withdrawal broadcast until independent security audit and owner unlock.',
+        error: 'MAINNET_EXECUTION_LOCK=true blocks Mainnet transfers until owner unlock.',
         userReauthenticatedAt: now,
         createdAt: now,
         updatedAt: now,
@@ -2140,7 +2457,7 @@ export class SmartWalletService {
           network: params.network,
           category: 'WITHDRAWAL_BLOCKED',
           severity: 'BLOCKED',
-          message: `Mainnet withdrawal blocked by MAINNET_EXECUTION_LOCK=true (${preview.amount} ${params.asset}).`,
+          message: `Mainnet transfer blocked by MAINNET_EXECUTION_LOCK=true (${preview.amount} ${params.asset}).`,
         });
       });
       return {
@@ -2164,6 +2481,43 @@ export class SmartWalletService {
               k.keyRole === 'PRIMARY_OWNER'
           ) ?? null;
 
+    const tokenSpec = VERIFIED_TOKEN_MINTS[params.network][params.asset];
+    let serializedForSigning =
+      preview.unsignedTxBase64 ??
+      Buffer.from('paper-withdraw-placeholder-00000000000000000000').toString('base64');
+    let livePrep: TransferPrepResult | null = null;
+
+    // On live Solana clusters (DEVNET/MAINNET), verify genesis hash, fetch fresh blockhash,
+    // and check recipient ATA existence before signing and broadcasting.
+    if (params.network !== 'PAPER' && this.rpcClient.prepareTransferContext) {
+      livePrep = await this.rpcClient.prepareTransferContext({
+        network: params.network,
+        mint: tokenSpec.mint,
+        isNativeSol: tokenSpec.isNativeSol,
+        recipientAddress: preview.recipientAddress,
+      });
+      if (!livePrep.ok || !livePrep.blockhash) {
+        return {
+          ok: false,
+          status: 502,
+          code: 'RPC_PREPARE_FAILED',
+          error: livePrep.error ?? `Unable to prepare ${params.network} transaction blockhash.`,
+        };
+      }
+      const liveTx = await buildSolOrSplTransferTransaction({
+        sender: new PublicKey(wallet.publicKey),
+        recipient: new PublicKey(preview.recipientAddress),
+        asset: params.asset,
+        mint: tokenSpec.mint,
+        decimals: tokenSpec.decimals,
+        amount: preview.amount,
+        recentBlockhash: livePrep.blockhash,
+        createRecipientAta: !tokenSpec.isNativeSol && !livePrep.recipientAtaExists,
+      });
+      const rawUnsigned = await liveTx.serialize({ requireAllSignatures: false, verifySignatures: false });
+      serializedForSigning = Buffer.from(rawUnsigned).toString('base64');
+    }
+
     const provider = params.network === 'PAPER' ? this.paperProvider : this.liveProvider;
     const signRes = await provider.signUserWithdrawal({
       userId: actor.id,
@@ -2175,7 +2529,7 @@ export class SmartWalletService {
       recipientAddress: preview.recipientAddress,
       asset: params.asset,
       amount: preview.amount,
-      serializedTxBase64: preview.unsignedTxBase64 ?? Buffer.from('paper-withdraw-placeholder-00000000000000000000').toString('base64'),
+      serializedTxBase64: serializedForSigning,
     });
 
     if (!signRes.ok) {
@@ -2187,10 +2541,65 @@ export class SmartWalletService {
       };
     }
 
-    const txSig =
-      params.network === 'PAPER'
-        ? `paper-wd-${crypto.randomBytes(12).toString('hex')}`
-        : `devnet-signed-${signRes.providerActivityId ?? crypto.randomBytes(8).toString('hex')}`;
+    let txSig: string;
+    if (params.network === 'PAPER') {
+      txSig = `paper-send-${crypto.randomBytes(12).toString('hex')}`;
+    } else if (
+      this.rpcClient.broadcastAndConfirmTransaction &&
+      livePrep?.blockhash &&
+      livePrep?.lastValidBlockHeight !== undefined &&
+      signRes.signedTransactionBase64
+    ) {
+      const bcast = await this.rpcClient.broadcastAndConfirmTransaction({
+        network: params.network,
+        signedTxBase64: signRes.signedTransactionBase64,
+        blockhash: livePrep.blockhash,
+        lastValidBlockHeight: livePrep.lastValidBlockHeight,
+      });
+      if (!bcast.ok || !bcast.txSignature) {
+        const failedRec: WalletWithdrawalRecord = {
+          id: `wd-${crypto.randomBytes(5).toString('hex')}`,
+          idempotencyKey: idemKey,
+          walletId: wallet.id,
+          userId: actor.id,
+          network: params.network,
+          recipientAddress: preview.recipientAddress,
+          asset: params.asset,
+          mint: preview.mint,
+          amount: preview.amount,
+          estimatedNetworkFeeSol: preview.estimatedNetworkFeeSol,
+          status: 'FAILED',
+          txSignature: bcast.txSignature ?? null,
+          error: bcast.error ?? 'On-chain broadcast failed.',
+          userReauthenticatedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.store.mutate((s) => {
+          const ws = s.userWalletsState ?? createEmptyMultiUserWalletState();
+          s.userWalletsState = ws;
+          ws.withdrawals.push(failedRec);
+          this.appendWalletAudit(ws, {
+            walletId: wallet.id,
+            userId: actor.id,
+            network: params.network,
+            category: 'WITHDRAWAL_BLOCKED',
+            severity: 'WARN',
+            message: `On-chain send failed (${preview.amount} ${params.asset}): ${failedRec.error}`,
+          });
+        });
+        return {
+          ok: false,
+          status: 502,
+          code: 'BROADCAST_FAILED',
+          withdrawal: failedRec,
+          error: failedRec.error ?? 'On-chain broadcast failed.',
+        };
+      }
+      txSig = bcast.txSignature;
+    } else {
+      txSig = `devnet-signed-${signRes.providerActivityId ?? crypto.randomBytes(8).toString('hex')}`;
+    }
 
     const wdRecord: WalletWithdrawalRecord = {
       id: `wd-${crypto.randomBytes(5).toString('hex')}`,
@@ -2237,7 +2646,11 @@ export class SmartWalletService {
       amount: preview.amount,
       usdValue: Number((preview.amount * this.priceLookup(params.asset)).toFixed(4)),
       networkFeeSol: preview.estimatedNetworkFeeSol,
-      programIds: [params.asset === 'SOL' ? SYSTEM_PROGRAM_ID : 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'],
+      programIds: [
+        params.asset === 'SOL'
+          ? SYSTEM_PROGRAM_ID
+          : 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+      ],
       idempotencyKey: idemKey,
       error: null,
       createdAt: now,
@@ -2261,10 +2674,15 @@ export class SmartWalletService {
         network: params.network,
         category: 'WITHDRAWAL_SUBMITTED',
         severity: 'INFO',
-        message: `Executed user-authorized withdrawal of ${preview.amount} ${params.asset} to ${preview.recipientAddress.slice(0, 8)}... (${params.network}).`,
+        message: `Sent ${preview.amount} ${params.asset} to ${preview.recipientAddress.slice(0, 8)}... (${params.network}).`,
         data: { withdrawalId: wdRecord.id, txSignature: txSig, networkFeeSol: preview.estimatedNetworkFeeSol },
       });
     });
+
+    // Trigger immediate live balance re-sync on DEVNET/MAINNET after confirmation
+    if (params.network !== 'PAPER') {
+      void this.syncWalletBalances(actor, params.network).catch(() => {});
+    }
 
     return { ok: true, status: 201, withdrawal: wdRecord };
   }

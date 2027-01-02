@@ -18,10 +18,19 @@ import {
   resolveMainnetExecutionLock,
   validateEnvironment,
 } from '../server/env.ts';
+import { Keypair, PublicKey, Transaction } from '@solana/web3.js';
 import { JupiterPerpsAdapter } from '../server/jupiter.ts';
 import { NetworkController, verifyClusterGenesisHash } from '../server/network.ts';
-import { DurableStore, createDefaultState } from '../server/store.ts';
+import { decodeSerializedTransactionPrograms } from '../server/signer.ts';
+import { DurableStore, createDefaultState, createEmptyMultiUserWalletState } from '../server/store.ts';
 import { Candle, JUPITER_PERPS_PROGRAM_ID, MarketSnapshot } from '../server/types.ts';
+import { NativeSolanaWalletProvider } from '../server/walletProvider.ts';
+import {
+  SmartWalletService,
+  buildSolOrSplTransferTransaction,
+  deriveAssociatedTokenAddress,
+} from '../server/walletService.ts';
+import { VERIFIED_TOKEN_MINTS } from '../server/walletTypes.ts';
 import {
   parseDashboardCache,
   sanitizeDashboardForCache,
@@ -379,5 +388,235 @@ describe('V1.6.0 Stable Release — Native Jupiter Smart AI, All-3-Network Suppo
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('resolves active Smart Wallet pubkeys for reconciliation, returns idle watch-only without error when unconfigured, and switches networks safely while RUNNING with 0 open positions', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gods-reconcile-fix-'));
+    try {
+      const store = new DurableStore(path.join(tmpDir, 'state.json'));
+      const netCtrl = new NetworkController(store);
+
+      // No env signer & no Smart Wallet: reconciliation returns clean idle watch-only (no ERROR)
+      const jupiter = new JupiterPerpsAdapter();
+      const emptyRecon = await jupiter.reconcilePositionsAgainstJupiter({
+        network: 'MAINNET',
+        walletPubkey: null,
+        localPositions: [],
+        pendingRequests: [],
+      });
+      assert.equal(emptyRecon.error, null, 'Empty watch-only reconciliation with 0 open positions must not emit error');
+      assert.equal(emptyRecon.discrepancies.length, 0);
+
+      // Provisioned non-simulated MAINNET Smart Wallet is picked up automatically by NetworkController
+      const testPubkey = '3hMWj3vU3L9K4sQ9rS5nH8pX2mN6wZ1vB4cD7eF9Wcdu';
+      store.mutate((s) => {
+        const ws = s.userWalletsState ?? createEmptyMultiUserWalletState();
+        s.userWalletsState = ws;
+        ws.wallets.push({
+          id: 'wlt-mainnet-test',
+          userId: 'usr-owner',
+          username: 'gxqstudio@gmail.com',
+          network: 'MAINNET',
+          provider: 'NATIVE',
+          providerSubOrgId: 'suborg-test',
+          providerWalletId: 'pw-test',
+          publicKey: testPubkey,
+          tradingAuthorityPublicKey: testPubkey,
+          allocatedTradingCapitalUsd: 100,
+          encryptionVersion: 1,
+          simulated: false,
+          status: 'ACTIVE',
+          balances: { SOL: 0.01, USDC: 0, USDT: 0, WBTC: 0, WETH: 0 },
+          lockedCollateralUsd: 0,
+          minSolGasReserve: 0.01,
+          autoReinvestProfits: false,
+          autopilotEnabled: true,
+          directionMode: 'BOTH',
+          lastSyncedAt: null,
+          lastSyncError: null,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+        s.config.status = 'RUNNING';
+      });
+
+      assert.equal(netCtrl.getWalletPubkeyForNetwork('MAINNET'), testPubkey);
+      assert.equal(netCtrl.getPublicStatus().mainnetWalletConfigured, true);
+
+      // Switching networks while Autopilot is RUNNING with 0 open positions succeeds and safely pauses Autopilot
+      const switchCheck = netCtrl.canSwitchNetwork();
+      assert.equal(switchCheck.allowed, true, `Switch should be allowed with 0 open positions, got: ${switchCheck.reason}`);
+      const sw = netCtrl.switchNetwork('MAINNET', 'regression-test');
+      assert.equal(sw.ok, true);
+      assert.equal(netCtrl.getActiveNetwork(), 'MAINNET');
+      assert.equal(store.getState().config.status, 'PAUSED', 'Switching networks must safely pause Autopilot');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('builds valid SOL & SPL Token TransferChecked transactions, enforces transfer-only allowlist & MAINNET_EXECUTION_LOCK, and auto-syncs live wallets without audit spam', async () => {
+    const sender = (await Keypair.generate()).publicKey;
+    const recipient = (await Keypair.generate()).publicKey;
+    const blockhash = '11111111111111111111111111111111';
+
+    // 1. SOL transfer transaction decodes cleanly to System Program only
+    const solTx = await buildSolOrSplTransferTransaction({
+      sender,
+      recipient,
+      asset: 'SOL',
+      mint: VERIFIED_TOKEN_MINTS.MAINNET.SOL.mint,
+      decimals: 9,
+      amount: 0.25,
+      recentBlockhash: blockhash,
+    });
+    const solRaw = await solTx.serialize({ requireAllSignatures: false, verifySignatures: false });
+    const solDecoded = decodeSerializedTransactionPrograms(Buffer.from(solRaw).toString('base64'));
+    assert.equal(solDecoded.ok, true);
+    assert.deepEqual(solDecoded.programIds, ['11111111111111111111111111111111']);
+
+    // 2. SPL USDC transfer with CreateIdempotent ATA decodes cleanly to ATA + SPL Token programs
+    const usdcTx = await buildSolOrSplTransferTransaction({
+      sender,
+      recipient,
+      asset: 'USDC',
+      mint: VERIFIED_TOKEN_MINTS.MAINNET.USDC.mint,
+      decimals: 6,
+      amount: 42.5,
+      recentBlockhash: blockhash,
+      createRecipientAta: true,
+    });
+    const usdcRaw = await usdcTx.serialize({ requireAllSignatures: false, verifySignatures: false });
+    const usdcDecoded = decodeSerializedTransactionPrograms(Buffer.from(usdcRaw).toString('base64'));
+    assert.equal(usdcDecoded.ok, true);
+    assert.ok(usdcDecoded.programIds.includes('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'));
+    assert.ok(usdcDecoded.programIds.includes('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'));
+    const expectedAta = await deriveAssociatedTokenAddress(recipient, new PublicKey(VERIFIED_TOKEN_MINTS.MAINNET.USDC.mint));
+    assert.ok(PublicKey.isOnCurve(expectedAta.toBytes()) === false, 'Derived ATA must be a valid PDA off-curve');
+
+    // 3. Withdrawal signer rejects arbitrary non-transfer programs (even on unlocked networks)
+    const rogueTx = new Transaction({ recentBlockhash: blockhash as never, feePayer: sender }).add({
+      programId: new PublicKey(JUPITER_PERPS_PROGRAM_ID),
+      keys: [{ pubkey: sender, isSigner: true, isWritable: true }],
+      data: Buffer.from([0xaa, 0xbb]),
+    });
+    const rogueRaw = await rogueTx.serialize({ requireAllSignatures: false, verifySignatures: false });
+    const provider = new NativeSolanaWalletProvider();
+    const prevLock = process.env.MAINNET_EXECUTION_LOCK;
+    try {
+      delete process.env.MAINNET_EXECUTION_LOCK;
+      const rejectedProg = await provider.signUserWithdrawal({
+        userId: 'usr-1',
+        subOrgId: 'sub-1',
+        walletId: 'wal-1',
+        walletAddress: sender.toBase58(),
+        primaryOwnerKeyRecord: null,
+        network: 'MAINNET',
+        recipientAddress: recipient.toBase58(),
+        asset: 'SOL',
+        amount: 0.1,
+        serializedTxBase64: Buffer.from(rogueRaw).toString('base64'),
+      });
+      assert.equal(rejectedProg.ok, false);
+      assert.equal(rejectedProg.code, 'WITHDRAWAL_PROGRAM_NOT_ALLOWLISTED');
+
+      // 4. Setting MAINNET_EXECUTION_LOCK=true re-locks Mainnet withdrawal signing immediately
+      process.env.MAINNET_EXECUTION_LOCK = 'true';
+      const lockedRes = await provider.signUserWithdrawal({
+        userId: 'usr-1',
+        subOrgId: 'sub-1',
+        walletId: 'wal-1',
+        walletAddress: sender.toBase58(),
+        primaryOwnerKeyRecord: null,
+        network: 'MAINNET',
+        recipientAddress: recipient.toBase58(),
+        asset: 'SOL',
+        amount: 0.1,
+        serializedTxBase64: Buffer.from(solRaw).toString('base64'),
+      });
+      assert.equal(lockedRes.ok, false);
+      assert.equal(lockedRes.code, 'MAINNET_EXECUTION_LOCKED');
+    } finally {
+      if (prevLock === undefined) delete process.env.MAINNET_EXECUTION_LOCK;
+      else process.env.MAINNET_EXECUTION_LOCK = prevLock;
+    }
+
+    // 5. Automated wallet sync updates changed balances and emits zero audit noise when unchanged
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gods-autosync-'));
+    try {
+      const store = new DurableStore(path.join(tmpDir, 'state.json'));
+      const auth = new AuthService(store);
+      let mockSol = 1.25;
+      const service = new SmartWalletService({
+        store,
+        provider,
+        auth,
+        rpcClient: {
+          verifyAndFetchTransaction: async () => ({
+            found: false,
+            finalized: false,
+            err: null,
+            slot: null,
+            fromAddress: null,
+            solDeltaLamports: 0,
+            splDeltasByMint: {},
+            genesisHashValid: true,
+            genesisHash: SOLANA_GENESIS_HASHES.MAINNET,
+            error: null,
+          }),
+          fetchWalletBalances: async () => ({
+            ok: true,
+            genesisHash: SOLANA_GENESIS_HASHES.MAINNET,
+            balances: { SOL: mockSol, USDC: 100, USDT: 0, WBTC: 0, WETH: 0 },
+          }),
+        },
+        priceLookup: (sym) => (sym === 'SOL' ? 150 : 1),
+      });
+
+      store.mutate((s) => {
+        const ws = s.userWalletsState ?? createEmptyMultiUserWalletState();
+        s.userWalletsState = ws;
+        ws.wallets.push({
+          id: 'wlt-sync-1',
+          userId: 'usr-sync',
+          username: 'gxqstudio@gmail.com',
+          network: 'MAINNET',
+          provider: 'NATIVE',
+          providerSubOrgId: 'sub-sync',
+          providerWalletId: 'pw-sync',
+          publicKey: sender.toBase58(),
+          tradingAuthorityPublicKey: sender.toBase58(),
+          allocatedTradingCapitalUsd: 100,
+          encryptionVersion: 1,
+          simulated: false,
+          status: 'ACTIVE',
+          balances: { SOL: 0.5, USDC: 0, USDT: 0, WBTC: 0, WETH: 0 },
+          lockedCollateralUsd: 0,
+          minSolGasReserve: 0.01,
+          autoReinvestProfits: false,
+          autopilotEnabled: false,
+          directionMode: 'BOTH',
+          lastSyncedAt: null,
+          lastSyncError: null,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+      });
+
+      const r1 = await service.syncAllActiveWalletsForNetwork('MAINNET');
+      assert.deepEqual(r1, { synced: 1, updated: 1, errors: 0 });
+      const auditAfterChange = store.getState().userWalletsState?.auditEvents.length ?? 0;
+      assert.equal(auditAfterChange, 1);
+      assert.equal(store.getState().userWalletsState?.wallets[0].balances.SOL, 1.25);
+      assert.equal(store.getState().userWalletsState?.wallets[0].balances.USDC, 100);
+
+      // Second sync with unchanged balance records zero duplicate audit spam
+      const r2 = await service.syncAllActiveWalletsForNetwork('MAINNET');
+      assert.deepEqual(r2, { synced: 1, updated: 0, errors: 0 });
+      assert.equal(store.getState().userWalletsState?.auditEvents.length ?? 0, 1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
+
 

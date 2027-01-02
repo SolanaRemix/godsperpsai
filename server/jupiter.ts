@@ -685,6 +685,7 @@ export class JupiterPerpsAdapter {
         : [];
 
     if (!params.walletPubkey) {
+      const needsOnChainCheck = onChainLocal.length > 0 || pendingSigs.length > 0;
       return {
         checkedAt,
         network: params.network,
@@ -701,7 +702,7 @@ export class JupiterPerpsAdapter {
         checkedPdas: [],
         resolvedSignatures,
         error:
-          params.network === 'PAPER'
+          params.network === 'PAPER' || !needsOnChainCheck
             ? null
             : `No ${targetCluster} signer public key configured for on-chain reconciliation.`,
       };

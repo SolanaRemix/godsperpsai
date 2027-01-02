@@ -207,11 +207,15 @@ export function OnboardingWizard({
     },
     {
       num: 13,
-      title: 'Complete independent execution certification before live authorization',
-      detail: allGatesPassed
-        ? 'All release gates independently verified.'
-        : 'MAINNET_EXECUTION_LOCK=true remains enforced until all 12 release gates and security audit pass.',
-      done: allGatesPassed,
+      title: state.mainnetLock
+        ? 'Complete independent execution certification before live authorization'
+        : 'Verify Mainnet capital-protection guardrails',
+      detail: state.mainnetLock
+        ? allGatesPassed
+          ? 'All release gates independently verified.'
+          : 'MAINNET_EXECUTION_LOCK=true remains enforced until all 12 release gates and security audit pass.'
+        : 'Solana Mainnet is enabled with hard 5x leverage cap, $10,000 notional ceiling, daily drawdown shield, genesis-hash verification, and emergency kill switch.',
+      done: !state.mainnetLock || allGatesPassed,
       actionLabel: 'View Release Gates',
       onAction: () => {
         onClose();

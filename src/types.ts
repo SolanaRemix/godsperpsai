@@ -439,7 +439,7 @@ export interface AuthUserPublic {
   createdAt: number;
   lastLoginAt: number | null;
   active: boolean;
-  source: 'ENV' | 'DB_CLAIMED';
+  source: 'ENV' | 'DB_CLAIMED' | 'FIREBASE';
 }
 
 export interface AuthStatusPublic {
@@ -1039,7 +1039,10 @@ export interface WithdrawalPreview {
   estimatedNetworkFeeSol: number;
   solGasReserveRemaining: number;
   mainnetLocked: boolean;
-  requiresPasswordConfirmation: true;
+  requiresPasswordConfirmation: boolean;
+  authMethod?: 'PASSWORD' | 'FIREBASE_REAUTH';
+  requiresRecipientAtaCreation?: boolean;
+  ataRentSol?: number;
   unsignedTxBase64: string | null;
 }
 
